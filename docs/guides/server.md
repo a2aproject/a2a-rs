@@ -17,7 +17,7 @@ caller. The [quickstart](../quickstart/agent/executor.md) writes one.
 
 [`DefaultRequestHandler`](https://docs.rs/a2a-server-lf/latest/a2a_server/handler/struct.DefaultRequestHandler.html)
 runs the executor and applies what it emits to the store. Construct it once with
-the two pieces and share it:
+the executor and the task store and share it:
 
 ```rust title="examples/src/quickstart/server.rs"
 --8<-- "examples/src/quickstart/server.rs:main"
@@ -41,7 +41,7 @@ reaches one.
 | `AuthRequired` | no | The task needs the caller to authenticate. |
 | `Completed` | yes | The task finished and its output is final. |
 | `Failed` | yes | The executor reported a failure. |
-| `Canceled` | yes | A cancel request was honoured. |
+| `Canceled` | yes | A cancel request was honored. |
 | `Rejected` | yes | The agent declined the task. |
 | `Unspecified` | no | No state was set. |
 
@@ -64,9 +64,9 @@ events is narrower, and worth knowing before you write one:
   is discarded rather than applied.
 - **A failure makes the task `Failed`.** An error from the executor's stream, a
   failed store write, or a stream that mixes a `Message` with task events all end
-  the same way: the handler persists `Failed` with a sanitised message and
+  the same way: the handler persists `Failed` with a sanitized message and
   publishes it to subscribers. A streaming response is one `Message` or a `Task`
-  and its updates, never both (section 3.1.2 of the specification).
+  and its updates, never both ([section 3.1.2 of the specification](https://a2aproject.github.io/A2A/latest/specification/)).
 - **A terminal task takes no new message.** `SendMessage` for a task that has
   already reached a terminal state is refused with "has already reached a
   terminal state" instead of restarting it.
@@ -117,7 +117,7 @@ A store that ignores `req.page_size` does not merely return a large page: it
 **loses tasks**. The handler clamps the request to
 [`MAX_PAGE_SIZE`](https://docs.rs/a2a-server-lf/latest/a2a_server/pagination/constant.MAX_PAGE_SIZE.html)
 and truncates whatever comes back to that bound, because it cannot synthesise a
-continuation token for a paging scheme it does not own. Honour `page_size`, and
+continuation token for a paging scheme it does not own. Honor `page_size`, and
 set `next_page_token` whenever more tasks remain.
 
 ## API reference
@@ -132,6 +132,6 @@ set `next_page_token` whenever more tasks remain.
 ## What this page leaves out
 
 A worked custom store (a SQLite or Postgres `TaskStore`, including a `list`
-that honours `page_size`) is not here; [#530](https://github.com/a2aproject/a2a-rs/issues/530)
+that honors `page_size`) is not here; [#530](https://github.com/a2aproject/a2a-rs/issues/530)
 stays open for it. The executor's own walkthrough, including the events it
 returns, is in the [quickstart](../quickstart/agent/executor.md).
