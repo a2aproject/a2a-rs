@@ -134,7 +134,50 @@ The [`a2acli` quickstart](quickstart/a2acli.md) runs the main commands, and the 
 
 ### The SLIM RPC plugin for the Go CLI
 
-This is for the [Go A2A CLI](https://github.com/a2aproject/a2a-cli), not for `a2acli`. `a2a-transport-slimrpc` is a plugin that adds the SLIM RPC binding to it. The CLI finds the plugin on your `PATH` and launches it, so you install it separately. The [plugin README](https://github.com/a2aproject/a2a-rs/blob/main/a2acli-transport-slimrpc/README.md#install-a-prebuilt-binary) has the steps for macOS, Linux and Windows.
+This is for the [Go A2A CLI](https://github.com/a2aproject/a2a-cli), not for `a2acli`. `a2a-transport-slimrpc` is a plugin that adds the SLIM RPC binding to it. The CLI finds the plugin on your `PATH` and launches it, so you install it separately. Prebuilt binaries exist for macOS (arm64 and x86_64), Linux (x86_64 and arm64) and Windows (x86_64).
+
+=== "macOS"
+
+    With [Homebrew](https://brew.sh):
+
+    ```bash
+    brew tap a2aproject/a2a-rs https://github.com/a2aproject/a2a-rs
+    brew trust a2aproject/a2a-rs
+    brew install a2a-transport-slimrpc
+    ```
+
+=== "Linux"
+
+    Download the archive from the [releases page](https://github.com/a2aproject/a2a-rs/releases) and put the `a2a-transport-slimrpc` executable on your `PATH`. Releases are tagged `a2acli-transport-slimrpc-v<version>`. For example, on x86_64:
+
+    ```bash
+    version=<version>
+    target=x86_64-unknown-linux-gnu
+    archive="a2a-transport-slimrpc-v${version}-${target}"
+    curl -fsSLO "https://github.com/a2aproject/a2a-rs/releases/download/a2acli-transport-slimrpc-v${version}/${archive}.tar.gz"
+    tar -xzf "${archive}.tar.gz"
+    install -m 0755 "${archive}/a2a-transport-slimrpc" ~/.local/bin/
+    ```
+
+=== "Windows"
+
+    In PowerShell (not Command Prompt). You do not need administrator rights.
+
+    ```powershell
+    irm https://raw.githubusercontent.com/a2aproject/a2a-rs/main/scripts/install-slimrpc-plugin.ps1 | iex
+    ```
+
+    The script installs the latest release. It downloads the Windows archive, checks its SHA-256, copies `a2a-transport-slimrpc.exe` to `%LOCALAPPDATA%\Programs\a2a-transport-slimrpc` and adds that folder to your user `PATH`. Open a new terminal afterwards, because a `PATH` change only reaches new ones. Then check the install:
+
+    ```powershell
+    a2a-transport-slimrpc info
+    ```
+
+    The output is JSON that contains `"name":"slimrpc"`. Set `$env:A2A_SLIMRPC_PLUGIN_VERSION = '<version>'` before the install command to pin a version, or `$env:A2A_SLIMRPC_PLUGIN_INSTALL_DIR` to change the folder.
+
+    To install without the script, download `a2a-transport-slimrpc-v<version>-x86_64-pc-windows-msvc.zip` and its `.sha256` file from the release page. Compare `(Get-FileHash <zip>).Hash` with the `.sha256` file, unzip, and copy `a2a-transport-slimrpc.exe` to a folder on your `PATH`.
+
+If the Go CLI is installed, `a2a transport list` now lists `slimrpc`. The [plugin README](https://github.com/a2aproject/a2a-rs/blob/main/a2acli-transport-slimrpc/README.md) covers the configuration and a local end-to-end example.
 
 ## Build from a checkout
 
