@@ -35,6 +35,14 @@ The workspace supports:
 | `a2acli` | Standalone A2A client CLI, published as `a2a-cli`, for inspecting agent cards, sending messages, managing tasks, and handling push configs |
 | `examples` | Runnable example agents and clients: hello world (JSON-RPC, REST and gRPC) and the quickstart agent |
 
+## Community Projects
+
+Projects built on `a2a-rs`:
+
+| Project | Description |
+|---------|-------------|
+| [systemprompt-template](https://github.com/systempromptio/systemprompt-template) | Production A2A + MCP governance runtime. Single compiled Rust binary — authenticates, authorises, rate-limits, logs, and costs every AI interaction. Self-hosted, air-gap capable. |
+
 ## Documentation
 
 The documentation is at **<https://a2aproject.github.io/a2a-rs/>**.
