@@ -5238,6 +5238,34 @@ mod tests {
         }
     }
 
+    // The double's unarmed calls pass through: tasks created through it are
+    // listed through it.
+    #[tokio::test]
+    async fn test_gated_task_store_lists_the_tasks_created_through_it() {
+        let store = GatedTaskStore {
+            inner: InMemoryTaskStore::new(),
+            gate: Arc::new(StoreGate::default()),
+        };
+        store.create(task_with_history("a", "c", 0)).await.unwrap();
+        store.create(task_with_history("b", "c", 0)).await.unwrap();
+        let listed = store
+            .list(&ListTasksRequest {
+                context_id: None,
+                status: None,
+                page_size: None,
+                page_token: None,
+                history_length: None,
+                status_timestamp_after: None,
+                include_artifacts: None,
+                tenant: None,
+            })
+            .await
+            .unwrap();
+        let mut ids: Vec<&str> = listed.tasks.iter().map(|t| t.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["a", "b"]);
+    }
+
     // A subscription whose waiter a cancel between turns releases while
     // `subscribe_to_task` reads the store still begins with the Task (§3.1.6),
     // then gets the cancellation's events (§3.5.2).
@@ -5495,11 +5523,9 @@ mod tests {
         PendsAtOnce(Arc<Notify>),
     }
 
-    /// Runs its turn as `InputRequiredExecutor` or, with `hold`, reports
-    /// WORKING and keeps running until `hold` is notified. Its cancel emits an
-    /// artifact update, then goes on as `tail` says.
+    /// Runs its turn as `InputRequiredExecutor`. Its cancel emits an artifact
+    /// update, then goes on as `tail` says.
     struct PrefixCancelExecutor {
-        hold: Option<Arc<Notify>>,
         tail: CancelTail,
     }
 
@@ -5516,27 +5542,28 @@ mod tests {
         })
     }
 
+    /// Signals `started` when first polled, then never yields.
+    fn notify_then_pend(
+        started: Arc<Notify>,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        stream::once(async move {
+            started.notify_one();
+            None
+        })
+        .filter_map(futures::future::ready)
+        .chain(stream::pending())
+        .boxed()
+    }
+
     impl crate::AgentExecutor for PrefixCancelExecutor {
         fn execute(
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let Some(hold) = self.hold.clone() else {
-                return InputRequiredExecutor {
-                    cancel: Cancel::Cancels,
-                }
-                .execute(ctx);
-            };
-            let working = prefix_status(&ctx, TaskState::Working);
-            stream::once(async move { Ok(working) })
-                .chain(
-                    stream::once(async move {
-                        hold.notified().await;
-                        None
-                    })
-                    .filter_map(futures::future::ready),
-                )
-                .boxed()
+            InputRequiredExecutor {
+                cancel: Cancel::Cancels,
+            }
+            .execute(ctx)
         }
 
         fn cancel(
@@ -5558,15 +5585,8 @@ mod tests {
                 last_chunk: Some(true),
                 metadata: None,
             });
-            if let CancelTail::PendsAtOnce(started) = &self.tail {
-                let started = started.clone();
-                return stream::once(async move {
-                    started.notify_one();
-                    std::future::pending().await
-                })
-                .boxed();
-            }
             let tail = match &self.tail {
+                CancelTail::PendsAtOnce(started) => return notify_then_pend(started.clone()),
                 CancelTail::Cancels => {
                     let canceled = prefix_status(&ctx, TaskState::Canceled);
                     stream::once(async move { Ok(canceled) }).boxed()
@@ -5575,15 +5595,7 @@ mod tests {
                     stream::once(async { Err(A2AError::internal("cancel failed")) }).boxed()
                 }
                 CancelTail::Ends => stream::empty().boxed(),
-                CancelTail::PendsAtOnce(_) => unreachable!("returned above"),
-                CancelTail::Pends(started) => {
-                    let started = started.clone();
-                    stream::once(async move {
-                        started.notify_one();
-                        std::future::pending().await
-                    })
-                    .boxed()
-                }
+                CancelTail::Pends(started) => notify_then_pend(started.clone()),
             };
             stream::once(async move { Ok(artifact) })
                 .chain(tail)
@@ -5595,7 +5607,7 @@ mod tests {
     /// on, one whose loopback URL the sender refuses.
     struct SecondPushFailsStore {
         inner: InMemoryPushConfigStore,
-        armed: std::sync::atomic::AtomicBool,
+        armed: Arc<std::sync::atomic::AtomicBool>,
         calls: AtomicI32,
     }
 
@@ -5634,6 +5646,56 @@ mod tests {
         async fn delete_all(&self, task_id: &str) -> Result<(), A2AError> {
             self.inner.delete_all(task_id).await
         }
+    }
+
+    fn second_push_fails_store(armed: Arc<std::sync::atomic::AtomicBool>) -> SecondPushFailsStore {
+        SecondPushFailsStore {
+            inner: InMemoryPushConfigStore::new(),
+            armed,
+            calls: AtomicI32::new(0),
+        }
+    }
+
+    // `save`, `get`, `delete` and `delete_all` pass through to the inner
+    // store (its own `list` shows them; the double's `list` is overridden).
+    #[tokio::test]
+    async fn test_second_push_fails_store_passes_save_get_and_deletes_through() {
+        let store = second_push_fails_store(Default::default());
+        let one = push_config("t1");
+        let two = TaskPushNotificationConfig {
+            id: Some("cfg-2".into()),
+            ..push_config("t1")
+        };
+        assert_eq!(store.save(one.clone()).await.unwrap(), one);
+        assert_eq!(store.save(two.clone()).await.unwrap(), two);
+        assert_eq!(store.inner.list("t1").await.unwrap().len(), 2);
+        assert_eq!(store.get("t1", "cfg-1").await.unwrap(), one);
+        assert_eq!(store.get("t1", "cfg-2").await.unwrap(), two);
+        store.delete("t1", "cfg-1").await.unwrap();
+        assert!(store.get("t1", "cfg-1").await.is_err());
+        assert_eq!(store.inner.list("t1").await.unwrap(), vec![two.clone()]);
+        store.delete_all("t1").await.unwrap();
+        assert!(store.get("t1", "cfg-2").await.is_err());
+        assert!(store.inner.list("t1").await.unwrap().is_empty());
+    }
+
+    // The double's own `list`: nothing while unarmed (whatever is saved),
+    // nothing on the first armed call, then the loopback configuration.
+    #[tokio::test]
+    async fn test_second_push_fails_store_lists_the_loopback_config_from_the_second_armed_call() {
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = second_push_fails_store(armed.clone());
+        store.save(push_config("t1")).await.unwrap();
+        assert!(store.list("t1").await.unwrap().is_empty());
+        assert!(store.list("t1").await.unwrap().is_empty());
+        armed.store(true, Ordering::SeqCst);
+        assert!(store.list("t1").await.unwrap().is_empty());
+        let loopback = vec![TaskPushNotificationConfig {
+            url: "http://127.0.0.1:9/callback".into(),
+            ..push_config("t1")
+        }];
+        assert_eq!(store.list("t1").await.unwrap(), loopback);
+        assert_eq!(store.list("t1").await.unwrap(), loopback);
     }
 
     async fn subscribe_to(
@@ -5677,7 +5739,6 @@ mod tests {
     async fn test_parked_cancel_failing_after_an_artifact() {
         let handler = DefaultRequestHandler::new(
             PrefixCancelExecutor {
-                hold: None,
                 tail: CancelTail::Fails,
             },
             InMemoryTaskStore::new(),
@@ -5707,7 +5768,6 @@ mod tests {
     async fn test_parked_cancel_ending_after_an_artifact() {
         let handler = DefaultRequestHandler::new(
             PrefixCancelExecutor {
-                hold: None,
                 tail: CancelTail::Ends,
             },
             InMemoryTaskStore::new(),
@@ -5736,55 +5796,19 @@ mod tests {
     #[tokio::test]
     async fn test_parked_cancel_push_failing_after_an_artifact() {
         install_crypto_provider();
-        let push_store = Arc::new(SecondPushFailsStore {
-            inner: InMemoryPushConfigStore::new(),
-            armed: Default::default(),
-            calls: AtomicI32::new(0),
-        });
-        struct SharedPushStore(Arc<SecondPushFailsStore>);
-        #[async_trait]
-        impl PushConfigStore for SharedPushStore {
-            async fn save(
-                &self,
-                config: TaskPushNotificationConfig,
-            ) -> Result<TaskPushNotificationConfig, A2AError> {
-                self.0.save(config).await
-            }
-            async fn get(
-                &self,
-                task_id: &str,
-                config_id: &str,
-            ) -> Result<TaskPushNotificationConfig, A2AError> {
-                self.0.get(task_id, config_id).await
-            }
-            async fn list(
-                &self,
-                task_id: &str,
-            ) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
-                self.0.list(task_id).await
-            }
-            async fn delete(&self, task_id: &str, config_id: &str) -> Result<(), A2AError> {
-                self.0.delete(task_id, config_id).await
-            }
-            async fn delete_all(&self, task_id: &str) -> Result<(), A2AError> {
-                self.0.delete_all(task_id).await
-            }
-        }
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let push_store = second_push_fails_store(armed.clone());
         let handler = DefaultRequestHandler::new(
             PrefixCancelExecutor {
-                hold: None,
                 tail: CancelTail::Cancels,
             },
             InMemoryTaskStore::new(),
         )
-        .with_push_notifications(
-            SharedPushStore(push_store.clone()),
-            crate::HttpPushSender::new(None),
-        );
+        .with_push_notifications(push_store, crate::HttpPushSender::new(None));
         let task = task_awaiting_input(&handler).await;
         let subscription = subscribe_to(&handler, &task.id).await;
         // The artifact's push goes nowhere; CANCELED's push is refused.
-        push_store.armed.store(true, Ordering::SeqCst);
+        armed.store(true, Ordering::SeqCst);
         let error = handler
             .cancel_task(&ServiceParams::new(), cancel_request(&task.id))
             .await
@@ -5809,28 +5833,33 @@ mod tests {
         let started = Arc::new(Notify::new());
         let handler = Arc::new(DefaultRequestHandler::new(
             PrefixCancelExecutor {
-                hold: None,
                 tail: CancelTail::Pends(started.clone()),
             },
             InMemoryTaskStore::new(),
         ));
         let task = task_awaiting_input(&handler).await;
         let subscription = subscribe_to(&handler, &task.id).await;
+        // The cancel runs until `stop`, which drops it unfinished (`None`).
+        let stop = Arc::new(Notify::new());
         let canceling = tokio::spawn({
             let handler = handler.clone();
             let id = task.id.clone();
+            let stop = stop.clone();
             async move {
-                handler
-                    .cancel_task(&ServiceParams::new(), cancel_request(&id))
-                    .await
+                let params = ServiceParams::new();
+                let cancel = handler.cancel_task(&params, cancel_request(&id));
+                tokio::select! {
+                    r = cancel => Some(r),
+                    () = stop.notified() => None,
+                }
             }
         });
         // The artifact is handled; the executor's cancel now never yields.
         timeout(Duration::from_secs(5), started.notified())
             .await
             .expect("the executor's cancel did not go past its artifact");
-        canceling.abort();
-        assert!(canceling.await.unwrap_err().is_cancelled());
+        stop.notify_one();
+        assert!(canceling.await.unwrap().is_none(), "the cancel finished");
         let events = collect_ended(subscription).await;
         assert!(
             matches!(
@@ -5852,28 +5881,33 @@ mod tests {
         let started = Arc::new(Notify::new());
         let handler = Arc::new(DefaultRequestHandler::new(
             PrefixCancelExecutor {
-                hold: None,
                 tail: CancelTail::PendsAtOnce(started.clone()),
             },
             InMemoryTaskStore::new(),
         ));
         let task = task_awaiting_input(&handler).await;
         let subscription = subscribe_to(&handler, &task.id).await;
+        // The cancel runs until `stop`, which drops it unfinished (`None`).
+        let stop = Arc::new(Notify::new());
         let canceling = tokio::spawn({
             let handler = handler.clone();
             let id = task.id.clone();
+            let stop = stop.clone();
             async move {
-                handler
-                    .cancel_task(&ServiceParams::new(), cancel_request(&id))
-                    .await
+                let params = ServiceParams::new();
+                let cancel = handler.cancel_task(&params, cancel_request(&id));
+                tokio::select! {
+                    r = cancel => Some(r),
+                    () = stop.notified() => None,
+                }
             }
         });
         // The executor's cancel is pending and has yielded nothing.
         timeout(Duration::from_secs(5), started.notified())
             .await
             .expect("the executor's cancel was not polled");
-        canceling.abort();
-        assert!(canceling.await.unwrap_err().is_cancelled());
+        stop.notify_one();
+        assert!(canceling.await.unwrap().is_none(), "the cancel finished");
         let events = collect_ended(subscription).await;
         assert!(
             matches!(
