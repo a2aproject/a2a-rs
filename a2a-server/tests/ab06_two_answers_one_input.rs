@@ -28,9 +28,10 @@ use a2a_server::{
 };
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 /// One executor call: the answer's text and the task state the executor was given.
 #[derive(Debug, Clone)]
@@ -227,4 +228,149 @@ async fn two_answers_to_one_input_required_run_the_executor_once() {
         1,
         "exactly one of the two answers must be refused: A={a:?}, B={b:?}"
     );
+}
+
+/// The in-memory store, counting its `get` calls.
+struct CountingStore {
+    inner: Arc<InMemoryTaskStore>,
+    gets: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl TaskStore for CountingStore {
+    async fn create(&self, task: Task) -> Result<TaskVersion, A2AError> {
+        self.inner.create(task).await
+    }
+    async fn update(&self, task: Task) -> Result<TaskVersion, A2AError> {
+        self.inner.update(task).await
+    }
+    async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(task_id).await
+    }
+    async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
+        self.inner.list(req).await
+    }
+    async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
+        self.inner.begin_cancel(task_id).await
+    }
+}
+
+/// Asks a question on the first turn ("start"); an answer's turn reports that it started, then
+/// waits for a release before it completes the task.
+struct HoldAnswer {
+    calls: Arc<Mutex<Vec<String>>>,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl AgentExecutor for HoldAnswer {
+    fn execute(
+        &self,
+        ctx: ExecutorContext,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        let text = text_of(&ctx.message);
+        self.calls.lock().unwrap().push(text.clone());
+        let (started, release) = (self.started.clone(), self.release.clone());
+        Box::pin(stream::once(async move {
+            let state = if text == "start" {
+                TaskState::InputRequired
+            } else {
+                started.notify_one();
+                release.notified().await;
+                TaskState::Completed
+            };
+            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+                task_id: ctx.task_id,
+                context_id: ctx.context_id,
+                status: TaskStatus {
+                    state,
+                    message: None,
+                    timestamp: None,
+                },
+                metadata: None,
+            }))
+        }))
+    }
+
+    fn cancel(
+        &self,
+        _ctx: ExecutorContext,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        Box::pin(stream::empty())
+    }
+}
+
+/// A second answer that arrives while the first answer's turn is still running is refused with
+/// `invalid_request` before the task is read (the store sees no `get` for it), and the executor
+/// never sees it. Without the check at admission, the answer would read the task and be refused
+/// later, by `ExecutionManager::start`, with the same error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_during_a_running_turn_is_refused_as_in_progress() {
+    let calls = Arc::new(Mutex::new(vec![]));
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let gets = Arc::new(AtomicUsize::new(0));
+    let store = CountingStore {
+        inner: Arc::new(InMemoryTaskStore::new()),
+        gets: gets.clone(),
+    };
+    let inner = store.inner.clone();
+    let handler = Arc::new(DefaultRequestHandler::new(
+        HoldAnswer {
+            calls: calls.clone(),
+            started: started.clone(),
+            release: release.clone(),
+        },
+        store,
+    ));
+    let params = ServiceParams::new();
+
+    let task = match handler
+        .send_message(&params, send("start", None))
+        .await
+        .unwrap()
+    {
+        SendMessageResponse::Task(t) => t,
+        other => panic!("expected a task, got {other:?}"),
+    };
+    assert_eq!(task.status.state, TaskState::InputRequired);
+    let id = task.id.clone();
+
+    // answer A: its turn starts and holds
+    let (h, p, i) = (handler.clone(), params.clone(), id.clone());
+    let a = tokio::spawn(async move { h.send_message(&p, send("A", Some(&i))).await });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("answer A's turn did not start");
+
+    // answer B while A's turn runs (A's turn is held in the executor and reads nothing meanwhile)
+    let gets_before_b = gets.load(Ordering::SeqCst);
+    let b = handler
+        .send_message(&params, send("B", Some(&id)))
+        .await
+        .expect_err("an answer during a running turn must be refused");
+    assert_eq!(b.code, a2a::error_code::INVALID_REQUEST, "{b:?}");
+    assert_eq!(
+        b.message,
+        format!("task execution is already in progress: {id}")
+    );
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        gets_before_b,
+        "answer B was refused only after reading the task"
+    );
+
+    release.notify_one();
+    let a = tokio::time::timeout(Duration::from_secs(5), a)
+        .await
+        .expect("answer A did not finish")
+        .unwrap()
+        .unwrap();
+    match a {
+        SendMessageResponse::Task(t) => assert_eq!(t.status.state, TaskState::Completed),
+        other => panic!("expected a task, got {other:?}"),
+    }
+    assert_eq!(*calls.lock().unwrap(), vec!["start", "A"]);
+    let stored = inner.get(&id).await.unwrap().unwrap();
+    assert_eq!(stored.status.state, TaskState::Completed);
 }
