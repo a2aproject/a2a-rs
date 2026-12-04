@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
-use tokio::sync::{RwLock, broadcast, oneshot};
+use tokio::sync::{OwnedMutexGuard, RwLock, broadcast, oneshot};
 
 use crate::middleware::ServiceParams;
 use crate::pagination::resolve_page_size;
@@ -123,9 +123,54 @@ struct ExecutionManager {
     /// `subscribe`, alone by `Waiter::drop` and `release`, never across an
     /// await.
     waiting: Mutex<HashMap<TaskId, Vec<oneshot::Sender<Resubscription>>>>,
+    /// One admission lock per task with a message in admission: a message
+    /// that continues a task reads the task and registers its execution under
+    /// it, so no other turn of that task can run between the read and the
+    /// registration. Entries are dropped by the last holder.
+    admissions: Mutex<HashMap<TaskId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Holds a task's admission lock; see `ExecutionManager::admissions`.
+struct Admission {
+    manager: Arc<ExecutionManager>,
+    task_id: TaskId,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut admissions = self
+            .manager
+            .admissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // The map and this holder: nobody else holds or waits for the lock.
+        if Arc::strong_count(&self.lock) == 2 {
+            admissions.remove(&self.task_id);
+        }
+    }
 }
 
 impl ExecutionManager {
+    async fn admit(self: &Arc<Self>, task_id: &str) -> Admission {
+        let lock = {
+            let mut admissions = self
+                .admissions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(admissions.entry(task_id.to_owned()).or_default())
+        };
+        let guard = Arc::clone(&lock).lock_owned().await;
+        Admission {
+            manager: Arc::clone(self),
+            task_id: task_id.to_owned(),
+            lock,
+            guard: Some(guard),
+        }
+    }
+
     fn waiting(&self) -> MutexGuard<'_, HashMap<TaskId, Vec<oneshot::Sender<Resubscription>>>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1111,10 +1156,28 @@ impl DefaultRequestHandler {
             )));
         }
         self.validate_content_types(&req.message)?;
+        // A continuation reads the task and registers its execution under the
+        // task's admission lock: another turn of the task cannot run between
+        // the read and the registration.
+        // The registry is checked first: while an earlier turn runs, its
+        // events could be persisted between this read and the registration.
+        let admission = match req.message.task_id.as_deref() {
+            Some(task_id) => {
+                let admission = self.execution_manager.admit(task_id).await;
+                if self.execution_manager.get(task_id).await.is_some() {
+                    return Err(A2AError::invalid_request(format!(
+                        "task execution is already in progress: {task_id}"
+                    )));
+                }
+                Some(admission)
+            }
+            None => None,
+        };
         let (task, stored_task, context_id) = self.prepare_task_for_execution(&req).await?;
         let task_id = task.id.clone();
         self.save_request_push_config(&task_id, &req).await?;
         let active = self.execution_manager.start(task.clone()).await?;
+        drop(admission);
         let receiver = active.subscribe();
 
         let exec_ctx = crate::ExecutorContext {
