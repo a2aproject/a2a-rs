@@ -7137,10 +7137,7 @@ mod tests {
                             release.notified().await;
                             Some((Ok(artifact), 2))
                         }
-                        _ => {
-                            futures::future::pending::<()>().await;
-                            None
-                        }
+                        _ => futures::future::pending().await,
                     }
                 }
             }))
@@ -7156,10 +7153,10 @@ mod tests {
         }
     }
 
-    /// Holds the first `list` after `arm` until `gate` is notified.
+    /// Holds the first `list` after `armed` is set until `gate` is notified.
     struct At10GatedStore {
         inner: InMemoryPushConfigStore,
-        armed: std::sync::atomic::AtomicBool,
+        armed: Arc<std::sync::atomic::AtomicBool>,
         entered: Arc<Notify>,
         gate: Arc<Notify>,
     }
@@ -7196,15 +7193,28 @@ mod tests {
     }
 
     /// The webhook: records each POST with the instant it arrived (before it answers).
+    /// The typed extractor answers a body that is not a `StreamResponse` with a rejection.
     async fn at10_capture(
         State(sender): State<mpsc::UnboundedSender<(std::time::Instant, StreamResponse)>>,
-        body: Bytes,
+        axum::Json(event): axum::Json<StreamResponse>,
     ) -> StatusCode {
         let at = std::time::Instant::now();
-        sender
-            .send((at, serde_json::from_slice(&body).unwrap()))
-            .unwrap();
+        sender.send((at, event)).unwrap();
         StatusCode::ACCEPTED
+    }
+
+    /// A push's wire key ("statusUpdate", "artifactUpdate", ...) with, for a status or task,
+    /// its state; and whether that state is CANCELED.
+    fn at10_kind(event: &StreamResponse) -> (String, bool) {
+        let wire = serde_json::to_value(event).unwrap();
+        let (key, body) = wire.as_object().unwrap().iter().next().unwrap();
+        let state = body.pointer("/status/state");
+        let kind = format!(
+            "{key}{}",
+            state.map(|s| format!("({s})")).unwrap_or_default()
+        );
+        let canceled = state == Some(&serde_json::to_value(TaskState::Canceled).unwrap());
+        (kind, canceled)
     }
 
     async fn at10_trial() -> (usize, usize, Vec<String>) {
@@ -7226,34 +7236,13 @@ mod tests {
         });
         let release = Arc::new(Notify::new());
         let (entered, gate) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let store = Arc::new(At10GatedStore {
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = At10GatedStore {
             inner: InMemoryPushConfigStore::new(),
-            armed: std::sync::atomic::AtomicBool::new(false),
+            armed: armed.clone(),
             entered: entered.clone(),
             gate: gate.clone(),
-        });
-        struct Shared(Arc<At10GatedStore>);
-        #[async_trait]
-        impl crate::PushConfigStore for Shared {
-            async fn save(
-                &self,
-                c: TaskPushNotificationConfig,
-            ) -> Result<TaskPushNotificationConfig, A2AError> {
-                self.0.save(c).await
-            }
-            async fn get(&self, t: &str, c: &str) -> Result<TaskPushNotificationConfig, A2AError> {
-                self.0.get(t, c).await
-            }
-            async fn list(&self, t: &str) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
-                self.0.list(t).await
-            }
-            async fn delete(&self, t: &str, c: &str) -> Result<(), A2AError> {
-                self.0.delete(t, c).await
-            }
-            async fn delete_all(&self, t: &str) -> Result<(), A2AError> {
-                self.0.delete_all(t).await
-            }
-        }
+        };
         let handler = Arc::new(
             DefaultRequestHandler::new(
                 At10Executor {
@@ -7262,7 +7251,7 @@ mod tests {
                 InMemoryTaskStore::new(),
             )
             .with_push_notifications(
-                Shared(store.clone()),
+                store,
                 crate::HttpPushSender::new(Some(crate::HttpPushSenderConfig {
                     validate_urls: false,
                     ..Default::default()
@@ -7307,14 +7296,16 @@ mod tests {
             .unwrap()
             .unwrap();
         // the execution's next event: applied (h:641), then its push waits in `list`
-        store.armed.store(true, Ordering::SeqCst);
+        armed.store(true, Ordering::SeqCst);
         let in_list = entered.notified();
         release.notify_one();
         timeout(Duration::from_secs(5), in_list).await.unwrap();
         // the cancel, while that push is pending
         let h2 = handler.clone();
         let tid = task_id.clone();
-        let mut cancel = tokio::spawn(async move {
+        let returned = Arc::new(Notify::new());
+        let returned_tx = returned.clone();
+        let cancel = tokio::spawn(async move {
             let r = h2
                 .cancel_task(
                     &ServiceParams::new(),
@@ -7325,37 +7316,22 @@ mod tests {
                     },
                 )
                 .await;
-            (r, std::time::Instant::now())
+            let ack = std::time::Instant::now();
+            returned_tx.notify_one();
+            (r, ack)
         });
-        let done = timeout(Duration::from_secs(1), &mut cancel).await;
+        let _ = timeout(Duration::from_secs(1), returned.notified()).await;
         gate.notify_one();
-        let (result, ack) = match done {
-            Ok(j) => j.unwrap(),
-            Err(_) => cancel.await.unwrap(),
-        };
+        let (result, ack) = cancel.await.unwrap();
         assert_eq!(result.unwrap().status.state, TaskState::Canceled);
         // collect the pushes that follow, with their arrival instants
         let mut kinds = Vec::new();
         let (mut late_other, mut late_canceled) = (0, 0);
         while let Ok(Some((at, event))) = timeout(Duration::from_millis(500), pushes.recv()).await {
-            let (kind, canceled) = match &event {
-                StreamResponse::StatusUpdate(u) => (
-                    format!("Status({:?})", u.status.state),
-                    u.status.state == TaskState::Canceled,
-                ),
-                StreamResponse::ArtifactUpdate(_) => ("Artifact".to_string(), false),
-                StreamResponse::Task(t) => (
-                    format!("Task({:?})", t.status.state),
-                    t.status.state == TaskState::Canceled,
-                ),
-                StreamResponse::Message(_) => ("Message".to_string(), false),
-            };
+            let (kind, canceled) = at10_kind(&event);
             let late = at > ack;
-            if late && canceled {
-                late_canceled += 1;
-            } else if late {
-                late_other += 1;
-            }
+            late_canceled += usize::from(late && canceled);
+            late_other += usize::from(late && !canceled);
             kinds.push(format!("{kind}{}", if late { "@late" } else { "" }));
         }
         let _ = shutdown.send(());
@@ -7373,15 +7349,142 @@ mod tests {
             println!(
                 "AT10 trial {i}: late_non_canceled={late_other} late_canceled={late_canceled} pushes={kinds:?}"
             );
-            if late_other > 0 {
-                failed += 1;
-            }
+            failed += usize::from(late_other > 0);
         }
         println!("AT10 trials with a non-CANCELED push after the cancel returned: {failed} of 20");
         assert_eq!(
             failed, 0,
             "a push of the task was POSTed after its cancel was acknowledged"
         );
+    }
+
+    fn at10_store(armed: bool) -> At10GatedStore {
+        At10GatedStore {
+            inner: InMemoryPushConfigStore::new(),
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(armed)),
+            entered: Arc::new(Notify::new()),
+            gate: Arc::new(Notify::new()),
+        }
+    }
+
+    /// The test double: unarmed, every method is its inner store's; armed, the first `list`
+    /// waits for `gate`, then answers and disarms.
+    #[tokio::test]
+    async fn at10_gated_store_forwards_and_holds_one_list() {
+        let store = at10_store(false);
+        let saved = store.save(push_config("t-store")).await.unwrap();
+        assert_eq!(store.get("t-store", "cfg-1").await.unwrap(), saved);
+        assert_eq!(store.list("t-store").await.unwrap(), vec![saved.clone()]);
+        store.delete("t-store", "cfg-1").await.unwrap();
+        assert!(store.list("t-store").await.unwrap().is_empty());
+        store.save(push_config("t-store")).await.unwrap();
+        store.delete_all("t-store").await.unwrap();
+        assert!(store.list("t-store").await.unwrap().is_empty());
+
+        store.armed.store(true, Ordering::SeqCst);
+        let mut list = std::pin::pin!(store.list("t-store"));
+        assert!(futures::poll!(&mut list).is_pending());
+        timeout(Duration::from_secs(1), store.entered.notified())
+            .await
+            .unwrap();
+        store.gate.notify_one();
+        assert!(list.await.unwrap().is_empty());
+        assert!(!store.armed.load(Ordering::SeqCst));
+    }
+
+    /// An execution's push with a configuration store but no sender: nothing is
+    /// sent and the configurations are not looked up.
+    #[tokio::test]
+    async fn at10_execution_push_without_a_sender_looks_up_nothing() {
+        let active = ActiveExecution::new(task_with_history("t-gate", "c-gate", 0));
+        let store = at10_store(true);
+        let event = StreamResponse::Task(task_with_history("t-gate", "c-gate", 0));
+        send_execution_push(&active, "t-gate", Some(&store), None, &event)
+            .await
+            .unwrap();
+        assert!(
+            store.armed.load(Ordering::SeqCst),
+            "the configurations were looked up"
+        );
+    }
+
+    /// The push gate: open, the configured push is handed to the sender (whose URL check
+    /// refuses the loopback target, so the error shows the attempt); closed, as after a
+    /// cancel, the push is skipped after the lookup.
+    #[tokio::test]
+    async fn at10_execution_push_is_skipped_once_the_gate_is_closed() {
+        install_crypto_provider();
+        let sender = Arc::new(crate::HttpPushSender::new(None));
+        let event = StreamResponse::Task(task_with_history("t-gate", "c-gate", 0));
+        let config = TaskPushNotificationConfig {
+            url: "http://127.0.0.1:1/".into(),
+            ..push_config("t-gate")
+        };
+        for closed in [false, true] {
+            let active = ActiveExecution::new(task_with_history("t-gate", "c-gate", 0));
+            *active.push_gate.lock().await = closed;
+            let store = at10_store(false);
+            store.save(config.clone()).await.unwrap();
+            let result =
+                send_execution_push(&active, "t-gate", Some(&store), Some(&sender), &event).await;
+            assert_eq!(
+                result.is_ok(),
+                closed,
+                "gate closed: {closed}, result: {result:?}"
+            );
+        }
+    }
+
+    /// A cancel closes the push gate of the task's execution.
+    #[tokio::test]
+    async fn at10_cancel_closes_the_push_gate() {
+        let release = Arc::new(Notify::new());
+        let handler = DefaultRequestHandler::new(
+            At10Executor {
+                release: release.clone(),
+            },
+            InMemoryTaskStore::new(),
+        );
+        let mut stream = handler
+            .send_streaming_message(
+                &ServiceParams::new(),
+                SendMessageRequest {
+                    message: make_message(),
+                    configuration: None,
+                    metadata: None,
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap();
+        let task_id = loop {
+            match timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            {
+                StreamResponse::StatusUpdate(u) if u.status.state == TaskState::Working => {
+                    break u.task_id.clone();
+                }
+                _ => {}
+            }
+        };
+        let active = handler.execution_manager.get(&task_id).await.unwrap();
+        assert!(!*active.push_gate.lock().await);
+        let canceled = handler
+            .cancel_task(
+                &ServiceParams::new(),
+                CancelTaskRequest {
+                    id: task_id,
+                    metadata: None,
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(canceled.status.state, TaskState::Canceled);
+        assert!(*active.push_gate.lock().await);
     }
 }
 
