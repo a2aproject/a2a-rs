@@ -49,14 +49,6 @@ jobs:
           cache-from: type=gha,scope=itk_service
           cache-to: type=gha,mode=max,scope=itk_service
 
-      - name: Cache launcher peer-SDK checkouts + build outputs
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/a2a-itk-launcher
-          key: itk-launcher-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            itk-launcher-${{ runner.os }}-
-
       - name: Run Nightly ACTS Conformance
         run: bash run_itk.sh
         working-directory: itk
@@ -83,7 +75,7 @@ jobs:
           retention-days: 30
 
       - name: Upload ACTS Results to Rolling Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           # The conformance counterpart of itk_rust.json, on the same
           # permanent tag: process_acts_results.py fetches the existing

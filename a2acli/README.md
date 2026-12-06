@@ -61,8 +61,9 @@ the provenance do that.
 - Create, fetch, list, and delete task push notification configs
 - Request an extended agent card when the server exposes one
 - Bearer token, API key, and general service-parameter authentication on
-  every request, with an ordered `--transport` preference and an `--insecure`
-  escape hatch (development only, always warns) for self-signed endpoints
+  every request, with an ordered `--transport` preference, `--ca-cert` to
+  trust a private CA, `--unix-socket` to reach an agent through a socket, and
+  an `--insecure` escape hatch (development only, always warns)
 - Human-readable `text` output by default, or the protocol's own JSON
   (`-o/--output json`); every failure is a machine-readable error object
   with a stable code and exit status
@@ -76,11 +77,12 @@ the provenance do that.
 - `card get --validate` against the A2A JSON schema, reporting every
   violation with its JSON pointer path
 
+<!-- --8<-- [start:reference] -->
 ## Run
 
 Commands are namespaced by the resource they act on (`card get`, `task get`,
-`task push-config create`, …), matching the command taxonomy in the
-[a2a-cli specification](https://github.com/a2aproject/a2a-cli/blob/main/specification/SPEC.md#7-command-surface--global-options):
+`task push-config create`, …), matching the command layout in the
+[a2a-cli command reference](https://github.com/a2aproject/a2a-cli/blob/main/docs/reference/commands/a2a.md):
 
 ```sh
 cargo run --bin a2acli -- card get
@@ -95,6 +97,8 @@ cargo run --bin a2acli -- task cancel task-123
 cargo run --bin a2acli -- task subscribe task-123
 cargo run --bin a2acli -- task push-config list task-123
 cargo run --bin a2acli -- task push-config create task-123 https://example.com/callback --auth-scheme Bearer --auth-credentials secret
+cargo run --bin a2acli -- task push-config get task-123 config-1
+cargo run --bin a2acli -- task push-config delete task-123 config-1
 cargo run --bin a2acli -- completion zsh
 ```
 
@@ -103,6 +107,24 @@ or `--transport rest` (repeatable and ordered, highest preference first) to pin
 the transport when the agent card exposes more than one compatible interface.
 The global `--tenant`, `--bearer`, `--api-key`, and repeated
 `--svc-param Name:Value` options also apply to `task push-config` commands.
+
+### Command options
+
+Besides the global options, some commands take options of their own:
+
+| Command | Option | Effect |
+| --- | --- | --- |
+| `send` | `--task-id <id>` | Continue an existing task (`A2ACLI_TASK_ID`). |
+| `send` | `--history-length <n>` | Ask the server to include up to `n` history items in task responses. |
+| `send` | `--accept-output <mode>` | Accepted output mode, for example `text/plain` or `application/json`. |
+| `send` | `--return-immediately` | Ask the agent to return early when it supports queued work. This is a request to the agent; `--async` is the client-side "do not wait" (see [Blocking and polling](#blocking-and-polling)). |
+| `task get` | `--history-length <n>` | Ask the server to include up to `n` history items. |
+| `task list` | `--status <state>` | Filter by task state: `unspecified`, `submitted`, `working`, `completed`, `failed`, `canceled`, `input-required`, `rejected` or `auth-required`. |
+| `task list` | `--history-length <n>` | Ask the server to include up to `n` history items per task. |
+| `task list` | `--include-artifacts` | Ask the server to include artifacts in the listed tasks. |
+| `task list`, `task push-config list` | `--page-size <n>`, `--page-token <token>` | Request a page size, and continue from the token of a previous response. |
+| `task push-config create` | `--config-id <id>` | An identifier for the push config (its `id` field). |
+| `task push-config create` | `--token <token>` | An optional token for validating push notifications (the config's `token` field). |
 
 ### Capability pre-flight
 
@@ -163,6 +185,8 @@ cargo run --bin a2acli -- --api-key "$KEY" card get
 cargo run --bin a2acli -- --svc-param "X-Trace-Id:abc123" send "hello"
 cargo run --bin a2acli -- --transport jsonrpc --transport rest card get
 cargo run --bin a2acli -- --a2a-version 1.0 card get
+cargo run --bin a2acli -- --ca-cert ./private-ca.pem card get  # trust only this CA's certificates
+cargo run --bin a2acli -- --unix-socket /run/agent.sock card get # every HTTP request goes through the socket
 cargo run --bin a2acli -- --insecure --bearer "$TOKEN" card get  # dev only; always warns
 cargo run --bin a2acli -- --debug send "hello"                  # raw wire messages + diagnostics to stderr
 ```
@@ -179,6 +203,27 @@ other than the tool's own is named on stderr rather than applied silently.
 never itself a credential flag. `--insecure` disables TLS certificate
 verification and always prints a warning naming the risk when a credential is
 also configured — it never disables verification silently.
+
+`--ca-cert <file>` is the safe way to reach an agent behind a private or
+self-signed CA: the connection is still verified, against the PEM certificates
+in the file. They **replace** the system roots rather than adding to them, for
+the card fetch and the JSON-RPC and REST transports alike, so a certificate
+issued by a public CA stops being trusted while the flag is set. It cannot be
+combined with `--insecure`, which would leave the file unused, and a build
+without TLS support refuses it rather than ignoring it. The file is read when
+a command connects: an unreadable path, or a file with no certificate, fails
+that command with a usage error (exit `2`) while `config show` still works.
+
+`--unix-socket <path>` sends every HTTP request, the card fetch included,
+through the Unix domain socket at that path, for an agent reached through a
+local harness. Nothing is resolved: the URL's host is still sent as the
+`Host` header and used as the TLS server name, proxies are bypassed, and a
+socket that is not there fails the command instead of falling back to the
+network. Unix only; elsewhere it is a usage error.
+
+Neither flag is read from a `.env` found by walking up from the working
+directory (see Configuration), so a cloned repository cannot choose what
+`a2acli` trusts or where it sends traffic.
 
 `--debug` writes developer diagnostics to stderr, including the raw protocol
 messages exchanged on the wire: the request and response body of every call
@@ -209,11 +254,18 @@ after which the command exits with a timeout error).
 settles — an SSE stream held open for a long-running task will eventually be
 dropped by a proxy, a load balancer, or a laptop going to sleep, and a dropped
 connection looks identical to a finished task unless something distinguishes
-them. `--poll-interval` and `--timeout` apply here too: `--poll-interval` is
-the delay between reconnect attempts, and `--timeout` bounds the reconnection
-budget cumulatively across all of them — not any single attempt, and not a
-healthy stream that never disconnects at all. Each attempt is reported on
-stderr; stdout carries only the protocol events.
+them. That covers a stream that ends and one whose connection fails partway
+through. `--poll-interval` and `--timeout` apply here too: `--poll-interval`
+is the delay between reconnect attempts, and `--timeout` bounds one outage —
+from its first interruption until an event is printed again — across all its
+attempts, not any single attempt, and not a stream that stays open. Each
+attempt is reported on stderr with its cause; stdout carries only the
+protocol events.
+
+An error the agent itself reports on the stream is not a dropped connection
+and is not retried. The JSON-RPC and REST clients, the two transports
+`a2acli` speaks, keep the details such an error arrives with, which is how the
+two are told apart.
 
 Reconnecting never issues a `task get`: the server's first event after
 resuming is the full current `Task`, which is enough to reconcile state
@@ -341,6 +393,12 @@ A2ACLI_BEARER="Bearer <token>"
 `--stream`, `-h/--help`, and `-v/--version` are never read from the
 environment or a file — they must always be passed explicitly.
 
+`A2ACLI_CA_CERT` and `A2ACLI_UNIX_SOCKET` are also never read from a `.env`
+found by walking up from the working directory: `a2acli` ignores them there,
+says so on stderr, and reports the setting as unset. They are honoured from the
+environment, the global `.env`, and a file named with `--config <path>`, which
+is the caller's own choice.
+
 ```sh
 cargo run --bin a2acli -- config show                  # inspect effective settings
 cargo run --bin a2acli -- config show -o json
@@ -413,12 +471,14 @@ a2acli completion powershell | Out-String | Invoke-Expression
 
 Naming an unsupported shell is a usage error (exit 2) listing the accepted
 values.
+<!-- --8<-- [end:reference] -->
 
 ## Conformance
 
 This CLI is tracked against the
-[a2a-cli specification](https://github.com/a2aproject/a2a-cli/blob/main/specification/SPEC.md)
-Tier 1 ("Core") requirements; see
+[a2a-cli specification](https://github.com/a2aproject/a2a-cli/blob/53f9904564164e1d2a3c49a71dd39f59143876ff/specification/SPEC.md)
+Tier 1 ("Core") requirements (the link is to the specification's last version,
+since the a2a-cli repository has replaced it with its documentation site); see
 [a2aproject/a2a-rs#164](https://github.com/a2aproject/a2a-rs/issues/164) for the
 current gap list and in-progress work (blocking-by-default `send`/polling,
 human-readable `text` output, message parts, and more). Tier 2 ("Extended")

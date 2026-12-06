@@ -22,3 +22,8 @@ fuzz/coverage/
 fuzz/target/
 # Derived from the root Cargo.lock; see `just fuzz-lock`.
 fuzz/Cargo.lock
+
+# Docs site: `just docs-build` and `just docs-export` output, and the Python environment
+/site/
+/docs-export/
+/.venv-docs/

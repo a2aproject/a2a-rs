@@ -1,6 +1,6 @@
 [package]
 name = "a2a-cli"
-version = "0.4.5"
+version = "0.5.0"
 description = "Standalone A2A CLI client"
 readme = "README.md"
 edition.workspace = true
@@ -22,7 +22,7 @@ async-trait = { workspace = true }
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4.5"
 futures = { workspace = true }
-jsonschema = { version = "0.58.0", default-features = false }
+jsonschema = { version = "0.63.0", default-features = false }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -41,3 +41,6 @@ a2a-server = { workspace = true }
 assert_cmd = "2"
 axum = { workspace = true }
 base64 = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = "0.26"

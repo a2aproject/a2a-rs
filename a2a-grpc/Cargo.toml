@@ -1,6 +1,6 @@
 [package]
 name = "a2a-grpc"
-version = "0.3.11"
+version = "0.4.0"
 description = "A2A v1 gRPC protocol binding for client and server"
 readme = "README.md"
 edition.workspace = true
@@ -19,6 +19,7 @@ a2a-pb = { workspace = true }
 tonic = { workspace = true }
 tonic-types = { workspace = true }
 prost = { workspace = true }
+prost-types = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 futures = { workspace = true }
@@ -30,6 +31,7 @@ rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }
+serde_json = { workspace = true }
 
 [features]
 default = ["rustls-tls"]
@@ -37,7 +39,6 @@ default = ["rustls-tls"]
 native-tls = [
     "a2a-client/native-tls",
     "a2a-server/native-tls",
-    "tonic-tls/native"
 ]
 
 rustls-tls = [
@@ -50,6 +51,5 @@ rustls-tls = [
 rustls-no-provider = [
     "a2a-client/rustls-no-provider",
     "a2a-server/rustls-no-provider",
-    "tonic-tls/rustls",
     "dep:rustls",
 ]

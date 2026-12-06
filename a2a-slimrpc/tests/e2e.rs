@@ -1,34 +1,40 @@
 // Copyright AGNTCY Contributors (https://github.com/agntcy)
 // Copyright A2A Contributors (https://github.com/a2aproject)
 // SPDX-License-Identifier: Apache-2.0
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use a2a::event::{StreamResponse, TaskStatusUpdateEvent};
 use a2a::*;
 use a2a_client::Transport;
 use a2a_client::transport::{ServiceParams, TransportFactory};
+use a2a_pb::proto;
 use a2a_server::RequestHandler;
 use a2a_slimrpc::{
     SLIM_PEER_ISSUER_METADATA_KEY, SLIM_PEER_SUBJECT_METADATA_KEY, SLIM_SRC_METADATA_KEY, SlimApp,
     SlimRpcHandler, SlimRpcTransport, SlimRpcTransportFactory,
 };
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use prost::Message as _;
-use slim_auth::auth_provider::{AuthProvider, AuthVerifier};
-use slim_auth::shared_secret::SharedSecret;
+use rcgen::{KeyPair, PKCS_ED25519};
 use slim_config::component::id::{ID, Kind};
 use slim_datapath::api::ProtoName as Name;
-use slim_rpc::{Channel, RpcError, Server};
+use slim_rpc::{Channel, RpcCode, RpcError, Server};
 use slim_service::service::Service;
 
 const A2A_SERVICE_NAME: &str = "lf.a2a.v1.A2AService";
 const GET_TASK_METHOD: &str = "GetTask";
 const SEND_MESSAGE_METHOD: &str = "SendMessage";
 const SEND_STREAMING_MESSAGE_METHOD: &str = "SendStreamingMessage";
-const SHARED_SECRET: &str = "test-secret-with-sufficient-length-for-hmac-key";
+const COLLABORATE_SERVICE_NAME: &str =
+    "experimental.slimrpc.collaborative_channel.v1.CollaborativeChannelService";
+const COLLABORATE_METHOD: &str = "Collaborate";
+const NO_PART_CONTENT: &str = "must have one of: text, raw, url, data";
 
 fn sample_message(role: Role, text: &str, task_id: &str) -> Message {
     Message {
@@ -40,6 +46,25 @@ fn sample_message(role: Role, text: &str, task_id: &str) -> Message {
         metadata: None,
         extensions: None,
         reference_task_ids: None,
+    }
+}
+
+/// A message whose only part carries no content, which the native types
+/// cannot represent.
+fn empty_part_message() -> proto::Message {
+    proto::Message {
+        message_id: "msg-empty".to_string(),
+        role: proto::Role::Agent as i32,
+        parts: vec![proto::Part::default()],
+        ..Default::default()
+    }
+}
+
+fn empty_part_task() -> proto::Task {
+    proto::Task {
+        id: "task-1".to_string(),
+        history: vec![empty_part_message()],
+        ..Default::default()
     }
 }
 
@@ -97,13 +122,55 @@ fn send_message_request(task_id: &str) -> SendMessageRequest {
     }
 }
 
-/// Build a shared-secret auth provider/verifier pair for the given identity id.
-fn auth(id: &str) -> (AuthProvider, AuthVerifier) {
-    let secret = SharedSecret::new(id, SHARED_SECRET).unwrap();
-    (
-        AuthProvider::shared_secret(secret.clone()),
-        AuthVerifier::shared_secret(secret),
-    )
+/// How many identities the tests can hand out: one per app, and an app takes the next one.
+const IDENTITIES: usize = 256;
+
+/// The Ed25519 private keys (PKCS#8 PEM) of the test apps, and the JWKS that lists all of their
+/// public keys. Every app trusts that JWKS, so the apps accept each other.
+fn identities() -> &'static (Vec<String>, String) {
+    static IDENTITIES_AND_TRUST_ANCHOR: OnceLock<(Vec<String>, String)> = OnceLock::new();
+    IDENTITIES_AND_TRUST_ANCHOR.get_or_init(|| {
+        let key_pairs: Vec<KeyPair> = (0..IDENTITIES)
+            .map(|_| KeyPair::generate_for(&PKCS_ED25519).unwrap())
+            .collect();
+        let jwks: Vec<String> = key_pairs
+            .iter()
+            .map(|key_pair| {
+                let x = URL_SAFE_NO_PAD.encode(key_pair.public_key_raw());
+                format!(r#"{{"kty":"OKP","crv":"Ed25519","alg":"EdDSA","use":"sig","x":"{x}"}}"#)
+            })
+            .collect();
+        (
+            key_pairs.iter().map(KeyPair::serialize_pem).collect(),
+            format!(r#"{{"keys":[{}]}}"#, jwks.join(",")),
+        )
+    })
+}
+
+/// The private key of a new identity, and the trust anchor.
+fn next_identity() -> (&'static str, &'static str) {
+    // The JWT verifier of the identity builds an HTTP client, which needs a TLS provider.
+    slim_config::tls::provider::initialize_crypto_provider();
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let (private_keys, trust_anchor) = identities();
+    let i = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(
+        i < IDENTITIES,
+        "the tests need more than {IDENTITIES} identities"
+    );
+    (&private_keys[i], trust_anchor)
+}
+
+/// Creates the app `name` on `service`, with a `did:key` identity that every other test app
+/// trusts. Gives back the app and its notifications.
+macro_rules! new_app {
+    ($service:expr, $name:expr) => {{
+        let (private_key, trust_anchor) = next_identity();
+        $service
+            .create_app_with_did_key($name, private_key, trust_anchor)
+            .await
+            .unwrap()
+    }};
 }
 
 struct TestEnv {
@@ -120,10 +187,7 @@ impl TestEnv {
         let service = Arc::new(Service::new(id));
 
         let server_name = Name::from_strings(["org", "test", test_name]);
-        let (provider, verifier) = auth("test-provider");
-        let (server_app, server_notifications) = service
-            .create_app(&server_name, provider, verifier)
-            .unwrap();
+        let (server_app, server_notifications) = new_app!(service, &server_name);
         let server_app = Arc::new(server_app);
         let server = Arc::new(Server::new(
             server_app.clone(),
@@ -154,18 +218,39 @@ impl TestEnv {
     }
 
     async fn new_client_app(&self, suffix: &str) -> Arc<SlimApp> {
+        let (private_key, trust_anchor) = next_identity();
+        self.new_client_app_with_identity(suffix, private_key, trust_anchor)
+            .await
+    }
+
+    async fn new_client_app_with_identity(
+        &self,
+        suffix: &str,
+        private_key: &str,
+        trust_anchor: &str,
+    ) -> Arc<SlimApp> {
         let name = Name::from_strings([
             "org".to_string(),
             "test".to_string(),
             format!("{}-{suffix}", self.test_name),
         ]);
-        let (provider, verifier) = auth("test-provider-client");
-        let (app, _) = self.service.create_app(&name, provider, verifier).unwrap();
+        let (app, _) = self
+            .service
+            .create_app_with_did_key(&name, private_key, trust_anchor)
+            .await
+            .unwrap();
         Arc::new(app)
     }
 
-    async fn transport(&self, suffix: &str) -> SlimRpcTransport {
-        let client_app = self.new_client_app(suffix).await;
+    async fn transport_with_identity(
+        &self,
+        suffix: &str,
+        private_key: &str,
+        trust_anchor: &str,
+    ) -> SlimRpcTransport {
+        let client_app = self
+            .new_client_app_with_identity(suffix, private_key, trust_anchor)
+            .await;
         SlimRpcTransport::new(client_app, self.server_name.clone())
     }
 
@@ -197,6 +282,9 @@ impl TestEnv {
 
 struct TestHandler {
     target: String,
+    /// The `did:key` of the client that sends `identity-required`: its token's subject and
+    /// issuer must both be this value.
+    caller_did_key: Option<String>,
 }
 
 #[async_trait]
@@ -214,17 +302,22 @@ impl RequestHandler for TestHandler {
 
         if req.message.task_id.as_deref() == Some("identity-required") {
             // The caller's identity comes from the session: its SLIM name and
-            // the verified subject of its shared-secret token (id plus a
-            // per-instance suffix), never the spoofed values it sent.
+            // the verified subject and issuer of its token (both its own
+            // `did:key`, not the server's or anyone else's), never the spoofed values it sent.
+            let expected = self
+                .caller_did_key
+                .as_deref()
+                .expect("the identity-required test names the caller");
             let single = |key: &str| match params.get(key).map(Vec::as_slice) {
                 Some([value]) => Some(value.clone()),
                 _ => None,
             };
             let slim_src = single(SLIM_SRC_METADATA_KEY).unwrap_or_default();
             let subject = single(SLIM_PEER_SUBJECT_METADATA_KEY).unwrap_or_default();
+            let issuer = single(SLIM_PEER_ISSUER_METADATA_KEY).unwrap_or_default();
             if !slim_src.starts_with(&format!("{}-direct/", self.target))
-                || !subject.starts_with("test-provider-client")
-                || params.contains_key(SLIM_PEER_ISSUER_METADATA_KEY)
+                || subject != expected
+                || issuer != expected
             {
                 return Err(A2AError::invalid_params(format!(
                     "unexpected caller identity: {params:?}"
@@ -415,13 +508,19 @@ impl RequestHandler for TestHandler {
 #[tokio::test]
 async fn slimrpc_transport_end_to_end() {
     let env = TestEnv::new("transport-success").await;
+    // The client's `did:key` is known up front, so the handler can pin the caller to it.
+    let (client_key, trust_anchor) = next_identity();
+    let client_did_key = slim_auth::did_key::ed25519_did_key_from_pkcs8_pem(client_key).unwrap();
     let handler = Arc::new(TestHandler {
         target: env.target(),
+        caller_did_key: Some(client_did_key),
     });
     SlimRpcHandler::new(handler).register(&env.server);
     env.start().await;
 
-    let transport = env.transport("direct").await;
+    let transport = env
+        .transport_with_identity("direct", client_key, trust_anchor)
+        .await;
     let mut params = ServiceParams::new();
     params.insert(
         "x-trace".to_string(),
@@ -552,6 +651,15 @@ async fn slimrpc_transport_end_to_end() {
         .await
         .unwrap();
 
+    let card = transport
+        .get_extended_agent_card(
+            &ServiceParams::new(),
+            &GetExtendedAgentCardRequest { tenant: None },
+        )
+        .await
+        .unwrap();
+    assert_eq!(card.name, "SLIMRPC Test Agent");
+
     transport.destroy().await.unwrap();
     env.shutdown().await;
 }
@@ -561,6 +669,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
     let env = TestEnv::new("transport-streams").await;
     let handler = Arc::new(TestHandler {
         target: env.target(),
+        caller_did_key: None,
     });
     SlimRpcHandler::new(handler).register(&env.server);
     env.start().await;
@@ -782,6 +891,201 @@ async fn slimrpc_transport_reports_malformed_payloads() {
     env.shutdown().await;
 }
 
+/// `Part.content` is a required oneof and `message` a REQUIRED field in
+/// a2a.proto: a request without either is INVALID_ARGUMENT naming the field,
+/// on SendMessage and SendStreamingMessage alike.
+#[tokio::test]
+async fn slimrpc_server_rejects_a_missing_message_and_a_part_without_content() {
+    let env = TestEnv::new("server-invalid-request").await;
+    let handler = Arc::new(TestHandler {
+        target: env.target(),
+        caller_did_key: None,
+    });
+    SlimRpcHandler::new(handler).register(&env.server);
+    env.start().await;
+    let channel = Channel::new(env.new_client_app("raw").await, env.server_name.clone());
+
+    let cases = [
+        (
+            Some(empty_part_message()),
+            format!("message.parts[0]: {NO_PART_CONTENT}"),
+        ),
+        (None, "message: is required".to_string()),
+    ];
+    for (message, expected) in cases {
+        let request = proto::SendMessageRequest {
+            message,
+            ..Default::default()
+        }
+        .encode_to_vec();
+
+        let error = channel
+            .unary::<Vec<u8>, Vec<u8>>(
+                A2A_SERVICE_NAME,
+                SEND_MESSAGE_METHOD,
+                request.clone(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), RpcCode::InvalidArgument, "{error:?}");
+        assert!(error.message().contains(&expected), "{error:?}");
+
+        let events = channel.unary_stream::<Vec<u8>, Vec<u8>>(
+            A2A_SERVICE_NAME,
+            SEND_STREAMING_MESSAGE_METHOD,
+            request,
+            None,
+            None,
+        );
+        futures::pin_mut!(events);
+        let error = events.next().await.expect("an error item").unwrap_err();
+        assert_eq!(error.code(), RpcCode::InvalidArgument, "{error:?}");
+        assert!(error.message().contains(&expected), "{error:?}");
+    }
+
+    env.shutdown().await;
+}
+
+/// A response that carries a part without content is the peer's fault: the
+/// client reports INTERNAL_ERROR naming the part, as the JSON-RPC client does,
+/// not INVALID_PARAMS, which would blame the caller's request.
+#[tokio::test]
+async fn slimrpc_transport_reports_a_part_without_content_in_a_response_as_internal() {
+    let env = TestEnv::new("transport-empty-part").await;
+
+    for method in [GET_TASK_METHOD, "CancelTask"] {
+        env.server.register_unary_unary(
+            A2A_SERVICE_NAME,
+            method,
+            |_request: Vec<u8>, _context| async move { Ok(empty_part_task().encode_to_vec()) },
+        );
+    }
+    env.server.register_unary_unary(
+        A2A_SERVICE_NAME,
+        "ListTasks",
+        |_request: Vec<u8>, _context| async move {
+            Ok(proto::ListTasksResponse {
+                tasks: vec![proto::Task::default(), empty_part_task()],
+                ..Default::default()
+            }
+            .encode_to_vec())
+        },
+    );
+    env.server.register_unary_unary(
+        A2A_SERVICE_NAME,
+        SEND_MESSAGE_METHOD,
+        |_request: Vec<u8>, _context| async move {
+            Ok(proto::SendMessageResponse {
+                payload: Some(proto::send_message_response::Payload::Task(
+                    empty_part_task(),
+                )),
+            }
+            .encode_to_vec())
+        },
+    );
+    for method in [SEND_STREAMING_MESSAGE_METHOD, "SubscribeToTask"] {
+        env.server.register_unary_stream(
+            A2A_SERVICE_NAME,
+            method,
+            |_request: Vec<u8>, _context| async move {
+                let event = proto::StreamResponse {
+                    payload: Some(proto::stream_response::Payload::Task(empty_part_task())),
+                };
+                Ok(stream::iter(vec![Ok::<Vec<u8>, RpcError>(
+                    event.encode_to_vec(),
+                )]))
+            },
+        );
+    }
+    env.start().await;
+
+    let transport = env.transport_with_connection("empty-part").await;
+    let params = ServiceParams::new();
+    let in_task = format!("history[0].parts[0]: {NO_PART_CONTENT}");
+    let internal = |error: A2AError, path: &str| {
+        assert_eq!(error.code, error_code::INTERNAL_ERROR, "{error:?}");
+        assert_eq!(error.message, format!("invalid response: {path}{in_task}"));
+    };
+
+    internal(
+        transport
+            .send_message(&params, &send_message_request("empty-part"))
+            .await
+            .unwrap_err(),
+        "task.",
+    );
+    internal(
+        transport
+            .get_task(
+                &params,
+                &GetTaskRequest {
+                    id: "task-1".to_string(),
+                    history_length: None,
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        "",
+    );
+    internal(
+        transport
+            .list_tasks(
+                &params,
+                &ListTasksRequest {
+                    context_id: None,
+                    status: None,
+                    page_size: None,
+                    page_token: None,
+                    history_length: None,
+                    status_timestamp_after: None,
+                    include_artifacts: None,
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        "tasks[1].",
+    );
+    internal(
+        transport
+            .cancel_task(
+                &params,
+                &CancelTaskRequest {
+                    id: "task-1".to_string(),
+                    metadata: None,
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        "",
+    );
+    let sent = transport
+        .send_streaming_message(&params, &send_message_request("empty-part"))
+        .await
+        .unwrap();
+    let subscribed = transport
+        .subscribe_to_task(
+            &params,
+            &SubscribeToTaskRequest {
+                id: "task-1".to_string(),
+                tenant: None,
+            },
+        )
+        .await
+        .unwrap();
+    for events in [sent, subscribed] {
+        let events: Vec<_> = events.collect().await;
+        assert_eq!(events.len(), 1);
+        internal(events.into_iter().next().unwrap().unwrap_err(), "task.");
+    }
+
+    env.shutdown().await;
+}
+
 /// Group `Collaborate`: every member independently broadcasts one intro `Message`
 /// to the others over its own group channel, and every other member's listen-only
 /// `register_collaborate` handler receives it — proving the SLIMRPC collaborative
@@ -810,8 +1114,7 @@ async fn slimrpc_collaborate_broadcasts_to_every_other_member() {
             "test",
             &format!("collab-{suffix}"),
         ]));
-        let (provider, verifier) = auth(&format!("collab-provider-{suffix}"));
-        let (app, notifications) = service.create_app(&name, provider, verifier).unwrap();
+        let (app, notifications) = new_app!(service, &name);
         let app = Arc::new(app);
 
         let server = Arc::new(Server::new(
@@ -883,4 +1186,182 @@ async fn slimrpc_collaborate_broadcasts_to_every_other_member() {
             );
         }
     }
+}
+
+/// A reply on a `Collaborate` session comes back to the sender as a `Message`
+/// attributed to the member that sent it, and a reply whose part carries no
+/// content as INTERNAL_ERROR: the member sent it, not the caller.
+#[tokio::test]
+async fn slimrpc_collaborate_replies_are_attributed_to_their_sender() {
+    let service = Arc::new(Service::new(
+        ID::new_with_name(Kind::new("slim").unwrap(), "collab-echo").unwrap(),
+    ));
+    let mut apps = Vec::new();
+    for suffix in ["echo", "asker"] {
+        let name = Arc::new(Name::from_strings([
+            "org",
+            "test",
+            &format!("collab-{suffix}"),
+        ]));
+        let (app, notifications) = new_app!(service, &name);
+        apps.push((name, Arc::new(app), notifications));
+    }
+    let (echo_name, echo_app, notifications) = apps.remove(0);
+    let (_, asker_app, _) = apps.remove(0);
+
+    // The echo member answers every broadcast with the same bytes, then with
+    // a message whose part carries no content.
+    let server = Arc::new(Server::new(
+        echo_app.clone(),
+        echo_app.app_name().clone(),
+        notifications,
+    ));
+    server.register_stream_stream::<_, Vec<u8>, Vec<u8>, _, _>(
+        COLLABORATE_SERVICE_NAME,
+        COLLABORATE_METHOD,
+        |inbound: slim_rpc::DecodedStream<Vec<u8>>, _context: slim_rpc::Context| async move {
+            Ok(inbound
+                .flat_map(|echo| stream::iter([echo, Ok(empty_part_message().encode_to_vec())])))
+        },
+    );
+    tokio::spawn(async move {
+        let _ = server.serve().await;
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let transport = SlimRpcTransport::new_group(asker_app, vec![echo_name.clone()]).unwrap();
+    let outbound = stream::once(async { sample_message(Role::Agent, "hello", "collaborate") });
+    let replies = transport.collaborate(outbound, Some(Duration::from_secs(5)));
+    futures::pin_mut!(replies);
+    let reply = replies.next().await.expect("one reply").unwrap();
+    assert_eq!(reply.text(), Some("hello"));
+    let source = reply.metadata.as_ref().unwrap()[SLIM_SRC_METADATA_KEY]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        source.starts_with("org/test/collab-echo/"),
+        "{source} is not the echo member"
+    );
+
+    let error = replies.next().await.expect("a second reply").unwrap_err();
+    assert_eq!(error.code, error_code::INTERNAL_ERROR);
+    assert_eq!(
+        error.message,
+        format!("invalid response: parts[0]: {NO_PART_CONTENT}")
+    );
+}
+
+/// The log lines of one test, captured on the test's own thread.
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Logs;
+
+    fn make_writer(&'a self) -> Logs {
+        self.clone()
+    }
+}
+
+/// A listen-only member drops a broadcast it cannot deliver, says why in the
+/// log and keeps receiving the ones after it.
+#[tokio::test]
+async fn slimrpc_collaborate_drops_a_message_it_cannot_deliver() {
+    use std::sync::Mutex;
+
+    let logs = Logs::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+
+    let service = Arc::new(Service::new(
+        ID::new_with_name(Kind::new("slim").unwrap(), "collab-invalid").unwrap(),
+    ));
+    let mut apps = Vec::new();
+    for suffix in ["listener", "sender"] {
+        let name = Arc::new(Name::from_strings([
+            "org",
+            "test",
+            &format!("collab-invalid-{suffix}"),
+        ]));
+        let (app, notifications) = new_app!(service, &name);
+        apps.push((name, Arc::new(app), notifications));
+    }
+    let (listener_name, listener_app, notifications) = apps.remove(0);
+    let (_, sender_app, _) = apps.remove(0);
+
+    let server = Arc::new(Server::new(
+        listener_app.clone(),
+        listener_app.app_name().clone(),
+        notifications,
+    ));
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let sink = received.clone();
+    a2a_slimrpc::register_collaborate(&server, move |message| {
+        sink.lock().unwrap().push(message);
+    });
+    tokio::spawn(async move {
+        let _ = server.serve().await;
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let channel = Channel::new_group(sender_app, vec![listener_name]).unwrap();
+    let valid =
+        a2a_pb::pbconv::to_proto_message(&sample_message(Role::Agent, "after", "collaborate"));
+    let empty_part = proto::Message {
+        message_id: "msg\nempty".to_string(),
+        ..empty_part_message()
+    };
+    let outbound = stream::iter([
+        empty_part.encode_to_vec(),
+        vec![0xff],
+        valid.encode_to_vec(),
+    ]);
+    let replies = channel.multicast_stream_stream::<Vec<u8>, Vec<u8>>(
+        COLLABORATE_SERVICE_NAME,
+        COLLABORATE_METHOD,
+        outbound,
+        Some(Duration::from_secs(5)),
+        None,
+    );
+    futures::pin_mut!(replies);
+    while replies.next().await.is_some() {}
+    // Items are handled in order, so the last one arriving ends the wait.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while received.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the valid message is delivered");
+
+    let received = received.lock().unwrap();
+    assert_eq!(
+        received.iter().map(|m| m.text()).collect::<Vec<_>>(),
+        [Some("after")]
+    );
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        logs.matches("dropping a Collaborate message").count(),
+        2,
+        "{logs}"
+    );
+    // The newline in the peer's message id reaches the log escaped.
+    assert!(logs.contains(r"(message msg\nempty)"), "{logs}");
+    assert!(logs.contains("invalid Message payload"), "{logs}");
 }

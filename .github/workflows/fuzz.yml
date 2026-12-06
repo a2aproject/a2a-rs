@@ -4,11 +4,25 @@ on:
   pull_request:
     paths-ignore:
       - 'itk/**'
+      - 'docs/**'
+      - 'mkdocs.yml'
+      - 'requirements-docs.in'
+      - 'requirements-docs.txt'
+      - 'lychee.toml'
+      - '.typos.toml'
+      - '.github/workflows/docs.yml'
   push:
     branches:
       - main
     paths-ignore:
       - 'itk/**'
+      - 'docs/**'
+      - 'mkdocs.yml'
+      - 'requirements-docs.in'
+      - 'requirements-docs.txt'
+      - 'lychee.toml'
+      - '.typos.toml'
+      - '.github/workflows/docs.yml'
   # A weekly, much longer run per #238 Phase 4. This is deliberately not
   # OSS-Fuzz or ClusterFuzzLite: both give persistent, continuously-growing
   # corpora, but OSS-Fuzz needs an upstream onboarding PR and a security
@@ -59,7 +73,7 @@ jobs:
         run: cp Cargo.lock fuzz/Cargo.lock
 
       - name: Setup Rust nightly
-        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: nightly
           # This action defaults RUSTFLAGS to "-D warnings"; cargo-fuzz appends
@@ -72,7 +86,7 @@ jobs:
           cache-workspaces: fuzz
 
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-fuzz
 

@@ -19,6 +19,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -79,6 +80,13 @@ struct ServerState {
     /// resumption fixture task ids below, so each reconnect gets the next
     /// canned event sequence in that id's list.
     subscribe_attempts: Mutex<BTreeMap<String, u32>>,
+    /// Number of `SubscribeToTask` calls the dropped-connection middleware
+    /// has seen for each of the fixture ids below.
+    dropped_stream_calls: Mutex<BTreeMap<String, u32>>,
+    /// The `Host` header of each request, recorded only by the Unix-socket
+    /// fixture: over a socket it is the one trace of the URL's host.
+    #[cfg(unix)]
+    hosts: Mutex<Vec<String>>,
 }
 
 /// Fixture task ids that settle to `COMPLETED` only after this many
@@ -119,6 +127,105 @@ const SUBSCRIBE_CUT_FILE_ID: &str = "task-subscribe-cut-file";
 
 /// Like [`SUBSCRIBE_CUT_FILE_ID`], but nothing is written before the cut.
 const SUBSCRIBE_CUT_FILE_LATE_ID: &str = "task-subscribe-cut-file-late";
+
+/// Dropped-connection fixtures. The first `SubscribeToTask` for each of
+/// these is answered by [`drop_subscribe_connections`] with a stream whose
+/// connection breaks mid-body, which is how a network failure reaches the
+/// client; a canned `Err` item cannot stand in for it, because the server
+/// would send that as an error event carrying details.
+///
+/// Drops after a `Working` update; the reconnect settles the task.
+const SUBSCRIBE_DROPPED_ID: &str = "task-subscribe-dropped";
+/// Like [`SUBSCRIBE_DROPPED_ID`], but the stream is open and quiet for longer
+/// than any `--timeout` the test gives before it drops.
+const SUBSCRIBE_DROPPED_SLOW_ID: &str = "task-subscribe-dropped-slow";
+/// Delivers the settled task and then drops, so there is nothing to
+/// reconnect for.
+const SUBSCRIBE_DROPPED_SETTLED_ID: &str = "task-subscribe-dropped-settled";
+/// Every connection drops after a `Working` update.
+const SUBSCRIBE_ALWAYS_DROPPED_ID: &str = "task-subscribe-always-dropped";
+
+/// How long [`SUBSCRIBE_DROPPED_SLOW_ID`]'s first stream stays open.
+const SLOW_STREAM_HEALTHY_FOR: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// What the dropped-connection fixtures send before breaking the connection
+/// on `call` (1 on the first), after waiting: an event, or only a keep-alive
+/// comment when `None`.
+fn dropped_stream_event(
+    task_id: &str,
+    call: u32,
+) -> Option<(Option<StreamResponse>, std::time::Duration)> {
+    let none = std::time::Duration::ZERO;
+    let working = || Some(working_status_update(task_id).unwrap());
+    match task_id {
+        SUBSCRIBE_DROPPED_ID if call == 1 => Some((working(), none)),
+        SUBSCRIBE_DROPPED_SLOW_ID if call == 1 => Some((None, SLOW_STREAM_HEALTHY_FOR)),
+        SUBSCRIBE_DROPPED_SETTLED_ID if call == 1 => Some((
+            Some(task_event(task_id, TaskState::Completed).unwrap()),
+            none,
+        )),
+        SUBSCRIBE_ALWAYS_DROPPED_ID => Some((working(), none)),
+        _ => None,
+    }
+}
+
+/// Answers a dropped-connection fixture's `SubscribeToTask` itself, with an
+/// event stream that ends in an I/O error so the connection is aborted;
+/// everything else goes on to the handler.
+async fn drop_subscribe_connections(
+    state: Arc<ServerState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let rpc: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+
+    if rpc["method"] == "SubscribeToTask" {
+        let task_id = rpc["params"]["id"].as_str().unwrap_or_default().to_string();
+        let call = {
+            let mut calls = state.dropped_stream_calls.lock().unwrap();
+            let counter = calls.entry(task_id.clone()).or_insert(0);
+            *counter += 1;
+            *counter
+        };
+        if let Some((event, wait)) = dropped_stream_event(&task_id, call) {
+            state
+                .received_calls
+                .lock()
+                .unwrap()
+                .push("subscribe_to_task");
+            let first = match event {
+                Some(event) => {
+                    let message = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc["id"],
+                        "result": serde_json::to_value(&event).unwrap(),
+                    });
+                    format!("data: {message}\n\n")
+                }
+                None => ": keep-alive\n\n".to_string(),
+            };
+            let first = axum::body::Bytes::from(first);
+            let events = stream::iter(vec![Ok::<_, std::io::Error>(first)]).chain(stream::once(
+                async move {
+                    tokio::time::sleep(wait).await;
+                    Err(std::io::Error::other("connection reset"))
+                },
+            ));
+            return axum::response::Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(axum::body::Body::from_stream(events))
+                .unwrap();
+        }
+    }
+
+    next.run(axum::extract::Request::from_parts(
+        parts,
+        axum::body::Body::from(bytes),
+    ))
+    .await
+}
 
 fn raw_file_part(bytes: &[u8], filename: Option<&str>) -> Part {
     Part {
@@ -218,6 +325,8 @@ fn subscribe_resumption_events(
         SUBSCRIBE_RESUBSCRIBE_FAILS_ONCE_ID,
         SUBSCRIBE_CUT_FILE_ID,
         SUBSCRIBE_CUT_FILE_LATE_ID,
+        SUBSCRIBE_DROPPED_ID,
+        SUBSCRIBE_DROPPED_SLOW_ID,
     ]
     .contains(&task_id)
     {
@@ -266,6 +375,10 @@ fn subscribe_resumption_events(
                 task_with_file(task_id, TaskState::Working, b"first and second"),
                 task_event(task_id, TaskState::Completed),
             ]
+        }
+        // Only reached by the reconnect: the middleware took the first call.
+        SUBSCRIBE_DROPPED_ID | SUBSCRIBE_DROPPED_SLOW_ID => {
+            vec![task_event(task_id, TaskState::Completed)]
         }
         SUBSCRIBE_CUT_UNCHANGED_ID if attempt == 1 => {
             vec![task_event(task_id, TaskState::Working)]
@@ -327,6 +440,25 @@ impl TestServer {
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (app, state) = Self::fixture(&base_url, tenant, capabilities);
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        TestServer {
+            base_url,
+            state,
+            handle,
+        }
+    }
+
+    /// The fixture agent's routes and state, advertising `base_url` in its
+    /// cards. Who listens, and how, is up to the caller.
+    fn fixture(
+        base_url: &str,
+        tenant: Option<&str>,
+        capabilities: Option<AgentCapabilities>,
+    ) -> (Router, Arc<ServerState>) {
         let state = Arc::new(ServerState::default());
 
         {
@@ -359,14 +491,14 @@ impl TestServer {
             );
         }
 
-        let mut public_card = make_agent_card(&base_url, "Fixture Agent");
+        let mut public_card = make_agent_card(base_url, "Fixture Agent");
         if let Some(capabilities) = capabilities {
             public_card.capabilities = capabilities;
         }
         if let Some(tenant) = tenant {
             public_card.supported_interfaces[0].tenant = Some(tenant.to_string());
         }
-        let extended_card = make_agent_card(&base_url, "Fixture Agent (extended)");
+        let extended_card = make_agent_card(base_url, "Fixture Agent (extended)");
         let handler = Arc::new(TestHandler {
             state: state.clone(),
             extended_card,
@@ -394,6 +526,13 @@ impl TestServer {
                     ));
                     next.run(request).await
                 }
+            },
+        );
+
+        let dropping_state = state.clone();
+        let drop_connections = axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                drop_subscribe_connections(dropping_state.clone(), request, next)
             },
         );
 
@@ -428,19 +567,13 @@ impl TestServer {
             )
             .nest(
                 "/jsonrpc",
-                jsonrpc_router(handler.clone()).layer(record_agent_headers.clone()),
+                jsonrpc_router(handler.clone())
+                    .layer(record_agent_headers.clone())
+                    .layer(drop_connections),
             )
             .nest("/rest", rest_router(handler).layer(record_agent_headers));
 
-        let handle = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        TestServer {
-            base_url,
-            state,
-            handle,
-        }
+        (app, state)
     }
 }
 
@@ -1319,6 +1452,124 @@ async fn task_subscribe_retries_a_failed_resubscribe_attempt() {
         3,
         "expected the failed attempt plus two that opened a stream: {calls:?}"
     );
+}
+
+fn subscribe_calls(server: &TestServer) -> usize {
+    calls(server)
+        .iter()
+        .filter(|call| **call == "subscribe_to_task")
+        .count()
+}
+
+/// Runs `task subscribe <id>` with a short poll interval; returns the
+/// parsed stdout events, stderr and the process's success.
+fn subscribe_dropped(server: &TestServer, extra: &[&str], id: &str) -> (Vec<Value>, String, bool) {
+    let mut args = vec!["--output", "json", "--compact", "--poll-interval", "10ms"];
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&["task", "subscribe", id]);
+    let output = run_cli_output(server, &args);
+    (
+        parse_json_lines(&String::from_utf8(output.stdout).unwrap()),
+        String::from_utf8(output.stderr).unwrap(),
+        output.status.success(),
+    )
+}
+
+/// A connection that breaks in the middle of the stream -- how a proxy or a
+/// sleeping laptop actually ends a long subscription -- is reconnected like a
+/// clean end of stream, and the warning names what went wrong.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_subscribe_reconnects_after_the_connection_drops_mid_stream() {
+    let server = TestServer::spawn().await;
+
+    let (events, stderr, success) = subscribe_dropped(&server, &[], SUBSCRIBE_DROPPED_ID);
+
+    assert!(success, "{stderr}");
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(
+        events[0]["statusUpdate"]["status"]["state"],
+        "TASK_STATE_WORKING"
+    );
+    assert_eq!(events[1]["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+    assert!(
+        stderr.contains("SSE stream error") && stderr.contains("reconnecting"),
+        "expected the cause and a reconnect warning: {stderr}"
+    );
+    assert_eq!(subscribe_calls(&server), 2);
+}
+
+/// `--timeout` is for the outage, so a stream that was open for longer than
+/// it still gets its reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_subscribe_reconnects_after_a_healthy_stream_outlasts_the_timeout() {
+    let server = TestServer::spawn().await;
+
+    let (events, stderr, success) =
+        subscribe_dropped(&server, &["--timeout", "300ms"], SUBSCRIBE_DROPPED_SLOW_ID);
+
+    assert!(success, "{stderr}");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(subscribe_calls(&server), 2);
+}
+
+/// Once the task has settled, a connection that fails afterwards loses
+/// nothing, so there is nothing to reconnect for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_subscribe_does_not_reconnect_for_a_drop_after_the_task_settled() {
+    let server = TestServer::spawn().await;
+
+    let (events, stderr, success) = subscribe_dropped(
+        &server,
+        &["--timeout", "300ms"],
+        SUBSCRIBE_DROPPED_SETTLED_ID,
+    );
+
+    assert!(success, "{stderr}");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(subscribe_calls(&server), 1);
+}
+
+/// A connection that keeps dropping is retried for as long as `--timeout`
+/// allows, then reported as a timeout, as a stream that keeps ending is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_subscribe_gives_up_on_a_connection_that_keeps_dropping() {
+    let server = TestServer::spawn().await;
+
+    let output = run_cli_output(
+        &server,
+        &[
+            "--output",
+            "json",
+            "--timeout",
+            "300ms",
+            "--poll-interval",
+            "20ms",
+            "task",
+            "subscribe",
+            SUBSCRIBE_ALWAYS_DROPPED_ID,
+        ],
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+
+    assert_eq!(output.status.code(), Some(5), "{stderr}");
+    let envelope = parse_error_envelope(stderr.lines().next_back().unwrap());
+    assert_eq!(envelope["error"]["code"], "A2ACLI_ERR_TIMEOUT");
+    assert!(subscribe_calls(&server) > 1, "{:?}", calls(&server));
+}
+
+/// An error the agent reports on the stream is its answer, not a failed
+/// connection: it is shown at once, with no reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_subscribe_does_not_retry_an_error_the_agent_reported() {
+    let server = TestServer::spawn().await;
+
+    let (_stdout, stderr) = run_cli_failure(&server, &["task", "subscribe", "stream-error"]);
+
+    let envelope = parse_error_envelope(stderr.lines().next_back().unwrap());
+    assert_eq!(envelope["error"]["message"], "stream failed");
+    assert!(!stderr.contains("reconnecting"), "{stderr}");
+    assert_eq!(subscribe_calls(&server), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2358,7 +2609,9 @@ impl ConfigScratchDir {
             .env_remove("A2ACLI_TENANT")
             .env_remove("A2ACLI_BASE_URL")
             .env_remove("A2ACLI_AGENT_CARD")
-            .env_remove("A2ACLI_ENDPOINT");
+            .env_remove("A2ACLI_ENDPOINT")
+            .env_remove("A2ACLI_CA_CERT")
+            .env_remove("A2ACLI_UNIX_SOCKET");
         command
     }
 }
@@ -4219,4 +4472,496 @@ async fn task_subscribe_fails_when_the_reconciling_event_cannot_be_saved() {
             .contains("log.txt"),
         "{envelope}"
     );
+}
+
+// ---------------------------------------------------------------------
+// --ca-cert and --unix-socket
+// ---------------------------------------------------------------------
+
+/// A file under the temp dir, removed on drop.
+struct TempFile(std::path::PathBuf);
+
+// Each helper is used only by some feature and platform combinations.
+#[allow(dead_code)]
+impl TempFile {
+    /// A path with nothing at it yet, for a socket to be bound at.
+    fn reserve(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("a2acli-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+
+    fn new(name: &str, contents: &[u8]) -> Self {
+        let file = Self::reserve(name);
+        std::fs::write(&file.0, contents).unwrap();
+        file
+    }
+
+    fn arg(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// `--ca-cert`, against a server whose certificate comes from a CA made for
+/// the test. None of these CAs is in the system roots, which is what lets a
+/// test tell "trusted because of the flag" from "trusted anyway".
+#[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+mod ca_cert {
+    use super::*;
+
+    /// A CA and a server certificate it issued for `127.0.0.1`.
+    struct TestCa {
+        pem: String,
+        server_cert: rustls::pki_types::CertificateDer<'static>,
+        server_key: Vec<u8>,
+    }
+
+    impl TestCa {
+        fn generate() -> Self {
+            let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            ca_params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "a2acli test CA");
+            let ca_key = rcgen::KeyPair::generate().unwrap();
+            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+            let mut server_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            server_params
+                .subject_alt_names
+                .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+                    std::net::Ipv4Addr::LOCALHOST,
+                )));
+            server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            let server_key = rcgen::KeyPair::generate().unwrap();
+            let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+            let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+
+            Self {
+                pem: ca_cert.pem(),
+                server_cert: server_cert.der().clone(),
+                server_key: server_key.serialize_der(),
+            }
+        }
+
+        fn acceptor(&self) -> tokio_rustls::TlsAcceptor {
+            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(self.server_key.clone()),
+            );
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![self.server_cert.clone()], key)
+                .unwrap();
+            tokio_rustls::TlsAcceptor::from(Arc::new(config))
+        }
+    }
+
+    /// Terminates TLS so `axum::serve` can serve the fixture over HTTPS.
+    struct TlsListener {
+        tcp: TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+    }
+
+    impl axum::serve::Listener for TlsListener {
+        type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+        type Addr = std::net::SocketAddr;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            loop {
+                let Ok((stream, addr)) = self.tcp.accept().await else {
+                    continue;
+                };
+                // A client that rejects the certificate abandons the
+                // handshake; that is not the server's failure.
+                if let Ok(tls) = self.acceptor.accept(stream).await {
+                    return (tls, addr);
+                }
+            }
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            self.tcp.local_addr()
+        }
+    }
+
+    impl TestServer {
+        async fn spawn_tls(ca: &TestCa) -> Self {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("https://{}", tcp.local_addr().unwrap());
+            let (app, state) = Self::fixture(&base_url, None, None);
+            let listener = TlsListener {
+                tcp,
+                acceptor: ca.acceptor(),
+            };
+            let handle = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            TestServer {
+                base_url,
+                state,
+                handle,
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ca_cert_reaches_a_server_certified_by_a_private_ca() {
+        let ca = TestCa::generate();
+        let server = TestServer::spawn_tls(&ca).await;
+        let ca_file = TempFile::new("ca-reaches.pem", ca.pem.as_bytes());
+
+        let stdout = run_cli_success(&server, &["--ca-cert", ca_file.arg(), "card", "get"]);
+        let card: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(card["name"], "Fixture Agent");
+
+        // The card fetch and each transport are separate clients' worth of
+        // trust: all three have to carry the file's certificates.
+        for transport in ["jsonrpc", "rest"] {
+            let stdout = run_cli_success(
+                &server,
+                &[
+                    "--ca-cert",
+                    ca_file.arg(),
+                    "--transport",
+                    transport,
+                    "task",
+                    "get",
+                    "task-1",
+                ],
+            );
+            let task: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(task["id"], "task-1", "{transport}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_private_ca_server_is_rejected_without_ca_cert() {
+        let server = TestServer::spawn_tls(&TestCa::generate()).await;
+
+        let (_stdout, stderr, code) = run_cli_failure_status(&server, &["card", "get"]);
+
+        assert_eq!(code, 3, "{stderr}");
+        assert_eq!(
+            parse_error_envelope(&stderr)["error"]["code"],
+            "A2ACLI_ERR_UNREACHABLE"
+        );
+        assert!(server.state.card_headers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ca_cert_trusts_only_the_certificates_in_the_file() {
+        let server = TestServer::spawn_tls(&TestCa::generate()).await;
+        let other_ca = TempFile::new("ca-other.pem", TestCa::generate().pem.as_bytes());
+
+        let (_stdout, stderr, code) =
+            run_cli_failure_status(&server, &["--ca-cert", other_ca.arg(), "card", "get"]);
+
+        assert_eq!(code, 3, "{stderr}");
+        assert!(server.state.card_headers.lock().unwrap().is_empty());
+    }
+
+    /// The file is read when a command connects, so a bad one breaks that
+    /// command and leaves `config show`, which makes no request, alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unusable_ca_cert_is_a_usage_error_but_config_show_still_works() {
+        let server = TestServer::spawn().await;
+        let not_a_certificate = TempFile::new("ca-garbage.pem", b"not a certificate\n");
+
+        for path in ["/nonexistent/ca.pem", not_a_certificate.arg()] {
+            let (_stdout, stderr, code) =
+                run_cli_failure_status(&server, &["--ca-cert", path, "card", "get"]);
+            assert_eq!(code, 2, "{path}: {stderr}");
+            let envelope = parse_error_envelope(&stderr);
+            assert_eq!(envelope["error"]["code"], "A2ACLI_ERR_USAGE", "{path}");
+            let message = envelope["error"]["message"].as_str().unwrap();
+            assert!(message.contains("reading --ca-cert"), "{message}");
+        }
+        assert!(server.state.card_headers.lock().unwrap().is_empty());
+
+        let scratch = ConfigScratchDir::new("ca-cert-config-show");
+        let stdout = String::from_utf8(
+            scratch
+                .command_without_agent()
+                .args(["--ca-cert", "/nonexistent/ca.pem", "config", "show"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap();
+        assert!(
+            stdout.contains("ca-cert: /nonexistent/ca.pem (source: flag)"),
+            "{stdout}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ca_cert_cannot_be_combined_with_insecure() {
+        let server = TestServer::spawn_tls(&TestCa::generate()).await;
+        let ca_file = TempFile::new("ca-insecure.pem", TestCa::generate().pem.as_bytes());
+
+        let (_stdout, stderr, code) = run_cli_failure_status(
+            &server,
+            &["--ca-cert", ca_file.arg(), "--insecure", "card", "get"],
+        );
+
+        assert_eq!(code, 2, "{stderr}");
+        // `--insecure` warns first; the envelope is the last line.
+        let envelope = parse_error_envelope(stderr.lines().last().unwrap());
+        assert_eq!(envelope["error"]["code"], "A2ACLI_ERR_USAGE");
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--ca-cert and --insecure"),
+            "{envelope}"
+        );
+    }
+
+    /// A cloned repository can carry a `.env`, and must not be able to pick
+    /// the certificates the CLI trusts. Only a file the caller names with
+    /// `--config` is theirs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_discovered_dotenv_cannot_choose_the_ca_cert() {
+        let server = TestServer::spawn().await;
+        let scratch = ConfigScratchDir::new("dotenv-ca-cert");
+        scratch.write_local_env("A2ACLI_CA_CERT=/nonexistent/ca.pem\n");
+
+        let output = scratch
+            .command(&server)
+            .args(["--output", "json", "card", "get"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("warning: ignoring A2ACLI_CA_CERT from "),
+            "{stderr}"
+        );
+        assert!(stderr.contains("; pass --config "), "{stderr}");
+
+        // The same file, named with --config, is the caller's own choice.
+        let env_file = scratch.path.join(".env");
+        let output = scratch
+            .command(&server)
+            .args([
+                "--config",
+                env_file.to_str().unwrap(),
+                "--output",
+                "json",
+                "card",
+                "get",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+}
+
+/// `--unix-socket`, against a fixture reachable only through a socket.
+#[cfg(unix)]
+mod unix_socket {
+    use super::*;
+
+    impl TestServer {
+        /// Serve the fixture on `socket` and nowhere else. Its cards
+        /// advertise `http://agent.test`, a host that resolves to nothing,
+        /// so a request that arrives went through the socket.
+        async fn spawn_on_unix_socket(socket: &TempFile) -> Self {
+            let listener = tokio::net::UnixListener::bind(&socket.0).unwrap();
+            let base_url = "http://agent.test".to_string();
+            let (app, state) = Self::fixture(&base_url, None, None);
+            let host_state = state.clone();
+            let app = app.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let state = host_state.clone();
+                    async move {
+                        if let Some(host) = header_value(request.headers(), header::HOST.as_str()) {
+                            state.hosts.lock().unwrap().push(host);
+                        }
+                        next.run(request).await
+                    }
+                },
+            ));
+            let handle = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            TestServer {
+                base_url,
+                state,
+                handle,
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unix_socket_carries_the_card_fetch_and_both_transports() {
+        let socket = TempFile::reserve("uds-transports.sock");
+        let server = TestServer::spawn_on_unix_socket(&socket).await;
+
+        let stdout = run_cli_success(&server, &["--unix-socket", socket.arg(), "card", "get"]);
+        let card: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(card["name"], "Fixture Agent");
+
+        for transport in ["jsonrpc", "rest"] {
+            let stdout = run_cli_success(
+                &server,
+                &[
+                    "--unix-socket",
+                    socket.arg(),
+                    "--transport",
+                    transport,
+                    "task",
+                    "get",
+                    "task-1",
+                ],
+            );
+            let task: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(task["id"], "task-1", "{transport}");
+        }
+
+        // The URL's host is not resolved, but it is still what the agent
+        // is told it was asked for.
+        let hosts = server.state.hosts.lock().unwrap().clone();
+        assert!(!hosts.is_empty());
+        assert!(hosts.iter().all(|host| host == "agent.test"), "{hosts:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_socket_only_agent_is_unreachable_without_unix_socket() {
+        let socket = TempFile::reserve("uds-without-flag.sock");
+        let server = TestServer::spawn_on_unix_socket(&socket).await;
+
+        let (_stdout, stderr, code) = run_cli_failure_status(&server, &["card", "get"]);
+
+        assert_eq!(code, 3, "{stderr}");
+        assert!(server.state.hosts.lock().unwrap().is_empty());
+    }
+
+    /// A socket that is not there is a failure, not a cue to try the URL's
+    /// own address, which here is a perfectly good server.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_missing_unix_socket_does_not_fall_back_to_the_network() {
+        let server = TestServer::spawn().await;
+
+        let (_stdout, stderr, code) = run_cli_failure_status(
+            &server,
+            &["--unix-socket", "/nonexistent/a2a.sock", "card", "get"],
+        );
+
+        assert_eq!(code, 3, "{stderr}");
+        assert_eq!(
+            parse_error_envelope(&stderr)["error"]["code"],
+            "A2ACLI_ERR_UNREACHABLE"
+        );
+        assert!(server.state.card_headers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_discovered_dotenv_cannot_choose_the_unix_socket() {
+        let server = TestServer::spawn().await;
+        let scratch = ConfigScratchDir::new("dotenv-unix-socket");
+        scratch.write_local_env("A2ACLI_UNIX_SOCKET=/nonexistent/a2a.sock\n");
+
+        let output = scratch
+            .command(&server)
+            .args(["--output", "json", "card", "get"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("warning: ignoring A2ACLI_UNIX_SOCKET from "),
+            "{stderr}"
+        );
+        assert!(stderr.contains("; pass --config "), "{stderr}");
+        assert!(!server.state.card_headers.lock().unwrap().is_empty());
+
+        // Reported as unset, not as the value that was ignored.
+        let stdout = String::from_utf8(
+            scratch
+                .command(&server)
+                .args(["config", "show"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            stdout.contains("unix-socket: (not set) (source: built-in default)"),
+            "{stdout}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_explicit_config_file_can_choose_the_unix_socket() {
+        let server = TestServer::spawn().await;
+        let scratch = ConfigScratchDir::new("config-flag-unix-socket");
+        let env_file = scratch.path.join("prod.env");
+        std::fs::write(&env_file, "A2ACLI_UNIX_SOCKET=/nonexistent/a2a.sock\n").unwrap();
+
+        let output = scratch
+            .command(&server)
+            .args([
+                "--config",
+                env_file.to_str().unwrap(),
+                "--output",
+                "json",
+                "card",
+                "get",
+            ])
+            .output()
+            .unwrap();
+        // Honoured: the socket is not there, and the URL is not tried.
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(server.state.card_headers.lock().unwrap().is_empty());
+
+        let stdout = String::from_utf8(
+            scratch
+                .command(&server)
+                .args(["--config", env_file.to_str().unwrap(), "config", "show"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            stdout.contains("unix-socket: /nonexistent/a2a.sock (source: local .env file)"),
+            "{stdout}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_global_dotenv_can_choose_the_unix_socket() {
+        let socket = TempFile::reserve("uds-global-dotenv.sock");
+        let server = TestServer::spawn_on_unix_socket(&socket).await;
+        let scratch = ConfigScratchDir::new("global-dotenv-unix-socket");
+        let xdg = scratch.write_xdg_env(&format!("A2ACLI_UNIX_SOCKET={}\n", socket.arg()));
+
+        scratch
+            .command_without_agent()
+            .env("XDG_CONFIG_HOME", &xdg)
+            .args([
+                "--agent-card",
+                server.base_url.as_str(),
+                "--output",
+                "json",
+                "card",
+                "get",
+            ])
+            .assert()
+            .success();
+
+        assert!(!server.state.hosts.lock().unwrap().is_empty());
+    }
 }

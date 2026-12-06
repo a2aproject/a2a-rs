@@ -1,6 +1,19 @@
 // Copyright AGNTCY Contributors (https://github.com/agntcy)
 // Copyright A2A Contributors (https://github.com/a2aproject)
 // SPDX-License-Identifier: Apache-2.0
+//! The library behind the `a2acli` binary, published as `a2a-cli`.
+//!
+//! `main` only calls [`run_args`], which parses the command line into a
+//! [`Cli`] and runs the command it names. The public types follow the command
+//! line: [`Cli`] holds the global options, [`Command`] the subcommands, and
+//! [`CliError`] what can go wrong, with its exit code and terminal report.
+//!
+//! [`card_schema`] validates an agent card against the vendored A2A JSON
+//! Schema, for `card get --validate`.
+//!
+//! The README of the `a2acli` package has the installation steps and the
+//! command reference.
+
 pub mod card_schema;
 mod fileparts;
 
@@ -18,7 +31,7 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use fileparts::{FilePartSaver, FilePartSource};
 use futures::StreamExt;
-use reqwest::{Client, RequestBuilder};
+use reqwest::{Client, ClientBuilder, RequestBuilder};
 use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
@@ -34,7 +47,8 @@ Default behavior (SPEC.md §6.5):
   - Task completion: wait until terminal/interrupted state (--async returns immediately)
   - Output: human-readable text (-o/--output json switches to protocol JSON)
   - Protocol version: highest shared 1.x, from the agent card (--a2a-version pins it)
-  - Transport security: TLS verification on (--insecure disables it, with a warning)"
+  - Transport security: TLS verification on, against the system roots (--ca-cert trusts
+    only the certificates in one file; --insecure disables verification, with a warning)"
 )]
 pub struct Cli {
     /// Load configuration from an explicit .env file in place of the local
@@ -93,7 +107,6 @@ pub struct Cli {
     )]
     pub transport: Vec<Binding>,
 
-    /// Bearer token attached to the agent-card fetch and client calls.
     /// Protocol version to signal to the server on every request (§13.2).
     /// Absent this flag the version is negotiated down to the highest one
     /// both a2acli and the agent's selected interface declare. Must be
@@ -101,6 +114,7 @@ pub struct Cli {
     #[arg(long = "a2a-version", global = true, env = "A2ACLI_A2A_VERSION")]
     pub a2a_version: Option<String>,
 
+    /// Bearer token attached to the agent-card fetch and client calls.
     #[arg(long, global = true, env = "A2ACLI_BEARER")]
     pub bearer: Option<String>,
 
@@ -111,9 +125,8 @@ pub struct Cli {
     pub api_key: Option<String>,
 
     /// Add an A2A service parameter (a transport-level key-value pair, e.g.
-    /// a header or gRPC metadata) — general-purpose, not authentication-
-    /// specific. Distinct from `--metadata`, which travels in the request
-    /// payload.
+    /// a header or gRPC metadata) — general-purpose, not
+    /// authentication-specific.
     #[arg(long = "svc-param", global = true, value_parser = parse_header)]
     pub svc_params: Vec<HeaderArg>,
 
@@ -122,6 +135,32 @@ pub struct Cli {
     /// verification silently.
     #[arg(long, global = true, env = "A2ACLI_INSECURE")]
     pub insecure: bool,
+
+    /// Trust only the PEM certificates in this file for TLS connections
+    /// (the card fetch and the JSON-RPC and REST transports), in place of
+    /// the system roots — for an agent behind a private or self-signed CA.
+    /// Cannot be combined with --insecure. Not read from a `.env` found by
+    /// walking up from the working directory.
+    #[arg(
+        long = "ca-cert",
+        global = true,
+        env = "A2ACLI_CA_CERT",
+        value_name = "FILE"
+    )]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Send every HTTP request, the card fetch included, through the Unix
+    /// domain socket at this path. The URL's host is still sent as the
+    /// `Host` header and used as the TLS server name; nothing is resolved.
+    /// Unix only. Not read from a `.env` found by walking up from the
+    /// working directory.
+    #[arg(
+        long = "unix-socket",
+        global = true,
+        env = "A2ACLI_UNIX_SOCKET",
+        value_name = "PATH"
+    )]
+    pub unix_socket: Option<PathBuf>,
 
     /// Verbose diagnostics to stderr: the outcome of each call plus the raw
     /// protocol messages exchanged on the wire — request and response
@@ -1711,18 +1750,19 @@ fn load_dotenv_config(args: &[OsString]) -> HashMap<String, ConfigSource> {
         apply_dotenv_file(
             &global_path,
             ConfigSource::GlobalFile,
+            false,
             &real_env_keys,
             &mut provenance,
         );
     }
 
-    let local_path = find_flag_value(args, "--config")
-        .map(PathBuf::from)
-        .or_else(find_local_dotenv);
-    if let Some(local_path) = local_path {
+    let explicit_path = find_flag_value(args, "--config").map(PathBuf::from);
+    let discovered = explicit_path.is_none();
+    if let Some(local_path) = explicit_path.or_else(find_local_dotenv) {
         apply_dotenv_file(
             &local_path,
             ConfigSource::LocalFile,
+            discovered,
             &real_env_keys,
             &mut provenance,
         );
@@ -1730,6 +1770,11 @@ fn load_dotenv_config(args: &[OsString]) -> HashMap<String, ConfigSource> {
 
     provenance
 }
+
+/// Settings a `.env` found by walking up from the working directory may not
+/// provide, so a cloned repository cannot choose what the CLI trusts or where
+/// it sends traffic. The global file, `--config` and the environment still can.
+const NOT_FROM_DISCOVERED_DOTENV: &[&str] = &["A2ACLI_CA_CERT", "A2ACLI_UNIX_SOCKET"];
 
 /// Look for `--flag value` or `--flag=value` in a raw, unparsed argv —
 /// needed to find `--config` before `Cli` itself has been parsed.
@@ -1779,6 +1824,7 @@ fn find_local_dotenv() -> Option<PathBuf> {
 fn apply_dotenv_file(
     path: &Path,
     source: ConfigSource,
+    discovered: bool,
     real_env_keys: &HashSet<String>,
     provenance: &mut HashMap<String, ConfigSource>,
 ) {
@@ -1789,6 +1835,13 @@ fn apply_dotenv_file(
 
     for (key, value) in parse_dotenv(&contents) {
         if !key.starts_with("A2ACLI_") || real_env_keys.contains(&key) {
+            continue;
+        }
+        if discovered && NOT_FROM_DISCOVERED_DOTENV.contains(&key.as_str()) {
+            eprintln!(
+                "warning: ignoring {key} from {path}; pass --config {path} to use it",
+                path = path.display()
+            );
             continue;
         }
         // SAFETY: this runs synchronously, at the very start of `run_args`,
@@ -1882,6 +1935,13 @@ impl TextRender for ConfigSettings {
 fn redact_secret(value: &Option<String>) -> String {
     match value {
         Some(_) => "(set, redacted)".to_string(),
+        None => "(not set)".to_string(),
+    }
+}
+
+fn path_setting(value: &Option<PathBuf>) -> String {
+    match value {
+        Some(path) => path.display().to_string(),
         None => "(not set)".to_string(),
     }
 }
@@ -1986,6 +2046,18 @@ fn effective_config_settings(
         "insecure",
         cli.insecure.to_string(),
         "A2ACLI_INSECURE",
+    );
+    add(
+        "ca_cert",
+        "ca-cert",
+        path_setting(&cli.ca_cert),
+        "A2ACLI_CA_CERT",
+    );
+    add(
+        "unix_socket",
+        "unix-socket",
+        path_setting(&cli.unix_socket),
+        "A2ACLI_UNIX_SOCKET",
     );
     add("debug", "debug", cli.debug.to_string(), "A2ACLI_DEBUG");
     add(
@@ -2346,14 +2418,14 @@ async fn resolve_client(cli: &Cli, matches: &ArgMatches) -> Result<ResolvedClien
             .collect();
         builder = builder.preferred_bindings(preferred);
     }
-    if cli.insecure {
-        let insecure = build_insecure_reqwest_client()?;
+    if needs_custom_http_client(cli) {
+        let http = build_http_client(cli)?;
         builder = builder
             .register(Arc::new(a2a_client::jsonrpc::JsonRpcTransportFactory::new(
-                Some(insecure.clone()),
+                Some(http.clone()),
             )))
             .register(Arc::new(a2a_client::rest::RestTransportFactory::new(Some(
-                insecure,
+                http,
             ))));
     }
     // Collected rather than handed to the builder, because the version
@@ -2577,11 +2649,7 @@ async fn resolve_agent_card_with_raw(
     match normalize_card_reference(&reference) {
         CardReference::File(path) => read_agent_card_file(&path),
         CardReference::Url(url) => {
-            let client = if cli.insecure {
-                build_insecure_reqwest_client()?
-            } else {
-                Client::new()
-            };
+            let client = build_http_client(cli)?;
             let request = apply_request_auth(client.get(&url), cli);
             let response = request.send().await?.error_for_status()?;
             let raw: Value = response.json().await?;
@@ -2626,20 +2694,87 @@ fn apply_request_auth(mut request: RequestBuilder, cli: &Cli) -> RequestBuilder 
     request
 }
 
+/// Whether a flag asks for connection behaviour the SDK's default HTTP
+/// client does not have.
+fn needs_custom_http_client(cli: &Cli) -> bool {
+    cli.insecure || cli.ca_cert.is_some() || cli.unix_socket.is_some()
+}
+
+/// The HTTP client for the card fetch and the JSON-RPC and REST transports,
+/// shaped by `--insecure`, `--ca-cert` and `--unix-socket`.
+///
+/// Built when a command connects, not at parse time, so a bad path fails that
+/// command with a usage error while `config show` keeps working.
+fn build_http_client(cli: &Cli) -> Result<Client, CliError> {
+    if cli.insecure && cli.ca_cert.is_some() {
+        return Err(CliError::InvalidInput(
+            "--ca-cert and --insecure cannot be combined: --insecure turns certificate \
+             verification off, so the CA file would never be consulted"
+                .to_string(),
+        ));
+    }
+    let mut builder = Client::builder();
+    if cli.insecure {
+        builder = accept_invalid_certs(builder);
+    }
+    if let Some(path) = &cli.ca_cert {
+        builder = trust_only_ca_file(builder, path)?;
+    }
+    if let Some(path) = &cli.unix_socket {
+        builder = through_unix_socket(builder, path)?;
+    }
+    builder.build().map_err(CliError::Http)
+}
+
 /// `--insecure` disables TLS certificate verification (development only).
 #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
-fn build_insecure_reqwest_client() -> Result<Client, CliError> {
-    Client::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .map_err(CliError::Http)
+fn accept_invalid_certs(builder: ClientBuilder) -> ClientBuilder {
+    builder.danger_accept_invalid_certs(true)
 }
 
 /// No TLS backend compiled in: there is no certificate verification to
 /// disable, so `--insecure` is a no-op rather than a build error.
 #[cfg(not(any(feature = "rustls-tls", feature = "native-tls")))]
-fn build_insecure_reqwest_client() -> Result<Client, CliError> {
-    Client::builder().build().map_err(CliError::Http)
+fn accept_invalid_certs(builder: ClientBuilder) -> ClientBuilder {
+    builder
+}
+
+/// `--ca-cert`: the certificates in the file replace the system roots.
+#[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+fn trust_only_ca_file(builder: ClientBuilder, path: &Path) -> Result<ClientBuilder, CliError> {
+    let unusable = |reason: String| {
+        CliError::InvalidInput(format!("reading --ca-cert {}: {reason}", path.display()))
+    };
+    let pem = std::fs::read(path).map_err(|error| unusable(error.to_string()))?;
+    let certs =
+        reqwest::Certificate::from_pem_bundle(&pem).map_err(|error| unusable(error.to_string()))?;
+    // An empty list would make `tls_certs_only` trust nothing, which reads as
+    // a connection failure rather than as the unusable file it is.
+    if certs.is_empty() {
+        return Err(unusable("no PEM certificates found".to_string()));
+    }
+    Ok(builder.tls_certs_only(certs))
+}
+
+/// Unlike `--insecure`, which has nothing to disable here, ignoring
+/// `--ca-cert` would silently trust the wrong roots, so it is refused.
+#[cfg(not(any(feature = "rustls-tls", feature = "native-tls")))]
+fn trust_only_ca_file(_builder: ClientBuilder, _path: &Path) -> Result<ClientBuilder, CliError> {
+    Err(CliError::InvalidInput(
+        "--ca-cert needs TLS support, which this build does not include".to_string(),
+    ))
+}
+
+#[cfg(unix)]
+fn through_unix_socket(builder: ClientBuilder, path: &Path) -> Result<ClientBuilder, CliError> {
+    Ok(builder.unix_socket(path))
+}
+
+#[cfg(not(unix))]
+fn through_unix_socket(_builder: ClientBuilder, _path: &Path) -> Result<ClientBuilder, CliError> {
+    Err(CliError::InvalidInput(
+        "--unix-socket is only supported on Unix platforms".to_string(),
+    ))
 }
 
 /// §12.1/AUTH_003: never disable TLS verification silently. Warns whenever
@@ -3144,11 +3279,21 @@ fn stream_response_state(value: &StreamResponse) -> Option<TaskState> {
     }
 }
 
+/// Whether a mid-stream error is a connection that failed, worth
+/// reconnecting over, rather than a failure the agent reported on the stream.
+///
+/// The clients raise a dropped connection or an undecodable body locally,
+/// with no details, and keep the details an agent's error arrived with.
+fn is_connection_failure(error: &A2AError) -> bool {
+    error.code == a2a::error_code::INTERNAL_ERROR && error.details.is_none()
+}
+
 /// `task subscribe` (§9.4, `A2ACLI_TASK_SUBSCRIBE_002`): reconnects when the
-/// stream ends before the task settles, using the last state observed to
-/// tell a cut from a finish. The reconnect's first event reconciles state
-/// (no `task get` needed) and is suppressed if unchanged from before the
-/// cut. `--timeout` bounds reconnection cumulatively, not a healthy stream.
+/// stream ends, or its connection fails, before the task settles, using the
+/// last state observed to tell a cut from a finish. The reconnect's first
+/// event reconciles state (no `task get` needed) and is suppressed if
+/// unchanged from before the cut. `--timeout` bounds one outage, from its
+/// first interruption until an event is printed again, not a healthy stream.
 async fn subscribe_with_resumption<T: a2a_client::Transport>(
     client: A2AClient<T>,
     mut stream: BoxStream<'static, Result<StreamResponse, A2AError>>,
@@ -3157,13 +3302,14 @@ async fn subscribe_with_resumption<T: a2a_client::Transport>(
     cli: &Cli,
     saver: &mut Option<FilePartSaver>,
 ) -> Result<(), CliError> {
-    let deadline = tokio::time::Instant::now() + cli.timeout;
+    let mut outage_deadline: Option<tokio::time::Instant> = None;
     let mut last_state: Option<TaskState> = None;
     let mut attempt: u32 = 0;
 
     loop {
         let state_before_this_attempt = last_state.clone();
         let mut first_event = attempt > 0;
+        let mut interruption: Option<A2AError> = None;
 
         loop {
             match stream.next().await {
@@ -3187,6 +3333,11 @@ async fn subscribe_with_resumption<T: a2a_client::Transport>(
                     }
 
                     print_or_destroy(&client, &value, cli, saver).await?;
+                    outage_deadline = None;
+                }
+                Some(Err(error)) if is_connection_failure(&error) => {
+                    interruption = Some(error);
+                    break;
                 }
                 Some(Err(error)) => {
                     let _ = client.destroy().await;
@@ -3201,6 +3352,10 @@ async fn subscribe_with_resumption<T: a2a_client::Transport>(
             return Ok(());
         }
 
+        let deadline =
+            *outage_deadline.get_or_insert_with(|| tokio::time::Instant::now() + cli.timeout);
+        let mut cause = interruption.map_or_else(|| "the stream ended".to_string(), |e| e.message);
+
         // Retries both a cut and a failed re-subscribe under one budget.
         loop {
             let now = tokio::time::Instant::now();
@@ -3213,8 +3368,8 @@ async fn subscribe_with_resumption<T: a2a_client::Transport>(
             }
             attempt += 1;
             eprintln!(
-                "warning: subscription to task {task_id} was interrupted before it settled; \
-                 reconnecting (attempt {attempt})..."
+                "warning: subscription to task {task_id} was interrupted before it settled \
+                 ({cause}); reconnecting (attempt {attempt})..."
             );
             tokio::time::sleep(
                 cli.poll_interval
@@ -3233,7 +3388,7 @@ async fn subscribe_with_resumption<T: a2a_client::Transport>(
                     stream = new_stream;
                     break;
                 }
-                Err(_) => continue,
+                Err(error) => cause = error.message,
             }
         }
     }
@@ -3254,12 +3409,15 @@ mod tests {
     use futures::stream;
     use reqwest::header;
     use serde::ser;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::sync::Mutex;
     use tokio::net::TcpListener;
 
     struct TestTransport {
         destroy_error: Option<A2AError>,
+        /// The streams `subscribe_to_task` hands out, one per call; once
+        /// they are spent it fails as "unused" like every other method.
+        subscriptions: Mutex<VecDeque<BoxStream<'static, Result<StreamResponse, A2AError>>>>,
     }
 
     #[async_trait]
@@ -3309,7 +3467,11 @@ mod tests {
             _params: &ServiceParams,
             _req: &SubscribeToTaskRequest,
         ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-            Err(A2AError::unsupported_operation("unused"))
+            self.subscriptions
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| A2AError::unsupported_operation("unused"))
         }
 
         async fn create_push_config(
@@ -3388,7 +3550,10 @@ mod tests {
     }
 
     fn make_test_client(destroy_error: Option<A2AError>) -> A2AClient<TestTransport> {
-        A2AClient::new(TestTransport { destroy_error })
+        A2AClient::new(TestTransport {
+            destroy_error,
+            subscriptions: Mutex::default(),
+        })
     }
 
     #[derive(Default)]
@@ -3914,6 +4079,210 @@ mod tests {
         assert!(matches!(cli.command, Command::Send(_)));
     }
 
+    /// Every `--name` a piece of help text mentions.
+    fn mentioned_long_flags(text: &str) -> Vec<&str> {
+        text.match_indices("--")
+            .filter(|(at, _)| !text[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '-'))
+            .map(|(at, _)| {
+                let rest = &text[at + 2..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                    .unwrap_or(rest.len());
+                rest[..end].trim_end_matches('-')
+            })
+            .filter(|name| name.starts_with(|c: char| c.is_ascii_lowercase()))
+            .collect()
+    }
+
+    fn help_text(arg: &clap::Arg) -> String {
+        let short = arg.get_help().map(ToString::to_string).unwrap_or_default();
+        let long = arg
+            .get_long_help()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        format!("{short}\n{long}")
+    }
+
+    fn global_arg<'a>(command: &'a clap::Command, long: &str) -> &'a clap::Arg {
+        command
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some(long))
+            .unwrap_or_else(|| panic!("no --{long} option"))
+    }
+
+    #[test]
+    fn bearer_flag_has_help_text() {
+        let bearer = help_text(global_arg(&Cli::command(), "bearer"));
+        assert!(!bearer.trim().is_empty(), "--bearer has no help text");
+    }
+
+    #[test]
+    fn a2a_version_help_is_not_the_bearer_description() {
+        let version = help_text(global_arg(&Cli::command(), "a2a-version"));
+        assert!(!version.contains("Bearer"), "--a2a-version help: {version}");
+    }
+
+    /// A description that points at `--foo` must point at a flag that exists.
+    #[test]
+    fn help_text_only_mentions_real_options() {
+        fn walk(
+            command: &clap::Command,
+            longs: &mut BTreeSet<String>,
+            mentions: &mut BTreeSet<(String, String)>,
+        ) {
+            for arg in command.get_arguments() {
+                let owner = arg.get_long().map_or_else(
+                    || arg.get_id().to_string(),
+                    |long| {
+                        longs.insert(long.to_string());
+                        format!("--{long}")
+                    },
+                );
+                longs.extend(
+                    arg.get_all_aliases()
+                        .into_iter()
+                        .flatten()
+                        .map(String::from),
+                );
+                for name in mentioned_long_flags(&help_text(arg)) {
+                    mentions.insert((owner.clone(), name.to_string()));
+                }
+            }
+            for sub in command.get_subcommands() {
+                walk(sub, longs, mentions);
+            }
+        }
+
+        let mut command = Cli::command();
+        // `build` adds the generated `--help` and `--version`.
+        command.build();
+        let (mut longs, mut mentions) = (BTreeSet::new(), BTreeSet::new());
+        walk(&command, &mut longs, &mut mentions);
+        assert!(!mentions.is_empty(), "found no --flag mentions to check");
+
+        let unknown: Vec<_> = mentions
+            .iter()
+            .filter(|(_, name)| !longs.contains(name))
+            .map(|(owner, name)| format!("{owner} mentions --{name}"))
+            .collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    fn http_client_cli(extra: &[&str]) -> Cli {
+        let mut args = vec!["a2acli"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["config", "show"]);
+        Cli::try_parse_from(args).unwrap()
+    }
+
+    /// A file under the temp dir, unique to this process and `name`.
+    fn scratch_file(name: &str, contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("a2acli-unit-{name}-{}", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    /// The message of a usage error, which exits with status 2.
+    fn usage_message(error: CliError) -> String {
+        assert_eq!(error.exit_code(), 2, "{error}");
+        error.to_string()
+    }
+
+    #[test]
+    fn test_ca_cert_and_unix_socket_parse_as_paths() {
+        let cli = http_client_cli(&["--ca-cert", "/etc/ca.pem", "--unix-socket", "/run/a2a.sock"]);
+        assert_eq!(cli.ca_cert, Some(PathBuf::from("/etc/ca.pem")));
+        assert_eq!(cli.unix_socket, Some(PathBuf::from("/run/a2a.sock")));
+        assert!(needs_custom_http_client(&cli));
+    }
+
+    #[test]
+    fn test_only_a_connection_flag_asks_for_a_custom_http_client() {
+        assert!(!needs_custom_http_client(&http_client_cli(&[])));
+        assert!(needs_custom_http_client(&http_client_cli(&["--insecure"])));
+        assert!(needs_custom_http_client(&http_client_cli(&[
+            "--ca-cert",
+            "ca.pem"
+        ])));
+        assert!(needs_custom_http_client(&http_client_cli(&[
+            "--unix-socket",
+            "a2a.sock"
+        ])));
+    }
+
+    #[test]
+    fn test_ca_cert_cannot_be_combined_with_insecure() {
+        let cli = http_client_cli(&["--ca-cert", "ca.pem", "--insecure"]);
+        let message = usage_message(build_http_client(&cli).unwrap_err());
+        assert!(message.contains("--ca-cert and --insecure"), "{message}");
+    }
+
+    /// The path is only read when a command connects, so `config show` is
+    /// the one command that still works with a bad `--ca-cert`.
+    #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+    #[test]
+    fn test_an_unreadable_ca_cert_is_a_usage_error() {
+        let cli = http_client_cli(&["--ca-cert", "/nonexistent/ca.pem"]);
+        let message = usage_message(build_http_client(&cli).unwrap_err());
+        assert!(
+            message.contains("reading --ca-cert /nonexistent/ca.pem: "),
+            "{message}"
+        );
+    }
+
+    #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+    #[test]
+    fn test_a_ca_cert_file_without_certificates_is_a_usage_error() {
+        let path = scratch_file("ca-empty", "this is not a certificate\n");
+        let cli = http_client_cli(&["--ca-cert", path.to_str().unwrap()]);
+        let message = usage_message(build_http_client(&cli).unwrap_err());
+        let _ = std::fs::remove_file(&path);
+        assert!(message.ends_with("no PEM certificates found"), "{message}");
+    }
+
+    #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+    #[test]
+    fn test_a_ca_cert_file_with_a_certificate_builds_a_client() {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let pem = params.self_signed(&key).unwrap().pem();
+        let path = scratch_file("ca-valid", &pem);
+        let cli = http_client_cli(&["--ca-cert", path.to_str().unwrap()]);
+        let built = build_http_client(&cli);
+        let _ = std::fs::remove_file(&path);
+        built.unwrap();
+    }
+
+    #[cfg(not(any(feature = "rustls-tls", feature = "native-tls")))]
+    #[test]
+    fn test_ca_cert_is_refused_when_the_build_has_no_tls() {
+        let cli = http_client_cli(&["--ca-cert", "ca.pem"]);
+        let message = usage_message(build_http_client(&cli).unwrap_err());
+        assert!(message.contains("needs TLS support"), "{message}");
+    }
+
+    /// Dropped, not injected: `provenance` records every key that reached
+    /// the environment, so an empty one means neither did.
+    #[test]
+    fn test_a_discovered_dotenv_cannot_set_the_ca_cert_or_the_unix_socket() {
+        let path = scratch_file(
+            "discovered-dotenv",
+            "A2ACLI_CA_CERT=/tmp/ca.pem\nA2ACLI_UNIX_SOCKET=/tmp/a2a.sock\n",
+        );
+        let mut provenance = HashMap::new();
+        apply_dotenv_file(
+            &path,
+            ConfigSource::LocalFile,
+            true,
+            &HashSet::new(),
+            &mut provenance,
+        );
+        let _ = std::fs::remove_file(&path);
+
+        assert!(provenance.is_empty(), "{provenance:?}");
+    }
+
     #[test]
     fn test_cli_parse_push_config_create_command() {
         let cli = Cli::try_parse_from([
@@ -4111,10 +4480,183 @@ mod tests {
         assert!(matches!(err, CliError::A2A(_)));
     }
 
+    type Events = Vec<Result<StreamResponse, A2AError>>;
+
+    fn task_in(state: TaskState) -> Result<StreamResponse, A2AError> {
+        Ok(StreamResponse::Task(make_fixture_task(
+            "t", "c", state, "x",
+        )))
+    }
+
+    fn artifact_chunk() -> Result<StreamResponse, A2AError> {
+        Ok(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
+            task_id: "t".to_string(),
+            context_id: "c".to_string(),
+            artifact: Artifact {
+                artifact_id: "a".to_string(),
+                name: None,
+                description: None,
+                parts: vec![Part::text("chunk")],
+                metadata: None,
+                extensions: None,
+            },
+            append: None,
+            last_chunk: None,
+            metadata: None,
+        }))
+    }
+
+    /// An error as a client raises it for a failed connection: locally, so
+    /// with no details.
+    fn dropped() -> A2AError {
+        A2AError::internal("SSE stream error: connection reset")
+    }
+
+    fn stream_of(events: Events) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        Box::pin(stream::iter(events))
+    }
+
+    /// `events`, then a connection failure once `delay` has passed.
+    fn slow_cut(
+        events: Events,
+        delay: Duration,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        Box::pin(stream::iter(events).chain(stream::once(async move {
+            tokio::time::sleep(delay).await;
+            Err(dropped())
+        })))
+    }
+
+    /// Runs `task subscribe` over `first`, with `later` as the streams the
+    /// reconnects get.
+    async fn resubscribe(
+        timeout: &str,
+        first: BoxStream<'static, Result<StreamResponse, A2AError>>,
+        later: Vec<BoxStream<'static, Result<StreamResponse, A2AError>>>,
+    ) -> Result<(), CliError> {
+        let cli = parse_with_matches(&[
+            "--output",
+            "json",
+            "--poll-interval",
+            "1ms",
+            "--timeout",
+            timeout,
+            "task",
+            "subscribe",
+            "t",
+        ])
+        .0;
+        let client = A2AClient::new(TestTransport {
+            destroy_error: None,
+            subscriptions: Mutex::new(later.into()),
+        });
+        subscribe_with_resumption(client, first, "t".to_string(), None, &cli, &mut None).await
+    }
+
+    #[test]
+    fn test_only_a_locally_raised_internal_error_is_a_connection_failure() {
+        let from_agent =
+            A2AError::internal("stream failed").with_details(vec![a2a::TypedDetail::error_info(
+                "INTERNAL_ERROR",
+                a2a::errordetails::PROTOCOL_DOMAIN,
+                None,
+            )]);
+
+        assert!(is_connection_failure(&dropped()));
+        assert!(!is_connection_failure(&from_agent));
+        assert!(!is_connection_failure(&A2AError::task_not_found("t")));
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_reconnects_after_a_connection_failure() {
+        // Only the reconnect settles the task, so success proves it ran.
+        resubscribe(
+            "5s",
+            stream_of(vec![task_in(TaskState::Working), Err(dropped())]),
+            vec![stream_of(vec![task_in(TaskState::Completed)])],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_does_not_retry_an_error_the_agent_reported() {
+        let reported =
+            A2AError::internal("stream failed").with_details(vec![a2a::TypedDetail::error_info(
+                "INTERNAL_ERROR",
+                a2a::errordetails::PROTOCOL_DOMAIN,
+                None,
+            )]);
+        let err = resubscribe(
+            "5s",
+            stream_of(vec![task_in(TaskState::Working), Err(reported)]),
+            vec![stream_of(vec![task_in(TaskState::Completed)])],
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(&err, CliError::A2A(e) if e.message == "stream failed"));
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_does_not_reconnect_for_a_failure_after_the_task_settled() {
+        // A reconnect would find no stream and run into the timeout instead.
+        resubscribe(
+            "50ms",
+            stream_of(vec![task_in(TaskState::Completed), Err(dropped())]),
+            vec![],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_budget_starts_at_the_outage_not_at_launch() {
+        // A quiet stretch outlasts --timeout; the budget is for the outage
+        // that follows it.
+        resubscribe(
+            "30ms",
+            slow_cut(vec![], Duration::from_millis(80)),
+            vec![stream_of(vec![task_in(TaskState::Completed)])],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_budget_starts_over_once_events_flow_again() {
+        // The second outage begins after the first one's budget would have
+        // run out, but an event was printed in between.
+        resubscribe(
+            "100ms",
+            stream_of(vec![task_in(TaskState::Working), Err(dropped())]),
+            vec![
+                slow_cut(vec![artifact_chunk()], Duration::from_millis(150)),
+                stream_of(vec![task_in(TaskState::Completed)]),
+            ],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_gives_up_when_the_connection_never_comes_back() {
+        let err = resubscribe(
+            "30ms",
+            stream_of(vec![task_in(TaskState::Working), Err(dropped())]),
+            vec![],
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, CliError::Timeout { .. }));
+    }
+
     #[tokio::test]
     async fn test_test_transport_methods_return_unused_errors() {
         let transport = TestTransport {
             destroy_error: None,
+            subscriptions: Mutex::default(),
         };
         let params = ServiceParams::new();
 
