@@ -35,6 +35,7 @@ nav:
       - a2acli: quickstart/a2acli.md
   - Guides:
       - Transports: guides/transports.md
+      - The server: guides/server.md
   - Reference:
       - a2acli: reference/a2acli.md
 
