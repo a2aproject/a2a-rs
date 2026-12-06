@@ -2,24 +2,19 @@
 // Copyright A2A Contributors (https://github.com/a2aproject)
 // SPDX-License-Identifier: Apache-2.0
 
-// Two answers to one INPUT_REQUIRED (A2A v1.0.0 §3.4.3, docs/specification.md:634-635: "Agents can
-// request additional input mid-processing by transitioning a task to the `input-required` state";
-// "The client continues the interaction by sending a new message with the same `taskId`").
+// Admission of a message that continues a task (A2A v1.0.0 §3.4.3: "Agents can request additional
+// input mid-processing by transitioning a task to the `input-required` state"; "The client
+// continues the interaction by sending a new message with the same `taskId`").
 //
-// `prepare_task_for_execution` reads the task and checks that it is not terminal (handler.rs:1000-1011);
-// `execution_manager.start` registers the execution later (handler.rs:1117), after awaits, and refuses
-// only an execution that is still registered (handler.rs:133-140). An answer whose read happens
-// before another answer's whole turn, and whose start happens after it, is executed against the
-// question the other answer already consumed, on a task that is COMPLETED by then.
-//
-// The store below is the in-memory store with one read held back: the read itself happens, then the
-// request waits (a slow store; any `TaskStore` may take this long). Nothing else is changed. A runs in its
-// own task and B is released when A is done, or after 2 s. The test requires one executed answer and one
-// refused answer.
+// The handler reads the task, checks that it is not terminal, and registers the execution some
+// awaits later. Two answers to one question must not both be executed: the second must not run
+// against a question the first one consumed. A reply sent as soon as the question is visible must
+// not be refused because the asking turn's executor has yet to end its stream.
 
 use a2a::{
-    A2AError, ListTasksRequest, ListTasksResponse, Message, Part, Role, SendMessageRequest,
-    SendMessageResponse, StreamResponse, Task, TaskState, TaskStatus, TaskStatusUpdateEvent,
+    A2AError, CancelTaskRequest, GetTaskRequest, ListTasksRequest, ListTasksResponse, Message,
+    Part, Role, SendMessageConfiguration, SendMessageRequest, SendMessageResponse, StreamResponse,
+    Task, TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_server::task_store::TaskVersion;
 use a2a_server::{
@@ -147,6 +142,10 @@ fn send(text: &str, task_id: Option<&str>) -> SendMessageRequest {
     }
 }
 
+/// Two answers to one INPUT_REQUIRED. The store is the in-memory store with one read held back:
+/// the read itself happens, then the request waits (a slow store; any `TaskStore` may take this
+/// long). A runs in its own task and B is released when A is done, or after 2 s. One answer is
+/// executed and the other is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_answers_to_one_input_required_run_the_executor_once() {
     let calls = Arc::new(Mutex::new(vec![]));
@@ -188,7 +187,7 @@ async fn two_answers_to_one_input_required_run_the_executor_once() {
         .await
         .ok();
     if a_early.is_some() {
-        // A's execution unregisters after its last event is published (handler.rs:680)
+        // A's execution unregisters after its last event is published
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
@@ -373,4 +372,264 @@ async fn an_answer_during_a_running_turn_is_refused_as_in_progress() {
     assert_eq!(*calls.lock().unwrap(), vec!["start", "A"]);
     let stored = inner.get(&id).await.unwrap().unwrap();
     assert_eq!(stored.status.state, TaskState::Completed);
+}
+
+/// What the turn that asked does once `tail` is released.
+#[derive(Clone, Copy)]
+enum Then {
+    /// Ends its stream.
+    Ends,
+    /// Goes back to work, and completes the task on `done`.
+    Resumes,
+    /// Panics.
+    Panics,
+}
+
+/// Asks a question on the first turn ("start") and keeps its stream open until `tail` is
+/// released. An answer's turn completes the task.
+struct AskAndLinger {
+    calls: Arc<Mutex<Vec<String>>>,
+    tail: Arc<Notify>,
+    then: Then,
+    done: Arc<Notify>,
+}
+
+impl AgentExecutor for AskAndLinger {
+    fn execute(
+        &self,
+        ctx: ExecutorContext,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        let text = text_of(&ctx.message);
+        self.calls.lock().unwrap().push(text.clone());
+        let (task_id, context_id) = (ctx.task_id, ctx.context_id);
+        let status = move |state: TaskState| -> Result<StreamResponse, A2AError> {
+            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+                task_id: task_id.clone(),
+                context_id: context_id.clone(),
+                status: TaskStatus {
+                    state,
+                    message: None,
+                    timestamp: None,
+                },
+                metadata: None,
+            }))
+        };
+        if text != "start" {
+            return Box::pin(stream::once(async move { status(TaskState::Completed) }));
+        }
+        let (tail, then, done) = (self.tail.clone(), self.then, self.done.clone());
+        Box::pin(stream::unfold(0, move |step| {
+            let (tail, done, status) = (tail.clone(), done.clone(), status.clone());
+            async move {
+                match step {
+                    0 => Some((status(TaskState::InputRequired), 1)),
+                    1 => {
+                        tail.notified().await;
+                        match then {
+                            Then::Ends => None,
+                            Then::Resumes => Some((status(TaskState::Working), 2)),
+                            Then::Panics => panic!("the executor failed after it asked"),
+                        }
+                    }
+                    2 => {
+                        done.notified().await;
+                        Some((status(TaskState::Completed), 3))
+                    }
+                    _ => None,
+                }
+            }
+        }))
+    }
+
+    fn cancel(
+        &self,
+        _ctx: ExecutorContext,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        Box::pin(stream::empty())
+    }
+}
+
+/// A reply sent while the turn that asked is still registered.
+struct LingeringTurn {
+    handler: Arc<DefaultRequestHandler>,
+    calls: Arc<Mutex<Vec<String>>>,
+    tail: Arc<Notify>,
+    done: Arc<Notify>,
+    id: String,
+    reply: tokio::task::JoinHandle<Result<SendMessageResponse, A2AError>>,
+}
+
+/// Starts a task whose first turn asks and lingers, and replies as soon as the question is
+/// stored. The reply must still be waiting 200 ms later: a reply refused at once is back well
+/// within that window.
+async fn reply_to_a_lingering_turn(then: Then) -> LingeringTurn {
+    let calls = Arc::new(Mutex::new(vec![]));
+    let (tail, done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let handler = Arc::new(DefaultRequestHandler::new(
+        AskAndLinger {
+            calls: calls.clone(),
+            tail: tail.clone(),
+            then,
+            done: done.clone(),
+        },
+        InMemoryTaskStore::new(),
+    ));
+    let params = ServiceParams::new();
+
+    // returns with the question, while the executor's stream is still open
+    let mut start = send("start", None);
+    start.configuration = Some(SendMessageConfiguration {
+        accepted_output_modes: None,
+        task_push_notification_config: None,
+        history_length: None,
+        return_immediately: Some(true),
+    });
+    let task = match handler.send_message(&params, start).await.unwrap() {
+        SendMessageResponse::Task(t) => t,
+        other => panic!("expected a task, got {other:?}"),
+    };
+    assert_eq!(task.status.state, TaskState::InputRequired);
+    let id = task.id.clone();
+
+    let (h, i) = (handler.clone(), id.clone());
+    let mut reply = tokio::spawn(async move { h.send_message(&params, send("A", Some(&i))).await });
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut reply)
+        .await
+        .ok();
+    assert!(
+        early.is_none(),
+        "the reply did not wait for the turn that asked: {early:?}"
+    );
+    LingeringTurn {
+        handler,
+        calls,
+        tail,
+        done,
+        id,
+        reply,
+    }
+}
+
+/// A reply sent as soon as the question is stored, while the asking turn's executor has yet to
+/// end its stream, waits for that turn and is then answered. Refusing it would make a prompt
+/// client fail every time against an executor that ends its stream a moment after it asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_to_a_turn_that_asked_waits_for_it_to_end() {
+    let turn = reply_to_a_lingering_turn(Then::Ends).await;
+
+    turn.tail.notify_one();
+    let reply = tokio::time::timeout(Duration::from_secs(5), turn.reply)
+        .await
+        .expect("the reply did not finish")
+        .unwrap()
+        .unwrap();
+    match reply {
+        SendMessageResponse::Task(t) => assert_eq!(t.status.state, TaskState::Completed),
+        other => panic!("expected a task, got {other:?}"),
+    }
+    assert_eq!(*turn.calls.lock().unwrap(), vec!["start", "A"]);
+}
+
+/// If the asking turn's executor goes back to work instead of ending its stream, the waiting
+/// reply is refused as in progress, like any message sent during a running turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_is_refused_when_the_turn_that_asked_resumes_work() {
+    let turn = reply_to_a_lingering_turn(Then::Resumes).await;
+
+    turn.tail.notify_one();
+    let refused = tokio::time::timeout(Duration::from_secs(5), turn.reply)
+        .await
+        .expect("the reply did not finish")
+        .unwrap()
+        .expect_err("a reply to a turn that resumed work must be refused");
+    assert_eq!(
+        refused.code,
+        a2a::error_code::INVALID_REQUEST,
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.message,
+        format!("task execution is already in progress: {}", turn.id)
+    );
+
+    // the turn that asked completes the task by itself
+    turn.done.notify_one();
+    let params = ServiceParams::new();
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let req = GetTaskRequest {
+                id: turn.id.clone(),
+                history_length: None,
+                tenant: None,
+            };
+            let task = turn.handler.get_task(&params, req).await.unwrap();
+            if task.status.state == TaskState::Completed {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(completed.is_ok(), "the turn that asked did not complete");
+    assert_eq!(*turn.calls.lock().unwrap(), vec!["start"]);
+}
+
+/// A cancel of the task releases the waiting reply while the asking turn's stream is still
+/// open. The task is then terminal, so the reply is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_is_released_when_the_task_is_canceled() {
+    let turn = reply_to_a_lingering_turn(Then::Ends).await;
+
+    let req = CancelTaskRequest {
+        id: turn.id.clone(),
+        metadata: None,
+        tenant: None,
+    };
+    let canceled = turn
+        .handler
+        .cancel_task(&ServiceParams::new(), req)
+        .await
+        .unwrap();
+    assert_eq!(canceled.status.state, TaskState::Canceled);
+
+    let refused = tokio::time::timeout(Duration::from_secs(5), turn.reply)
+        .await
+        .expect("the reply still waits for a turn that was canceled")
+        .unwrap()
+        .expect_err("a reply to a canceled task must be refused");
+    assert_eq!(
+        refused.code,
+        a2a::error_code::UNSUPPORTED_OPERATION,
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.message,
+        format!("task {} has already reached a terminal state", turn.id)
+    );
+    turn.tail.notify_one();
+    assert_eq!(*turn.calls.lock().unwrap(), vec!["start"]);
+}
+
+/// If the asking turn's executor panics, the waiting reply is released. The execution was never
+/// deregistered, so the reply is refused as in progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_does_not_wait_for_a_turn_whose_executor_panicked() {
+    let turn = reply_to_a_lingering_turn(Then::Panics).await;
+
+    turn.tail.notify_one();
+    let refused = tokio::time::timeout(Duration::from_secs(5), turn.reply)
+        .await
+        .expect("the reply still waits for a turn whose driver is gone")
+        .unwrap()
+        .expect_err("the execution is still registered");
+    assert_eq!(
+        refused.code,
+        a2a::error_code::INVALID_REQUEST,
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.message,
+        format!("task execution is already in progress: {}", turn.id)
+    );
+    assert_eq!(*turn.calls.lock().unwrap(), vec!["start"]);
 }
