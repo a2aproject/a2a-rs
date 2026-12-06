@@ -225,7 +225,7 @@ impl ExecutionManager {
 /// items in order, as a subscription attached to an execution would. Unless they
 /// end with a terminal event or an error, the committed CANCELED follows as a
 /// status update, as `FinishCancelOnDrop` publishes it to an attached execution
-/// on every exit.
+/// on every exit. Built only when at least one subscription was waiting.
 struct ParkedCancel {
     waiters: Vec<oneshot::Sender<Resubscription>>,
     items: Vec<Result<StreamResponse, A2AError>>,
@@ -236,9 +236,6 @@ struct ParkedCancel {
 impl Drop for ParkedCancel {
     fn drop(&mut self) {
         let waiters = std::mem::take(&mut self.waiters);
-        if waiters.is_empty() {
-            return;
-        }
         let mut items = std::mem::take(&mut self.items);
         let closed = items.last().is_some_and(|item| match item {
             Ok(event) => is_terminal_event(event),
@@ -1415,6 +1412,7 @@ impl RequestHandler for DefaultRequestHandler {
         let (active_execution, mut parked) =
             match self.execution_manager.get_or_take_waiting(&req.id).await {
                 Ok(active) => (Some(active), None),
+                Err(waiters) if waiters.is_empty() => (None, None),
                 Err(waiters) => (
                     None,
                     Some(ParkedCancel {
