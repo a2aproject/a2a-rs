@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
-use tokio::sync::{OwnedMutexGuard, RwLock, broadcast, oneshot};
+use tokio::sync::{OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
 
 use crate::middleware::ServiceParams;
 use crate::pagination::resolve_page_size;
@@ -43,9 +43,25 @@ struct ActiveExecutionState {
     snapshot_task: Option<Task>,
 }
 
+/// Where a registered execution stands for a message that continues its task.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// The executor is at work: the message is refused.
+    Working,
+    /// The executor asked for input and has yet to end its stream: the
+    /// message waits.
+    Asked,
+    /// The execution is no longer registered.
+    Over,
+    /// The driver stopped without deregistering the execution: its executor
+    /// panicked.
+    Abandoned,
+}
+
 struct ActiveExecution {
     sender: broadcast::Sender<ExecutionEvent>,
     state: RwLock<ActiveExecutionState>,
+    turn: watch::Sender<Turn>,
 }
 
 impl ActiveExecution {
@@ -57,7 +73,39 @@ impl ActiveExecution {
                 sequence: 0,
                 snapshot_task: Some(task),
             }),
+            turn: watch::Sender::new(Turn::Working),
         })
+    }
+
+    /// Records where the turn stands as its executor reports a status.
+    fn follow(&self, event: &StreamResponse) {
+        let state = match event {
+            StreamResponse::Task(task) => &task.status.state,
+            StreamResponse::StatusUpdate(update) => &update.status.state,
+            _ => return,
+        };
+        let turn = match state {
+            TaskState::InputRequired => Turn::Asked,
+            _ => Turn::Working,
+        };
+        // `Over` stays: a cancel may have deregistered the execution already.
+        self.turn.send_if_modified(|current| {
+            let changed = *current != Turn::Over && *current != turn;
+            if changed {
+                *current = turn;
+            }
+            changed
+        });
+    }
+
+    /// Whether a message may continue the task: waits while the turn has
+    /// asked for input, then tells whether the execution deregistered (true)
+    /// or is still registered, its executor back at work or gone (false).
+    async fn gave_way(&self) -> bool {
+        let mut turn = self.turn.subscribe();
+        turn.wait_for(|turn| *turn != Turn::Asked)
+            .await
+            .is_ok_and(|turn| *turn == Turn::Over)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ExecutionEvent> {
@@ -126,7 +174,7 @@ struct ExecutionManager {
     /// One admission lock per task with a message in admission: a message
     /// that continues a task reads the task and registers its execution under
     /// it, so no other turn of that task can run between the read and the
-    /// registration. Entries are dropped by the last holder.
+    /// registration. Entries are dropped by the last holder or waiter.
     admissions: Mutex<HashMap<TaskId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -134,7 +182,7 @@ struct ExecutionManager {
 struct Admission {
     manager: Arc<ExecutionManager>,
     task_id: TaskId,
-    lock: Arc<tokio::sync::Mutex<()>>,
+    /// `None` while the lock is awaited.
     guard: Option<OwnedMutexGuard<()>>,
 }
 
@@ -146,8 +194,12 @@ impl Drop for Admission {
             .admissions
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // The map and this holder: nobody else holds or waits for the lock.
-        if Arc::strong_count(&self.lock) == 2 {
+        // This holder's reference is gone, and new ones are only taken under
+        // the map's lock: the map alone means nobody holds or waits.
+        if admissions
+            .get(&self.task_id)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
             admissions.remove(&self.task_id);
         }
     }
@@ -162,13 +214,15 @@ impl ExecutionManager {
                 .unwrap_or_else(PoisonError::into_inner);
             Arc::clone(admissions.entry(task_id.to_owned()).or_default())
         };
-        let guard = Arc::clone(&lock).lock_owned().await;
-        Admission {
+        // Built before the wait, so a waiter dropped at any point, even with
+        // the lock just handed to it, still clears its entry.
+        let mut admission = Admission {
             manager: Arc::clone(self),
             task_id: task_id.to_owned(),
-            lock,
-            guard: Some(guard),
-        }
+            guard: None,
+        };
+        admission.guard = Some(lock.lock_owned().await);
+        admission
     }
 
     fn waiting(&self) -> MutexGuard<'_, HashMap<TaskId, Vec<oneshot::Sender<Resubscription>>>> {
@@ -244,6 +298,26 @@ impl ExecutionManager {
         if should_remove {
             executions.remove(task_id);
         }
+        // Under the registry lock: a message that waited for this turn goes
+        // on to its own registration only after this one is gone.
+        active.turn.send_replace(Turn::Over);
+    }
+}
+
+/// Marks a turn abandoned if its driver stops without deregistering the
+/// execution, as when the executor panics: a message that waits for the turn
+/// must not wait for a driver that is gone.
+struct AbandonOnDrop(Arc<ActiveExecution>);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0.turn.send_if_modified(|turn| {
+            let abandoned = *turn != Turn::Over;
+            if abandoned {
+                *turn = Turn::Abandoned;
+            }
+            abandoned
+        });
     }
 }
 
@@ -659,6 +733,7 @@ async fn drive_execution(
     active: Arc<ActiveExecution>,
     exec_ctx: crate::ExecutorContext,
 ) {
+    let _abandon = AbandonOnDrop(Arc::clone(&active));
     let mut current_task = {
         let state = active.state.read().await;
         state.snapshot_task.clone()
@@ -683,6 +758,9 @@ async fn drive_execution(
                 answered = message;
                 tracked |= !message;
                 backfill_status_timestamp(&mut event);
+                // Before the status is stored, so a reply to it finds the turn
+                // at `Asked`.
+                active.follow(&event);
                 match apply_event_to_task(runtime.task_store.as_ref(), current_task.clone(), &event)
                     .await
                 {
@@ -1161,13 +1239,17 @@ impl DefaultRequestHandler {
         // the read and the registration.
         // The registry is checked first: while an earlier turn runs, its
         // events could be persisted between this read and the registration.
+        // A turn that asked for input stays registered until its executor
+        // ends its stream; a reply waits for that instead of being refused.
         let admission = match req.message.task_id.as_deref() {
             Some(task_id) => {
                 let admission = self.execution_manager.admit(task_id).await;
-                if self.execution_manager.get(task_id).await.is_some() {
-                    return Err(A2AError::invalid_request(format!(
-                        "task execution is already in progress: {task_id}"
-                    )));
+                if let Some(active) = self.execution_manager.get(task_id).await {
+                    if !active.gave_way().await {
+                        return Err(A2AError::invalid_request(format!(
+                            "task execution is already in progress: {task_id}"
+                        )));
+                    }
                 }
                 Some(admission)
             }
@@ -2270,6 +2352,63 @@ mod tests {
         assert_eq!(task.status.state, TaskState::InputRequired);
         assert!(handler.execution_manager.get(&task.id).await.is_none());
         task
+    }
+
+    #[tokio::test]
+    async fn an_admission_dropped_while_waiting_leaves_no_entry() {
+        let manager = Arc::new(ExecutionManager::default());
+        let first = manager.admit("t").await;
+        let mut second = Box::pin(manager.admit("t"));
+        assert!(futures::poll!(&mut second).is_pending());
+
+        // The lock is handed to the waiter, which is dropped before it runs
+        // again.
+        drop(first);
+        drop(second);
+
+        assert!(manager.admissions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_continuation_holds_its_admission_until_it_is_registered() {
+        let handler = Arc::new(make_input_required_handler());
+        let task = task_awaiting_input(&handler).await;
+
+        // Registration takes the registry's write lock, held back here.
+        let registry = handler.execution_manager.executions.read().await;
+        let answer = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            let req = send_req(Some(&task.id), None);
+            async move { handler.send_message(&ServiceParams::new(), req).await }
+        });
+        // Readers queue behind a waiting writer: the answer is at its
+        // registration once a read is no longer granted.
+        timeout(Duration::from_secs(5), async {
+            while handler.execution_manager.executions.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the answer did not reach its registration");
+
+        let mut next = Box::pin(handler.execution_manager.admit(&task.id));
+        assert!(
+            futures::poll!(&mut next).is_pending(),
+            "the admission was released before the execution was registered"
+        );
+        drop(next);
+        drop(registry);
+
+        let answered = timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the answer did not finish")
+            .unwrap()
+            .unwrap();
+        let mut state = None;
+        if let SendMessageResponse::Task(task) = answered {
+            state = Some(task.status.state);
+        }
+        assert_eq!(state, Some(TaskState::Completed));
     }
 
     fn make_message() -> Message {
