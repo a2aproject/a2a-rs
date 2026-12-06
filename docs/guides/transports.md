@@ -20,7 +20,7 @@ actually mount: a client will trust the card.
 
 ## JSON-RPC and REST
 
-Both are served by `a2a-server` and called by `a2a-client`. JSON-RPC answers on
+Both are served by `a2a-server-lf` and called by `a2a-client-lf`. JSON-RPC answers on
 one path; REST spreads the same operations across resource URLs. Mounting them
 is one router call each, and both share the same `RequestHandler`:
 
