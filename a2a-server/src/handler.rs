@@ -1549,13 +1549,23 @@ impl RequestHandler for DefaultRequestHandler {
                 "the agent card does not declare an extended agent card",
             )
         })?;
-        match &self.extended_agent_card {
-            Some(resolver) => resolver.resolve(params),
-            // A2A defines a code for exactly this condition.
-            // UNSUPPORTED_OPERATION would say the agent does not do extended
-            // cards at all, when the truth is that this deployment has not
-            // configured one — the client can act on that difference.
-            None => Err(A2AError::extended_card_not_configured()),
+        match (
+            &self.extended_agent_card,
+            self.capabilities.extended_agent_card,
+        ) {
+            (Some(resolver), _) => resolver.resolve(params),
+            // A2A defines a code for exactly this condition: the card
+            // declares an extended card, but this deployment has not
+            // configured one. The client can act on that difference.
+            (None, Some(true)) => Err(A2AError::extended_card_not_configured()),
+            // §3.3.4: when `extendedAgentCard` is "false or not present" the
+            // operation MUST be UNSUPPORTED_OPERATION. Undeclared stays
+            // permissive above when a card is configured (no embedder that
+            // serves one breaks); with none configured the call could never
+            // succeed, so it says what the spec says instead.
+            (None, _) => Err(A2AError::unsupported_operation(
+                "the agent card does not declare an extended agent card",
+            )),
         }
     }
 }
@@ -7015,6 +7025,46 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, error_code::EXTENDED_CARD_NOT_CONFIGURED);
         assert_ne!(error.code, error_code::UNSUPPORTED_OPERATION);
+    }
+
+    /// §3.3.4: `extendedAgentCard` "false or not present" MUST answer
+    /// UNSUPPORTED_OPERATION. An embedder that never mentions extended cards
+    /// (the default handler) does not support them, so it must not claim the
+    /// card is merely unconfigured.
+    #[tokio::test]
+    async fn test_undeclared_and_unconfigured_extended_card_is_unsupported() {
+        let error = make_handler()
+            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
+
+        // The same when other capabilities are declared but this one is not.
+        let error = make_handler()
+            .with_capabilities(AgentCapabilities {
+                streaming: Some(true),
+                push_notifications: Some(false),
+                extensions: None,
+                extended_agent_card: None,
+            })
+            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
+    }
+
+    /// Undeclared stays permissive when a card is configured: replacing the
+    /// capabilities after configuring a card (leaving the field `None`) must
+    /// not stop the card from being served.
+    #[tokio::test]
+    async fn test_undeclared_but_configured_extended_card_is_still_served() {
+        let card = make_handler()
+            .with_extended_agent_card(extended_card("secret skills"))
+            .with_capabilities(AgentCapabilities::default())
+            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .await
+            .unwrap();
+        assert_eq!(card.name, "secret skills");
     }
 
     /// The capability gate from #203 runs first: a card declaring
