@@ -4,7 +4,7 @@
 use a2a::A2AError;
 use async_trait::async_trait;
 use axum::extract::Query;
-use axum::http::{HeaderMap, Uri};
+use axum::http::{HeaderMap, Uri, header};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -39,6 +39,28 @@ pub fn check_a2a_version(params: &ServiceParams) -> Result<(), A2AError> {
         Some(SUPPORTED_MAJOR_VERSION) => Ok(()),
         _ => Err(A2AError::version_not_supported(requested)),
     }
+}
+
+/// Check whether `Content-Type` names a JSON media type (`application/json`
+/// or an `application/*+json` subtype such as `application/a2a+json`),
+/// case-insensitively and ignoring parameters such as `; charset=utf-8`.
+pub(crate) fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let media_type = value.split(';').next().unwrap_or("").trim();
+    let Some((ty, subtype)) = media_type.split_once('/') else {
+        return false;
+    };
+    if !ty.eq_ignore_ascii_case("application") {
+        return false;
+    }
+    subtype.eq_ignore_ascii_case("json")
+        || (subtype.len() > "+json".len()
+            && subtype[subtype.len() - "+json".len()..].eq_ignore_ascii_case("+json"))
 }
 
 /// Build [`ServiceParams`] from an axum [`HeaderMap`].
