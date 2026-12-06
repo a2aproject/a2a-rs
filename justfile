@@ -61,7 +61,7 @@ coverage-lcov:
 
 # Run the helloworld example
 example:
-    cargo run -p helloworld
+    cargo run --bin helloworld-server --package examples
 
 # Install the docs toolchain into .venv-docs (needs Python 3.11 or newer)
 docs-install:
@@ -75,6 +75,10 @@ docs: docs-install
 # Build the docs site into site/, failing on any warning
 docs-build: docs-install
     .venv-docs/bin/mkdocs build --strict
+
+# Export the docs as plain Markdown for the A2A site to mount
+docs-export out='docs-export': docs-install
+    .venv-docs/bin/python scripts/export_docs.py {{out}}
 
 # Clean build artifacts
 clean:
