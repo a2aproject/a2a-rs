@@ -618,8 +618,8 @@ fn protojson_json_response<T: ProtoJsonPayload>(value: &T) -> axum::response::Re
     }
 }
 
-/// A success body names the A2A media type, `application/a2a+json`, not
-/// axum's default `application/json`; an error body keeps the default.
+/// Every HTTP+JSON body names the A2A media type, `application/a2a+json`
+/// (§11), not axum's default `application/json`: success and error alike.
 fn with_content_type(
     mut response: axum::response::Response,
     content_type: &'static str,
@@ -705,9 +705,12 @@ fn rest_violation_response(violation: FieldViolation) -> axum::response::Respons
 
 fn rest_error_response(err: A2AError) -> axum::response::Response {
     let (status, body) = rest_error_envelope(err);
-    // The body is google.rpc.Status, not an RFC 9457 problem document, and
-    // `application/json` is what the Go and .NET clients parse an error from.
-    (status, Json(body)).into_response()
+    // A2A 1.0.1 §11: an HTTP+JSON error body (google.rpc.Status, not an
+    // RFC 9457 problem document) is `application/a2a+json` like any other.
+    // Every official client reads an error from it: Go and .NET accept
+    // either JSON type, and Java, Python and this crate's client parse the
+    // body whatever its type.
+    with_content_type((status, Json(body)).into_response(), "application/a2a+json")
 }
 
 fn rest_error_envelope(err: A2AError) -> (StatusCode, RestErrorEnvelope) {
@@ -976,8 +979,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rest_error_response_content_type_is_json() {
-        // Go and .NET clients parse an error body only from this type.
+    async fn test_rest_error_response_content_type_is_a2a_json() {
+        // A2A 1.0.1 §11: errors use the A2A media type, like success bodies.
         let resp = rest_error_response(A2AError::task_not_found("missing"));
         assert_eq!(
             resp.headers()
@@ -985,8 +988,53 @@ mod tests {
                 .unwrap()
                 .to_str()
                 .unwrap(),
-            "application/json"
+            "application/a2a+json"
         );
+    }
+
+    /// The same through the router, for each way an error is produced: a
+    /// handler error (unknown task), an undecodable body, and an
+    /// unsupported version. a2a-tck HTTP_JSON-SVC-001.
+    #[tokio::test]
+    async fn test_routed_errors_are_a2a_json() {
+        let requests = [
+            Request::builder()
+                .header("a2a-version", "1.0")
+                .uri("/tasks/nonexistent")
+                .method("GET")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .header("a2a-version", "1.0")
+                .uri(REST_SEND_MESSAGE_PATH)
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from("{not json"))
+                .unwrap(),
+            Request::builder()
+                .header("a2a-version", "9.9")
+                .uri("/tasks/nonexistent")
+                .method("GET")
+                .body(Body::empty())
+                .unwrap(),
+        ];
+        for req in requests {
+            let uri = req.uri().clone();
+            let resp = make_app().oneshot(req).await.unwrap();
+            assert!(resp.status().is_client_error(), "{uri}: {}", resp.status());
+            assert_eq!(
+                resp.headers()
+                    .get("content-type")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "application/a2a+json",
+                "{uri}"
+            );
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(payload["error"]["code"].is_number(), "{uri}: {payload}");
+        }
     }
 
     #[tokio::test]
@@ -1981,7 +2029,8 @@ mod tests {
     }
 
     /// Input axum rejects before a handler runs gets the google.rpc.Status
-    /// body of every other REST error (§11.6), not axum's plain-text rejection.
+    /// body and the `application/a2a+json` media type of every other REST
+    /// error (§11.6), not axum's plain-text rejection.
     #[tokio::test]
     async fn test_extractor_rejections_answer_google_rpc_status() {
         let requests = [
@@ -2037,7 +2086,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{target}");
             assert_eq!(
                 resp.headers().get("content-type").unwrap(),
-                "application/json",
+                "application/a2a+json",
                 "{target}"
             );
             let body = resp.into_body().collect().await.unwrap().to_bytes();
