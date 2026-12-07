@@ -15,6 +15,7 @@
 
 use a2a::A2AError;
 
+// --8<-- [start:page-size]
 /// Page size used when the caller does not ask for one.
 pub const DEFAULT_PAGE_SIZE: usize = 50;
 
@@ -34,6 +35,7 @@ pub fn resolve_page_size(requested: Option<i32>) -> usize {
         _ => DEFAULT_PAGE_SIZE,
     }
 }
+// --8<-- [end:page-size]
 
 /// Resolve a caller's page token into the offset of the first entry to serve.
 ///
