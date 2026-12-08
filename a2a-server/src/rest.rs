@@ -2465,11 +2465,25 @@ mod tests {
                 .body(axum::body::Body::empty())
                 .unwrap();
             let resp = make_app().oneshot(req).await.unwrap();
-            assert_eq!(resp.status().as_u16(), *expected_status, "{method} {uri}: status");
-            assert_eq!(resp.headers().get("content-type").and_then(|v|v.to_str().ok()),Some("application/a2a+json"),"{method} {uri}: content-type");
+            assert_eq!(
+                resp.status().as_u16(),
+                *expected_status,
+                "{method} {uri}: status"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/a2a+json"),
+                "{method} {uri}: content-type"
+            );
             let bytes = resp.into_body().collect().await.unwrap().to_bytes();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(body["error"]["status"].as_str().unwrap_or(""), *expected_grpc, "{method} {uri}: grpc");
+            assert_eq!(
+                body["error"]["status"].as_str().unwrap_or(""),
+                *expected_grpc,
+                "{method} {uri}: grpc"
+            );
         }
     }
 
@@ -2478,19 +2492,25 @@ mod tests {
         install_crypto_provider();
         let big = vec![b'x'; crate::jsonrpc::MAX_REQUEST_BODY_BYTES + 1];
         let req = Request::builder()
-            .header("a2a-version","1.0").header("content-type","application/json")
-            .method("POST").uri("/message:send")
-            .body(axum::body::Body::from(big)).unwrap();
+            .header("a2a-version", "1.0")
+            .header("content-type", "application/json")
+            .method("POST")
+            .uri("/message:send")
+            .body(axum::body::Body::from(big))
+            .unwrap();
         let resp = make_app().oneshot(req).await.unwrap();
         assert_eq!(resp.status().as_u16(), 413);
-        assert_eq!(resp.headers().get("content-type").and_then(|v|v.to_str().ok()),Some("application/a2a+json"));
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/a2a+json")
+        );
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"]["status"].as_str(), Some("INVALID_ARGUMENT"));
     }
-
 }
-
 
 async fn handle_not_found() -> axum::response::Response {
     rest_error_response(A2AError::task_not_found("route"))
@@ -2498,7 +2518,10 @@ async fn handle_not_found() -> axum::response::Response {
 
 async fn handle_method_not_allowed() -> axum::response::Response {
     let (_, body) = rest_error_envelope(A2AError::method_not_found("method"));
-    with_content_type((StatusCode::METHOD_NOT_ALLOWED, Json(body)).into_response(), "application/a2a+json")
+    with_content_type(
+        (StatusCode::METHOD_NOT_ALLOWED, Json(body)).into_response(),
+        "application/a2a+json",
+    )
 }
 
 #[cfg(test)]
