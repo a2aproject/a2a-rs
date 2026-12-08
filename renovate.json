@@ -11,7 +11,46 @@
   "commitBody": "Signed-off-by: a2aproject-automation[bot] <297102843+a2aproject-automation[bot]@users.noreply.github.com>",
   "enabledManagers": [
     "cargo",
-    "github-actions"
+    "github-actions",
+    "custom.regex"
+  ],
+  "customManagers": [
+    {
+      "description": "Live interop pins in the CLI plugin interop workflow: the a2a-cli release.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/cli-plugin-interop\\.yml$/"
+      ],
+      "matchStrings": [
+        "A2A_CLI_VERSION: (?<currentValue>\\S+)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "a2aproject/a2a-cli"
+    },
+    {
+      "description": "Live interop pins: the SLIM gateway image, tag and multi-arch digest.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/cli-plugin-interop\\.yml$/"
+      ],
+      "matchStrings": [
+        "SLIM_GATEWAY_IMAGE: ghcr\\.io/agntcy/slim:(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker",
+      "depNameTemplate": "ghcr.io/agntcy/slim"
+    },
+    {
+      "description": "Live interop pins: the Go echo agent, a commit SHA with its tag in the trailing comment.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/cli-plugin-interop\\.yml$/"
+      ],
+      "matchStrings": [
+        "SLIM_A2A_GO_REF: (?<currentDigest>[a-f0-9]{40}) # (?<currentValue>\\S+)"
+      ],
+      "datasourceTemplate": "github-tags",
+      "depNameTemplate": "agntcy/slim-a2a-go"
+    }
   ],
   "labels": [
     "dependencies"
@@ -72,6 +111,17 @@
         "github-actions"
       ],
       "groupName": "github actions"
+    },
+    {
+      "description": "The live interop pins are tested as a set, so they move in one PR, majors included. Listed after \"patch and minor\" so this group wins.",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchFileNames": [
+        ".github/workflows/cli-plugin-interop.yml"
+      ],
+      "groupName": "live interop pins",
+      "separateMajorMinor": false
     },
     {
       "description": "Security fixes override every restriction above, including the rustls cap. That cap is not temporary -- mls-rs-crypto-awslc pins aws-lc-rs exactly at every release (=1.16.2 at 0.23, =1.16.3 at 0.25), so it is policy upstream rather than a lapse -- and a long-lived allowedVersions must not be able to silently swallow a CVE fix. Mirrors the pattern in agntcy/slim's renovate.json.",
