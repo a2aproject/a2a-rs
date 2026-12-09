@@ -9,10 +9,10 @@ use axum::{
     Json,
     body::Bytes,
     extract::{
-        OriginalUri, Path, Query, Request, State,
+        Extension, OriginalUri, Path, Query, Request, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -25,7 +25,7 @@ use std::collections::HashMap;
 
 use crate::handler::RequestHandler;
 use crate::middleware::{
-    ServiceParams, add_query_version, check_a2a_version, extract_service_params,
+    CallContext, add_query_version, extract_service_params, negotiate_version,
 };
 use crate::sse;
 
@@ -78,6 +78,8 @@ impl<H: RequestHandler> Clone for RestState<H> {
 /// match `/{tenant}/tasks/**`.
 pub fn rest_router<H: RequestHandler>(handler: Arc<H>) -> axum::Router {
     let state = RestState { handler };
+    let negotiate =
+        axum::middleware::from_fn_with_state(state.clone(), negotiate_rest_version::<H>);
     axum::Router::new()
         .route(
             REST_SEND_MESSAGE_PATH,
@@ -167,19 +169,29 @@ pub fn rest_router<H: RequestHandler>(handler: Arc<H>) -> axum::Router {
             "/{tenant}/extendedAgentCard",
             axum::routing::get(handle_get_extended_agent_card::<H>),
         )
-        .route_layer(axum::middleware::from_fn(validate_protocol_version))
+        .route_layer(negotiate)
         .layer(axum::extract::DefaultBodyLimit::max(
             crate::jsonrpc::MAX_REQUEST_BODY_BYTES,
         ))
         .with_state(state)
 }
 
-/// §3.6.2 for every REST operation, ahead of any handler.
-async fn validate_protocol_version(request: Request, next: Next) -> Response {
+/// §3.6.2 for every REST operation, ahead of any handler. The handlers read
+/// the [`CallContext`] this leaves in the request extensions, so a version
+/// given in the query string reaches them too.
+async fn negotiate_rest_version<H: RequestHandler>(
+    State(state): State<RestState<H>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let mut params = extract_service_params(request.headers());
     add_query_version(&mut params, request.uri());
-    match check_a2a_version(&params) {
-        Ok(()) => next.run(request).await,
+    match negotiate_version(&params, state.handler.supported_versions()) {
+        Ok(version) => {
+            let ctx = CallContext::new("", params).with_version(version);
+            request.extensions_mut().insert(ctx);
+            next.run(request).await
+        }
         Err(error) => rest_error_response(error),
     }
 }
@@ -249,7 +261,7 @@ async fn handle_send_message<H: RequestHandler>(
     // `None` on the plain binding, which has no path parameter; a tenant that
     // fails to decode is a 400 before the handler, as on the task routes.
     tenant: Option<Path<String>>,
-    headers: HeaderMap,
+    Extension(mut ctx): Extension<CallContext>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> impl IntoResponse {
     let tenant = tenant.map(|Path(tenant)| tenant);
@@ -265,8 +277,8 @@ async fn handle_send_message<H: RequestHandler>(
         Ok(tenant) => tenant,
         Err(response) => return *response,
     };
-    let params = extract_service_params(&headers);
-    match state.handler.send_message(&params, req).await {
+    ctx.method = methods::SEND_MESSAGE.to_owned();
+    match state.handler.send_message(&ctx, req).await {
         Ok(resp) => protojson_json_response(&resp),
         Err(e) => rest_error_response(e),
     }
@@ -275,7 +287,7 @@ async fn handle_send_message<H: RequestHandler>(
 async fn handle_stream_message<H: RequestHandler>(
     State(state): State<RestState<H>>,
     tenant: Option<Path<String>>,
-    headers: HeaderMap,
+    Extension(mut ctx): Extension<CallContext>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> impl IntoResponse {
     let tenant = tenant.map(|Path(tenant)| tenant);
@@ -291,8 +303,8 @@ async fn handle_stream_message<H: RequestHandler>(
         Ok(tenant) => tenant,
         Err(response) => return *response,
     };
-    let params = extract_service_params(&headers);
-    match state.handler.send_streaming_message(&params, req).await {
+    ctx.method = methods::SEND_STREAMING_MESSAGE.to_owned();
+    match state.handler.send_streaming_message(&ctx, req).await {
         Ok(stream) => rest_sse(protojson_stream(stream)),
         Err(e) => rest_error_response(e),
     }
@@ -306,7 +318,7 @@ pub struct GetTaskQuery {
 
 async fn handle_get_task_inner<H: RequestHandler>(
     state: RestState<H>,
-    params: ServiceParams,
+    mut ctx: CallContext,
     TaskPath { tenant, id }: TaskPath,
     query: GetTaskQuery,
 ) -> axum::response::Response {
@@ -315,7 +327,8 @@ async fn handle_get_task_inner<H: RequestHandler>(
         history_length: query.history_length,
         tenant,
     };
-    match state.handler.get_task(&params, req).await {
+    ctx.method = methods::GET_TASK.to_owned();
+    match state.handler.get_task(&ctx, req).await {
         Ok(task) => protojson_json_response(&task),
         Err(e) => rest_error_response(e),
     }
@@ -326,21 +339,20 @@ async fn handle_get_task_or_subscribe<H: RequestHandler>(
     OriginalUri(original_uri): OriginalUri,
     Path(path): Path<TaskPath>,
     query: Result<Query<GetTaskQuery>, QueryRejection>,
-    headers: HeaderMap,
+    Extension(ctx): Extension<CallContext>,
 ) -> impl IntoResponse {
     let Query(query) = match query {
         Ok(query) => query,
         Err(rejection) => return rest_payload_error_response(rejection.body_text()),
     };
-    let params = extract_service_params(&headers);
     // Check the raw URI before stripping from the decoded ID: an encoded colon
     // belongs to the ID and is not an action separator.
     if let Some(task_id) = task_id_for_action(&original_uri, &path.id, "subscribe") {
         let id = task_id.to_string();
-        return handle_subscribe_to_task_inner(state, params, id, path.tenant).await;
+        return handle_subscribe_to_task_inner(state, ctx, id, path.tenant).await;
     }
 
-    handle_get_task_inner(state, params, path, query).await
+    handle_get_task_inner(state, ctx, path, query).await
 }
 
 #[derive(Deserialize)]
@@ -367,14 +379,13 @@ async fn handle_list_tasks<H: RequestHandler>(
     State(state): State<RestState<H>>,
     tenant: Option<Path<String>>,
     query: Result<Query<ListTasksQuery>, QueryRejection>,
-    headers: HeaderMap,
+    Extension(mut ctx): Extension<CallContext>,
 ) -> impl IntoResponse {
     let tenant = tenant.map(|Path(tenant)| tenant);
     let Query(query) = match query {
         Ok(query) => query,
         Err(rejection) => return rest_payload_error_response(rejection.body_text()),
     };
-    let params = extract_service_params(&headers);
     let status = match query.status {
         Some(s) => match serde_json::from_value::<TaskState>(serde_json::Value::String(s)) {
             // The proto's default: no filter, as the JSON-RPC and gRPC
@@ -397,7 +408,8 @@ async fn handle_list_tasks<H: RequestHandler>(
         include_artifacts: query.include_artifacts,
         tenant,
     };
-    match state.handler.list_tasks(&params, req).await {
+    ctx.method = methods::LIST_TASKS.to_owned();
+    match state.handler.list_tasks(&ctx, req).await {
         Ok(resp) => protojson_json_response(&resp),
         Err(e) => rest_error_response(e),
     }
@@ -405,7 +417,7 @@ async fn handle_list_tasks<H: RequestHandler>(
 
 async fn handle_cancel_task_inner<H: RequestHandler>(
     state: RestState<H>,
-    params: ServiceParams,
+    mut ctx: CallContext,
     id: String,
     tenant: Option<String>,
     body: Bytes,
@@ -434,7 +446,8 @@ async fn handle_cancel_task_inner<H: RequestHandler>(
         Ok(tenant) => tenant,
         Err(response) => return *response,
     };
-    match state.handler.cancel_task(&params, req).await {
+    ctx.method = methods::CANCEL_TASK.to_owned();
+    match state.handler.cancel_task(&ctx, req).await {
         Ok(task) => protojson_json_response(&task),
         Err(e) => rest_error_response(e),
     }
@@ -444,16 +457,15 @@ async fn handle_post_task_action<H: RequestHandler>(
     State(state): State<RestState<H>>,
     OriginalUri(original_uri): OriginalUri,
     Path(TaskPath { tenant, id }): Path<TaskPath>,
-    headers: HeaderMap,
+    Extension(ctx): Extension<CallContext>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let params = extract_service_params(&headers);
     // Distinguish a literal action separator from a colon encoded in the ID.
     if let Some(task_id) = task_id_for_action(&original_uri, &id, "cancel") {
-        return handle_cancel_task_inner(state, params, task_id.to_string(), tenant, body).await;
+        return handle_cancel_task_inner(state, ctx, task_id.to_string(), tenant, body).await;
     }
     if let Some(task_id) = task_id_for_action(&original_uri, &id, "subscribe") {
-        return handle_subscribe_to_task_inner(state, params, task_id.to_string(), tenant).await;
+        return handle_subscribe_to_task_inner(state, ctx, task_id.to_string(), tenant).await;
     }
 
     rest_error_response(A2AError::invalid_request("unsupported task action"))
@@ -462,21 +474,21 @@ async fn handle_post_task_action<H: RequestHandler>(
 async fn handle_cancel_task_legacy<H: RequestHandler>(
     State(state): State<RestState<H>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    Extension(ctx): Extension<CallContext>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let params = extract_service_params(&headers);
-    handle_cancel_task_inner(state, params, id, None, body).await
+    handle_cancel_task_inner(state, ctx, id, None, body).await
 }
 
 async fn handle_subscribe_to_task_inner<H: RequestHandler>(
     state: RestState<H>,
-    params: ServiceParams,
+    mut ctx: CallContext,
     id: String,
     tenant: Option<String>,
 ) -> axum::response::Response {
     let req = SubscribeToTaskRequest { id, tenant };
-    match state.handler.subscribe_to_task(&params, req).await {
+    ctx.method = methods::SUBSCRIBE_TO_TASK.to_owned();
+    match state.handler.subscribe_to_task(&ctx, req).await {
         Ok(stream) => rest_sse(protojson_stream(stream)),
         Err(e) => rest_error_response(e),
     }
@@ -485,10 +497,9 @@ async fn handle_subscribe_to_task_inner<H: RequestHandler>(
 async fn handle_subscribe_to_task_legacy<H: RequestHandler>(
     State(state): State<RestState<H>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    Extension(ctx): Extension<CallContext>,
 ) -> impl IntoResponse {
-    let params = extract_service_params(&headers);
-    handle_subscribe_to_task_inner(state, params, id, None).await
+    handle_subscribe_to_task_inner(state, ctx, id, None).await
 }
 
 #[derive(Deserialize)]
@@ -503,7 +514,7 @@ pub struct ListPushConfigsQuery {
 async fn handle_create_push_config<H: RequestHandler>(
     State(state): State<RestState<H>>,
     Path(TaskPath { tenant, id }): Path<TaskPath>,
-    headers: HeaderMap,
+    Extension(mut ctx): Extension<CallContext>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> impl IntoResponse {
     let Json(raw_config) = match body {
@@ -518,8 +529,8 @@ async fn handle_create_push_config<H: RequestHandler>(
         Ok(tenant) => tenant,
         Err(response) => return *response,
     };
-    let params = extract_service_params(&headers);
-    match state.handler.create_push_config(&params, req).await {
+    ctx.method = methods::CREATE_PUSH_CONFIG.to_owned();
+    match state.handler.create_push_config(&ctx, req).await {
         Ok(resp) => protojson_json_response(&resp),
         Err(e) => rest_error_response(e),
     }
@@ -532,15 +543,15 @@ async fn handle_get_push_config<H: RequestHandler>(
         id,
         config_id,
     }): Path<PushConfigPath>,
-    headers: HeaderMap,
+    Extension(mut ctx): Extension<CallContext>,
 ) -> impl IntoResponse {
-    let params = extract_service_params(&headers);
     let req = GetTaskPushNotificationConfigRequest {
         task_id: id,
         id: config_id,
         tenant,
     };
-    match state.handler.get_push_config(&params, req).await {
+    ctx.method = methods::GET_PUSH_CONFIG.to_owned();
+    match state.handler.get_push_config(&ctx, req).await {
         Ok(resp) => protojson_json_response(&resp),
         Err(e) => rest_error_response(e),
     }
@@ -550,20 +561,20 @@ async fn handle_list_push_configs<H: RequestHandler>(
     State(state): State<RestState<H>>,
     Path(TaskPath { tenant, id }): Path<TaskPath>,
     query: Result<Query<ListPushConfigsQuery>, QueryRejection>,
-    headers: HeaderMap,
+    Extension(mut ctx): Extension<CallContext>,
 ) -> impl IntoResponse {
     let Query(query) = match query {
         Ok(query) => query,
         Err(rejection) => return rest_payload_error_response(rejection.body_text()),
     };
-    let params = extract_service_params(&headers);
     let req = ListTaskPushNotificationConfigsRequest {
         task_id: id,
         page_size: query.page_size,
         page_token: query.page_token,
         tenant,
     };
-    match state.handler.list_push_configs(&params, req).await {
+    ctx.method = methods::LIST_PUSH_CONFIGS.to_owned();
+    match state.handler.list_push_configs(&ctx, req).await {
         Ok(resp) => protojson_json_response(&resp),
         Err(e) => rest_error_response(e),
     }
@@ -576,15 +587,15 @@ async fn handle_delete_push_config<H: RequestHandler>(
         id,
         config_id,
     }): Path<PushConfigPath>,
-    headers: HeaderMap,
+    Extension(mut ctx): Extension<CallContext>,
 ) -> impl IntoResponse {
-    let params = extract_service_params(&headers);
     let req = DeleteTaskPushNotificationConfigRequest {
         task_id: id,
         id: config_id,
         tenant,
     };
-    match state.handler.delete_push_config(&params, req).await {
+    ctx.method = methods::DELETE_PUSH_CONFIG.to_owned();
+    match state.handler.delete_push_config(&ctx, req).await {
         // google.protobuf.Empty, as ProtoJSON spells it: a client that
         // parses every success body (a2a-python) needs one.
         Ok(()) => with_content_type(
@@ -598,12 +609,12 @@ async fn handle_delete_push_config<H: RequestHandler>(
 async fn handle_get_extended_agent_card<H: RequestHandler>(
     State(state): State<RestState<H>>,
     tenant: Option<Path<String>>,
-    headers: HeaderMap,
+    Extension(mut ctx): Extension<CallContext>,
 ) -> impl IntoResponse {
     let tenant = tenant.map(|Path(tenant)| tenant);
-    let params = extract_service_params(&headers);
     let req = GetExtendedAgentCardRequest { tenant };
-    match state.handler.get_extended_agent_card(&params, req).await {
+    ctx.method = methods::GET_EXTENDED_AGENT_CARD.to_owned();
+    match state.handler.get_extended_agent_card(&ctx, req).await {
         Ok(card) => protojson_json_response(&card),
         Err(e) => rest_error_response(e),
     }
@@ -2085,6 +2096,41 @@ mod tests {
 
         let uri = format!("{REST_SEND_MESSAGE_PATH}?A2A-Version=99.0");
         assert_version_not_supported(send_message_with_version(&uri, None).await).await;
+    }
+
+    /// §3.6.2: a 1.1 request is refused until the handler serves 1.1. Then
+    /// the negotiated version reaches the handler, from the header or from
+    /// the query string, which used to be checked and then dropped.
+    #[tokio::test]
+    async fn test_version_negotiation_reaches_the_handler() {
+        let get = |handler: Arc<CapturingHandler>, uri: &str, header: Option<&str>| {
+            let mut req = Request::builder().uri(uri);
+            if let Some(version) = header {
+                req = req.header("a2a-version", version);
+            }
+            let req = req.body(Body::empty()).unwrap();
+            async move { rest_router(handler).oneshot(req).await.unwrap() }
+        };
+
+        let (default, _) = CapturingHandler::new();
+        assert_version_not_supported(get(default.clone(), "/tasks/t1", Some("1.1")).await).await;
+        assert_eq!(default.take_context("get_task"), None);
+
+        let (both, captured) = CapturingHandler::supporting(&[A2AVersion::V1_0, A2AVersion::V1_1]);
+        for (uri, header, version) in [
+            ("/tasks/t1", Some("1.1"), A2AVersion::V1_1),
+            ("/tasks/t1?A2A-Version=1.1", None, A2AVersion::V1_1),
+            ("/tasks/t1?A2A-Version=1.1", Some("1.0"), A2AVersion::V1_0),
+        ] {
+            let resp = get(both.clone(), uri, header).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri} {header:?}");
+            assert_eq!(
+                both.take_context("get_task"),
+                Some((methods::GET_TASK.to_owned(), version)),
+                "{uri} {header:?}"
+            );
+        }
+        assert_header_captured(&captured, "get_task", "a2a-version", "1.0");
     }
 
     /// Input axum rejects before a handler runs gets the google.rpc.Status

@@ -683,89 +683,93 @@ impl ItkHandler {
 
 #[async_trait]
 impl a2a_server::RequestHandler for ItkHandler {
+    fn supported_versions(&self) -> &[a2a::A2AVersion] {
+        self.inner.supported_versions()
+    }
+
     async fn send_message(
         &self,
-        params: &a2a_server::ServiceParams,
+        ctx: &a2a_server::CallContext,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError> {
-        self.inner.send_message(params, req).await
+        self.inner.send_message(ctx, req).await
     }
 
     async fn send_streaming_message(
         &self,
-        params: &a2a_server::ServiceParams,
+        ctx: &a2a_server::CallContext,
         req: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-        self.inner.send_streaming_message(params, req).await
+        self.inner.send_streaming_message(ctx, req).await
     }
 
     async fn get_task(
         &self,
-        params: &a2a_server::ServiceParams,
+        ctx: &a2a_server::CallContext,
         req: GetTaskRequest,
     ) -> Result<Task, A2AError> {
-        self.inner.get_task(params, req).await
+        self.inner.get_task(ctx, req).await
     }
 
     async fn list_tasks(
         &self,
-        params: &a2a_server::ServiceParams,
+        ctx: &a2a_server::CallContext,
         req: ListTasksRequest,
     ) -> Result<ListTasksResponse, A2AError> {
-        self.inner.list_tasks(params, req).await
+        self.inner.list_tasks(ctx, req).await
     }
 
     async fn cancel_task(
         &self,
-        params: &a2a_server::ServiceParams,
+        ctx: &a2a_server::CallContext,
         req: CancelTaskRequest,
     ) -> Result<Task, A2AError> {
-        self.inner.cancel_task(params, req).await
+        self.inner.cancel_task(ctx, req).await
     }
 
     async fn subscribe_to_task(
         &self,
-        params: &a2a_server::ServiceParams,
+        ctx: &a2a_server::CallContext,
         req: SubscribeToTaskRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-        self.inner.subscribe_to_task(params, req).await
+        self.inner.subscribe_to_task(ctx, req).await
     }
 
     async fn create_push_config(
         &self,
-        params: &a2a_server::ServiceParams,
+        ctx: &a2a_server::CallContext,
         req: TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
-        self.inner.create_push_config(params, req).await
+        self.inner.create_push_config(ctx, req).await
     }
 
     async fn get_push_config(
         &self,
-        params: &a2a_server::ServiceParams,
+        ctx: &a2a_server::CallContext,
         req: GetTaskPushNotificationConfigRequest,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
-        self.inner.get_push_config(params, req).await
+        self.inner.get_push_config(ctx, req).await
     }
 
     async fn list_push_configs(
         &self,
-        params: &a2a_server::ServiceParams,
+        ctx: &a2a_server::CallContext,
         req: ListTaskPushNotificationConfigsRequest,
     ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
-        self.inner.list_push_configs(params, req).await
+        self.inner.list_push_configs(ctx, req).await
     }
 
     async fn delete_push_config(
         &self,
-        params: &a2a_server::ServiceParams,
+        ctx: &a2a_server::CallContext,
         req: DeleteTaskPushNotificationConfigRequest,
     ) -> Result<(), A2AError> {
-        self.inner.delete_push_config(params, req).await
+        self.inner.delete_push_config(ctx, req).await
     }
 
     async fn get_extended_agent_card(
         &self,
-        _params: &a2a_server::ServiceParams,
+        _ctx: &a2a_server::CallContext,
         _req: GetExtendedAgentCardRequest,
     ) -> Result<AgentCard, A2AError> {
         self.extended_card

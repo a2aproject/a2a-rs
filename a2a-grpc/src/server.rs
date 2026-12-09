@@ -4,11 +4,13 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
+use a2a::jsonrpc::methods;
 use a2a::{A2AError, StreamResponse};
 use a2a_pb::pbconv;
 use a2a_pb::proto;
 use a2a_pb::proto::a2a_service_server::A2aService;
 use a2a_server::RequestHandler;
+use a2a_server::middleware::{CallContext, negotiate_version};
 use futures::StreamExt;
 use tokio_stream::Stream;
 
@@ -52,13 +54,20 @@ fn extract_service_params(
     params
 }
 
-/// §3.6.2 for every gRPC method, on the `A2A-Version` read from metadata
-/// (§10.2) -- the same check the HTTP bindings apply.
-#[allow(clippy::result_large_err)]
-fn validate_protocol_version(
-    params: &a2a_server::middleware::ServiceParams,
-) -> Result<(), tonic::Status> {
-    a2a_server::middleware::check_a2a_version(params).map_err(|error| a2a_error_to_status(&error))
+impl<H: RequestHandler> GrpcHandler<H> {
+    /// The request's [`CallContext`], after §3.6.2 version negotiation on
+    /// the `A2A-Version` read from metadata (§10.2), as the HTTP bindings do.
+    #[allow(clippy::result_large_err)]
+    fn call_context(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        method: &str,
+    ) -> Result<CallContext, tonic::Status> {
+        let params = extract_service_params(metadata);
+        let version = negotiate_version(&params, self.handler.supported_versions())
+            .map_err(|error| a2a_error_to_status(&error))?;
+        Ok(CallContext::new(method, params).with_version(version))
+    }
 }
 
 #[allow(clippy::result_large_err)]
@@ -85,12 +94,11 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
         &self,
         request: tonic::Request<proto::SendMessageRequest>,
     ) -> Result<tonic::Response<proto::SendMessageResponse>, tonic::Status> {
-        let params = extract_service_params(request.metadata());
-        validate_protocol_version(&params)?;
+        let ctx = self.call_context(request.metadata(), methods::SEND_MESSAGE)?;
         let native_req = send_message_request(request.get_ref())?;
         let result = self
             .handler
-            .send_message(&params, native_req)
+            .send_message(&ctx, native_req)
             .await
             .map_err(|e| a2a_error_to_status(&e))?;
         Ok(tonic::Response::new(
@@ -104,12 +112,11 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
         &self,
         request: tonic::Request<proto::SendMessageRequest>,
     ) -> Result<tonic::Response<Self::SendStreamingMessageStream>, tonic::Status> {
-        let params = extract_service_params(request.metadata());
-        validate_protocol_version(&params)?;
+        let ctx = self.call_context(request.metadata(), methods::SEND_STREAMING_MESSAGE)?;
         let native_req = send_message_request(request.get_ref())?;
         let stream = self
             .handler
-            .send_streaming_message(&params, native_req)
+            .send_streaming_message(&ctx, native_req)
             .await
             .map_err(|e| a2a_error_to_status(&e))?;
         let proto_stream = stream.map(map_proto_stream_item);
@@ -120,12 +127,11 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
         &self,
         request: tonic::Request<proto::GetTaskRequest>,
     ) -> Result<tonic::Response<proto::Task>, tonic::Status> {
-        let params = extract_service_params(request.metadata());
-        validate_protocol_version(&params)?;
+        let ctx = self.call_context(request.metadata(), methods::GET_TASK)?;
         let native_req = pbconv::from_proto_get_task_request(request.get_ref());
         let result = self
             .handler
-            .get_task(&params, native_req)
+            .get_task(&ctx, native_req)
             .await
             .map_err(|e| a2a_error_to_status(&e))?;
         Ok(tonic::Response::new(pbconv::to_proto_task(&result)))
@@ -135,12 +141,11 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
         &self,
         request: tonic::Request<proto::ListTasksRequest>,
     ) -> Result<tonic::Response<proto::ListTasksResponse>, tonic::Status> {
-        let params = extract_service_params(request.metadata());
-        validate_protocol_version(&params)?;
+        let ctx = self.call_context(request.metadata(), methods::LIST_TASKS)?;
         let native_req = pbconv::from_proto_list_tasks_request(request.get_ref());
         let result = self
             .handler
-            .list_tasks(&params, native_req)
+            .list_tasks(&ctx, native_req)
             .await
             .map_err(|e| a2a_error_to_status(&e))?;
         Ok(tonic::Response::new(pbconv::to_proto_list_tasks_response(
@@ -152,12 +157,11 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
         &self,
         request: tonic::Request<proto::CancelTaskRequest>,
     ) -> Result<tonic::Response<proto::Task>, tonic::Status> {
-        let params = extract_service_params(request.metadata());
-        validate_protocol_version(&params)?;
+        let ctx = self.call_context(request.metadata(), methods::CANCEL_TASK)?;
         let native_req = pbconv::from_proto_cancel_task_request(request.get_ref());
         let result = self
             .handler
-            .cancel_task(&params, native_req)
+            .cancel_task(&ctx, native_req)
             .await
             .map_err(|e| a2a_error_to_status(&e))?;
         Ok(tonic::Response::new(pbconv::to_proto_task(&result)))
@@ -169,12 +173,11 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
         &self,
         request: tonic::Request<proto::SubscribeToTaskRequest>,
     ) -> Result<tonic::Response<Self::SubscribeToTaskStream>, tonic::Status> {
-        let params = extract_service_params(request.metadata());
-        validate_protocol_version(&params)?;
+        let ctx = self.call_context(request.metadata(), methods::SUBSCRIBE_TO_TASK)?;
         let native_req = pbconv::from_proto_subscribe_to_task_request(request.get_ref());
         let stream = self
             .handler
-            .subscribe_to_task(&params, native_req)
+            .subscribe_to_task(&ctx, native_req)
             .await
             .map_err(|e| a2a_error_to_status(&e))?;
         let proto_stream = stream.map(map_proto_stream_item);
@@ -185,13 +188,12 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
         &self,
         request: tonic::Request<proto::TaskPushNotificationConfig>,
     ) -> Result<tonic::Response<proto::TaskPushNotificationConfig>, tonic::Status> {
-        let params = extract_service_params(request.metadata());
-        validate_protocol_version(&params)?;
+        let ctx = self.call_context(request.metadata(), methods::CREATE_PUSH_CONFIG)?;
         let native_req =
             pbconv::from_proto_create_task_push_notification_config_request(request.get_ref());
         let result = self
             .handler
-            .create_push_config(&params, native_req)
+            .create_push_config(&ctx, native_req)
             .await
             .map_err(|e| a2a_error_to_status(&e))?;
         Ok(tonic::Response::new(
@@ -203,13 +205,12 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
         &self,
         request: tonic::Request<proto::GetTaskPushNotificationConfigRequest>,
     ) -> Result<tonic::Response<proto::TaskPushNotificationConfig>, tonic::Status> {
-        let params = extract_service_params(request.metadata());
-        validate_protocol_version(&params)?;
+        let ctx = self.call_context(request.metadata(), methods::GET_PUSH_CONFIG)?;
         let native_req =
             pbconv::from_proto_get_task_push_notification_config_request(request.get_ref());
         let result = self
             .handler
-            .get_push_config(&params, native_req)
+            .get_push_config(&ctx, native_req)
             .await
             .map_err(|e| a2a_error_to_status(&e))?;
         Ok(tonic::Response::new(
@@ -222,13 +223,12 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
         request: tonic::Request<proto::ListTaskPushNotificationConfigsRequest>,
     ) -> Result<tonic::Response<proto::ListTaskPushNotificationConfigsResponse>, tonic::Status>
     {
-        let params = extract_service_params(request.metadata());
-        validate_protocol_version(&params)?;
+        let ctx = self.call_context(request.metadata(), methods::LIST_PUSH_CONFIGS)?;
         let native_req =
             pbconv::from_proto_list_task_push_notification_configs_request(request.get_ref());
         let result = self
             .handler
-            .list_push_configs(&params, native_req)
+            .list_push_configs(&ctx, native_req)
             .await
             .map_err(|e| a2a_error_to_status(&e))?;
         Ok(tonic::Response::new(
@@ -240,12 +240,11 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
         &self,
         request: tonic::Request<proto::GetExtendedAgentCardRequest>,
     ) -> Result<tonic::Response<proto::AgentCard>, tonic::Status> {
-        let params = extract_service_params(request.metadata());
-        validate_protocol_version(&params)?;
+        let ctx = self.call_context(request.metadata(), methods::GET_EXTENDED_AGENT_CARD)?;
         let native_req = pbconv::from_proto_get_extended_agent_card_request(request.get_ref());
         let result = self
             .handler
-            .get_extended_agent_card(&params, native_req)
+            .get_extended_agent_card(&ctx, native_req)
             .await
             .map_err(|e| a2a_error_to_status(&e))?;
         Ok(tonic::Response::new(pbconv::to_proto_agent_card(&result)))
@@ -255,12 +254,11 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
         &self,
         request: tonic::Request<proto::DeleteTaskPushNotificationConfigRequest>,
     ) -> Result<tonic::Response<()>, tonic::Status> {
-        let params = extract_service_params(request.metadata());
-        validate_protocol_version(&params)?;
+        let ctx = self.call_context(request.metadata(), methods::DELETE_PUSH_CONFIG)?;
         let native_req =
             pbconv::from_proto_delete_task_push_notification_config_request(request.get_ref());
         self.handler
-            .delete_push_config(&params, native_req)
+            .delete_push_config(&ctx, native_req)
             .await
             .map_err(|e| a2a_error_to_status(&e))?;
         Ok(tonic::Response::new(()))
@@ -269,6 +267,10 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
 
 #[cfg(test)]
 mod tests {
+    use a2a::A2AVersion;
+    use a2a_server::handler::DefaultRequestHandler;
+    use a2a_server::task_store::InMemoryTaskStore;
+
     use super::*;
 
     #[test]
@@ -304,36 +306,65 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_grpc_handler_new() {
-        use a2a::*;
-        use a2a_server::handler::DefaultRequestHandler;
-        use a2a_server::task_store::InMemoryTaskStore;
-
-        struct NoopExecutor;
-        impl a2a_server::AgentExecutor for NoopExecutor {
-            fn execute(
-                &self,
-                _ctx: a2a_server::executor::ExecutorContext,
-            ) -> futures::stream::BoxStream<'static, Result<a2a::event::StreamResponse, A2AError>>
-            {
-                Box::pin(futures::stream::empty())
-            }
-            fn cancel(
-                &self,
-                _ctx: a2a_server::executor::ExecutorContext,
-            ) -> futures::stream::BoxStream<'static, Result<a2a::event::StreamResponse, A2AError>>
-            {
-                Box::pin(futures::stream::empty())
-            }
+    struct NoopExecutor;
+    impl a2a_server::AgentExecutor for NoopExecutor {
+        fn execute(
+            &self,
+            _ctx: a2a_server::executor::ExecutorContext,
+        ) -> futures::stream::BoxStream<'static, Result<StreamResponse, A2AError>> {
+            Box::pin(futures::stream::empty())
         }
+        fn cancel(
+            &self,
+            _ctx: a2a_server::executor::ExecutorContext,
+        ) -> futures::stream::BoxStream<'static, Result<StreamResponse, A2AError>> {
+            Box::pin(futures::stream::empty())
+        }
+    }
 
-        let handler = Arc::new(DefaultRequestHandler::new(
-            NoopExecutor,
-            InMemoryTaskStore::new(),
-        ));
-        let grpc_handler = GrpcHandler::new(handler);
-        // Just verify construction
-        let _ = grpc_handler;
+    fn grpc_handler(versions: &[A2AVersion]) -> GrpcHandler<DefaultRequestHandler> {
+        let handler = DefaultRequestHandler::new(NoopExecutor, InMemoryTaskStore::new())
+            .with_protocol_versions(versions.iter().copied());
+        GrpcHandler::new(Arc::new(handler))
+    }
+
+    fn metadata_with_version(version: &str) -> tonic::metadata::MetadataMap {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert("a2a-version", version.parse().unwrap());
+        metadata
+    }
+
+    #[test]
+    fn test_call_context_negotiates_against_the_handler() {
+        let v1_1 = metadata_with_version("1.1");
+        let status = grpc_handler(&[A2AVersion::V1_0])
+            .call_context(&v1_1, methods::GET_TASK)
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+
+        let both = grpc_handler(&[A2AVersion::V1_0, A2AVersion::V1_1]);
+        let ctx = both.call_context(&v1_1, methods::GET_TASK).unwrap();
+        assert_eq!(ctx.version, A2AVersion::V1_1);
+        assert_eq!(ctx.method, methods::GET_TASK);
+        let ctx = both
+            .call_context(&metadata_with_version("1.0"), methods::GET_TASK)
+            .unwrap();
+        assert_eq!(ctx.version, A2AVersion::V1_0);
+        let empty = both.call_context(&tonic::metadata::MetadataMap::new(), methods::GET_TASK);
+        assert!(empty.is_err(), "an absent version is 0.3");
+    }
+
+    #[tokio::test]
+    async fn test_rpc_rejects_a_version_the_handler_does_not_serve() {
+        let mut request = tonic::Request::new(proto::GetTaskRequest {
+            id: "missing".to_string(),
+            ..Default::default()
+        });
+        *request.metadata_mut() = metadata_with_version("1.1");
+        let status = grpc_handler(&[A2AVersion::V1_0])
+            .get_task(request)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     }
 }

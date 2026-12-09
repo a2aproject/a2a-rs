@@ -115,7 +115,7 @@ pub(crate) mod test_util {
     use futures::stream::BoxStream;
 
     use crate::handler::RequestHandler;
-    use crate::middleware::ServiceParams;
+    use crate::middleware::{CallContext, ServiceParams};
 
     pub fn install_crypto_provider() {
         #[cfg(feature = "rustls-tls")]
@@ -136,20 +136,34 @@ pub(crate) mod test_util {
         captured: CapturedParams,
         tenants: Mutex<HashMap<&'static str, Option<String>>>,
         ids: Mutex<HashMap<&'static str, String>>,
+        contexts: Mutex<HashMap<&'static str, (String, A2AVersion)>>,
+        versions: Vec<A2AVersion>,
     }
 
     impl CapturingHandler {
         pub fn new() -> (Arc<Self>, CapturedParams) {
+            Self::supporting(&[A2AVersion::V1_0])
+        }
+
+        /// A stub that serves `versions`.
+        pub fn supporting(versions: &[A2AVersion]) -> (Arc<Self>, CapturedParams) {
             let captured = Arc::new(Mutex::new(HashMap::new()));
             let handler = Arc::new(CapturingHandler {
                 captured: captured.clone(),
                 tenants: Mutex::new(HashMap::new()),
                 ids: Mutex::new(HashMap::new()),
+                contexts: Mutex::new(HashMap::new()),
+                versions: versions.to_vec(),
             });
             (handler, captured)
         }
 
-        fn record(&self, method: &'static str, params: &ServiceParams, tenant: Option<&str>) {
+        fn record(&self, method: &'static str, ctx: &CallContext, tenant: Option<&str>) {
+            let params = &ctx.service_params;
+            self.contexts
+                .lock()
+                .unwrap()
+                .insert(method, (ctx.method.clone(), ctx.version));
             self.captured.lock().unwrap().insert(method, params.clone());
             self.tenants
                 .lock()
@@ -165,44 +179,50 @@ pub(crate) mod test_util {
         pub fn take_id(&self, method: &str) -> Option<String> {
             self.ids.lock().unwrap().remove(method)
         }
+
+        /// The operation name and version the transport put on `method`'s
+        /// last call.
+        pub fn take_context(&self, method: &str) -> Option<(String, A2AVersion)> {
+            self.contexts.lock().unwrap().remove(method)
+        }
     }
 
     #[async_trait]
     impl RequestHandler for CapturingHandler {
+        fn supported_versions(&self) -> &[A2AVersion] {
+            &self.versions
+        }
+
         async fn send_message(
             &self,
-            params: &ServiceParams,
+            ctx: &CallContext,
             req: SendMessageRequest,
         ) -> Result<SendMessageResponse, A2AError> {
-            self.record("send_message", params, req.tenant.as_deref());
+            self.record("send_message", ctx, req.tenant.as_deref());
             Err(A2AError::internal("stub"))
         }
 
         async fn send_streaming_message(
             &self,
-            params: &ServiceParams,
+            ctx: &CallContext,
             req: SendMessageRequest,
         ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-            self.record("send_streaming_message", params, req.tenant.as_deref());
+            self.record("send_streaming_message", ctx, req.tenant.as_deref());
             Ok(Box::pin(futures::stream::empty()))
         }
 
-        async fn get_task(
-            &self,
-            params: &ServiceParams,
-            req: GetTaskRequest,
-        ) -> Result<Task, A2AError> {
+        async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
             self.ids.lock().unwrap().insert("get_task", req.id.clone());
-            self.record("get_task", params, req.tenant.as_deref());
+            self.record("get_task", ctx, req.tenant.as_deref());
             Err(A2AError::task_not_found("stub"))
         }
 
         async fn list_tasks(
             &self,
-            params: &ServiceParams,
+            ctx: &CallContext,
             req: ListTasksRequest,
         ) -> Result<ListTasksResponse, A2AError> {
-            self.record("list_tasks", params, req.tenant.as_deref());
+            self.record("list_tasks", ctx, req.tenant.as_deref());
             Ok(ListTasksResponse {
                 tasks: Vec::new(),
                 next_page_token: String::new(),
@@ -213,54 +233,54 @@ pub(crate) mod test_util {
 
         async fn cancel_task(
             &self,
-            params: &ServiceParams,
+            ctx: &CallContext,
             req: CancelTaskRequest,
         ) -> Result<Task, A2AError> {
             self.ids
                 .lock()
                 .unwrap()
                 .insert("cancel_task", req.id.clone());
-            self.record("cancel_task", params, req.tenant.as_deref());
+            self.record("cancel_task", ctx, req.tenant.as_deref());
             Err(A2AError::task_not_found("stub"))
         }
 
         async fn subscribe_to_task(
             &self,
-            params: &ServiceParams,
+            ctx: &CallContext,
             req: SubscribeToTaskRequest,
         ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
             self.ids
                 .lock()
                 .unwrap()
                 .insert("subscribe_to_task", req.id.clone());
-            self.record("subscribe_to_task", params, req.tenant.as_deref());
+            self.record("subscribe_to_task", ctx, req.tenant.as_deref());
             Ok(Box::pin(futures::stream::empty()))
         }
 
         async fn create_push_config(
             &self,
-            params: &ServiceParams,
+            ctx: &CallContext,
             req: TaskPushNotificationConfig,
         ) -> Result<TaskPushNotificationConfig, A2AError> {
-            self.record("create_push_config", params, req.tenant.as_deref());
+            self.record("create_push_config", ctx, req.tenant.as_deref());
             Ok(req)
         }
 
         async fn get_push_config(
             &self,
-            params: &ServiceParams,
+            ctx: &CallContext,
             req: GetTaskPushNotificationConfigRequest,
         ) -> Result<TaskPushNotificationConfig, A2AError> {
-            self.record("get_push_config", params, req.tenant.as_deref());
+            self.record("get_push_config", ctx, req.tenant.as_deref());
             Err(A2AError::internal("stub"))
         }
 
         async fn list_push_configs(
             &self,
-            params: &ServiceParams,
+            ctx: &CallContext,
             req: ListTaskPushNotificationConfigsRequest,
         ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
-            self.record("list_push_configs", params, req.tenant.as_deref());
+            self.record("list_push_configs", ctx, req.tenant.as_deref());
             Ok(ListTaskPushNotificationConfigsResponse {
                 configs: Vec::new(),
                 next_page_token: None,
@@ -269,19 +289,19 @@ pub(crate) mod test_util {
 
         async fn delete_push_config(
             &self,
-            params: &ServiceParams,
+            ctx: &CallContext,
             req: DeleteTaskPushNotificationConfigRequest,
         ) -> Result<(), A2AError> {
-            self.record("delete_push_config", params, req.tenant.as_deref());
+            self.record("delete_push_config", ctx, req.tenant.as_deref());
             Ok(())
         }
 
         async fn get_extended_agent_card(
             &self,
-            params: &ServiceParams,
+            ctx: &CallContext,
             req: GetExtendedAgentCardRequest,
         ) -> Result<AgentCard, A2AError> {
-            self.record("get_extended_agent_card", params, req.tenant.as_deref());
+            self.record("get_extended_agent_card", ctx, req.tenant.as_deref());
             Err(A2AError::internal("stub"))
         }
     }

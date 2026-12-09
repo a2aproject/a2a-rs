@@ -9,7 +9,7 @@ use a2a::event::{StreamResponse, TaskStatusUpdateEvent};
 use a2a::*;
 use a2a_server::jsonrpc::jsonrpc_router;
 use a2a_server::rest::rest_router;
-use a2a_server::{RequestHandler, ServiceParams, WELL_KNOWN_AGENT_CARD_PATH};
+use a2a_server::{CallContext, RequestHandler, WELL_KNOWN_AGENT_CARD_PATH};
 use assert_cmd::Command as AssertCommand;
 use assert_cmd::assert::OutputAssertExt;
 use assert_cmd::cargo::CommandCargoExt;
@@ -609,7 +609,7 @@ impl TestServer {
 impl RequestHandler for TestHandler {
     async fn send_message(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError> {
         self.state
@@ -720,7 +720,7 @@ impl RequestHandler for TestHandler {
 
     async fn send_streaming_message(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         self.state
@@ -795,11 +795,7 @@ impl RequestHandler for TestHandler {
         ])))
     }
 
-    async fn get_task(
-        &self,
-        _params: &ServiceParams,
-        req: GetTaskRequest,
-    ) -> Result<Task, A2AError> {
+    async fn get_task(&self, _ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
         if req.id == STUCK_TASK_ID {
             return Ok(make_task(&req.id, "ctx-stuck", TaskState::Working, "stuck"));
         }
@@ -832,7 +828,7 @@ impl RequestHandler for TestHandler {
 
     async fn list_tasks(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: ListTasksRequest,
     ) -> Result<ListTasksResponse, A2AError> {
         if req.context_id.as_deref() == Some("error") {
@@ -868,7 +864,7 @@ impl RequestHandler for TestHandler {
 
     async fn cancel_task(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: CancelTaskRequest,
     ) -> Result<Task, A2AError> {
         let mut tasks = self.state.tasks.lock().unwrap();
@@ -883,7 +879,7 @@ impl RequestHandler for TestHandler {
 
     async fn subscribe_to_task(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: SubscribeToTaskRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         self.state
@@ -926,7 +922,7 @@ impl RequestHandler for TestHandler {
 
     async fn create_push_config(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         self.state
@@ -954,7 +950,7 @@ impl RequestHandler for TestHandler {
 
     async fn get_push_config(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: GetTaskPushNotificationConfigRequest,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         self.state
@@ -973,7 +969,7 @@ impl RequestHandler for TestHandler {
 
     async fn list_push_configs(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: ListTaskPushNotificationConfigsRequest,
     ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
         self.state
@@ -1002,7 +998,7 @@ impl RequestHandler for TestHandler {
 
     async fn delete_push_config(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: DeleteTaskPushNotificationConfigRequest,
     ) -> Result<(), A2AError> {
         self.state
@@ -1024,7 +1020,7 @@ impl RequestHandler for TestHandler {
 
     async fn get_extended_agent_card(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: GetExtendedAgentCardRequest,
     ) -> Result<AgentCard, A2AError> {
         self.state
@@ -3465,7 +3461,7 @@ async fn explicit_a2a_version_replaces_the_default_rather_than_appending() {
             "task-1",
         ])
         .assert()
-        .success()
+        .failure()
         .get_output()
         .clone();
 
@@ -3477,6 +3473,8 @@ async fn explicit_a2a_version_replaces_the_default_rather_than_appending() {
     // §13.2: no silent change of the signaled version.
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("signaling A2A-Version 1.4"), "{stderr}");
+    // The server serves 1.0 only, so it refuses 1.4 (§3.6.2).
+    assert!(stderr.contains("VERSION_NOT_SUPPORTED"), "{stderr}");
 }
 
 /// §11.6: a bad `--a2a-version` is a usage error, reported before any

@@ -3401,7 +3401,7 @@ mod tests {
     use a2a_server::jsonrpc::jsonrpc_router;
     use a2a_server::rest::rest_router;
     use a2a_server::{
-        RequestHandler, ServiceParams as HandlerServiceParams, WELL_KNOWN_AGENT_CARD_PATH,
+        CallContext as HandlerCallContext, RequestHandler, WELL_KNOWN_AGENT_CARD_PATH,
     };
     use async_trait::async_trait;
     use axum::routing::get;
@@ -3620,7 +3620,7 @@ mod tests {
     impl RequestHandler for RunTestHandler {
         async fn send_message(
             &self,
-            _params: &HandlerServiceParams,
+            _ctx: &HandlerCallContext,
             req: SendMessageRequest,
         ) -> Result<SendMessageResponse, A2AError> {
             let task_id = req
@@ -3654,7 +3654,7 @@ mod tests {
 
         async fn send_streaming_message(
             &self,
-            _params: &HandlerServiceParams,
+            _ctx: &HandlerCallContext,
             req: SendMessageRequest,
         ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
             let task_id = req
@@ -3703,7 +3703,7 @@ mod tests {
 
         async fn get_task(
             &self,
-            _params: &HandlerServiceParams,
+            _ctx: &HandlerCallContext,
             req: GetTaskRequest,
         ) -> Result<Task, A2AError> {
             self.state
@@ -3717,7 +3717,7 @@ mod tests {
 
         async fn list_tasks(
             &self,
-            _params: &HandlerServiceParams,
+            _ctx: &HandlerCallContext,
             req: ListTasksRequest,
         ) -> Result<ListTasksResponse, A2AError> {
             if req.context_id.as_deref() == Some("error") {
@@ -3755,7 +3755,7 @@ mod tests {
 
         async fn cancel_task(
             &self,
-            _params: &HandlerServiceParams,
+            _ctx: &HandlerCallContext,
             req: CancelTaskRequest,
         ) -> Result<Task, A2AError> {
             let mut tasks = self.state.tasks.lock().unwrap();
@@ -3771,7 +3771,7 @@ mod tests {
 
         async fn subscribe_to_task(
             &self,
-            _params: &HandlerServiceParams,
+            _ctx: &HandlerCallContext,
             req: SubscribeToTaskRequest,
         ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
             if req.id == "stream-error" {
@@ -3806,7 +3806,7 @@ mod tests {
 
         async fn create_push_config(
             &self,
-            _params: &HandlerServiceParams,
+            _ctx: &HandlerCallContext,
             req: TaskPushNotificationConfig,
         ) -> Result<TaskPushNotificationConfig, A2AError> {
             if !self.state.tasks.lock().unwrap().contains_key(&req.task_id) {
@@ -3824,7 +3824,7 @@ mod tests {
 
         async fn get_push_config(
             &self,
-            _params: &HandlerServiceParams,
+            _ctx: &HandlerCallContext,
             req: GetTaskPushNotificationConfigRequest,
         ) -> Result<TaskPushNotificationConfig, A2AError> {
             self.state
@@ -3838,7 +3838,7 @@ mod tests {
 
         async fn list_push_configs(
             &self,
-            _params: &HandlerServiceParams,
+            _ctx: &HandlerCallContext,
             req: ListTaskPushNotificationConfigsRequest,
         ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
             if req.task_id == "missing" {
@@ -3863,7 +3863,7 @@ mod tests {
 
         async fn delete_push_config(
             &self,
-            _params: &HandlerServiceParams,
+            _ctx: &HandlerCallContext,
             req: DeleteTaskPushNotificationConfigRequest,
         ) -> Result<(), A2AError> {
             let deleted = self
@@ -3880,7 +3880,7 @@ mod tests {
 
         async fn get_extended_agent_card(
             &self,
-            _params: &HandlerServiceParams,
+            _ctx: &HandlerCallContext,
             req: GetExtendedAgentCardRequest,
         ) -> Result<AgentCard, A2AError> {
             if req.tenant.as_deref() == Some("error") {

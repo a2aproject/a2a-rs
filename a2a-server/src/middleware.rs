@@ -1,7 +1,7 @@
 // Copyright AGNTCY Contributors (https://github.com/agntcy)
 // Copyright A2A Contributors (https://github.com/a2aproject)
 // SPDX-License-Identifier: Apache-2.0
-use a2a::A2AError;
+use a2a::{A2AError, A2AVersion};
 use async_trait::async_trait;
 use axum::extract::Query;
 use axum::http::{HeaderMap, Uri};
@@ -11,34 +11,24 @@ use std::collections::HashMap;
 /// Service parameters — metadata from HTTP headers or gRPC metadata.
 pub type ServiceParams = HashMap<String, Vec<String>>;
 
-/// The major version this build implements (§3.6.2). Minor is accepted
-/// unconditionally since nothing here branches on it.
-const SUPPORTED_MAJOR_VERSION: u32 = 1;
-
-/// Mirrors a2acli's own `parse_protocol_version`: tolerant of a bare major,
-/// extra trailing components, and surrounding whitespace.
-fn parse_major_version(value: &str) -> Option<u32> {
-    value.trim().split('.').next()?.parse().ok()
-}
-
-/// §3.6.2: reject a request whose `A2A-Version` service parameter names an
-/// unsupported major version. §3.6.1/§3.6.2 both require an absent value
-/// to be interpreted as "0.3", not as "whatever this interface happens to
-/// serve" -- so it's rejected here exactly like any other unsupported
-/// version, rather than silently processed as this build's version.
+/// §3.6.2: the version a request asks for, if `supported` lists it.
 ///
-/// Every protocol binding calls this before dispatching a request, since
-/// §3.6.2 applies to each interface the agent exposes.
-pub fn check_a2a_version(params: &ServiceParams) -> Result<(), A2AError> {
+/// An absent `A2A-Version` means "0.3" (§3.6.1), which no build supports, so
+/// it is rejected like any other unsupported version. Every protocol binding
+/// calls this before dispatching a request.
+pub fn negotiate_version(
+    params: &ServiceParams,
+    supported: &[A2AVersion],
+) -> Result<A2AVersion, A2AError> {
     let requested = params
-        .get("a2a-version")
-        .and_then(|v| v.first())
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(a2a::SVC_PARAM_VERSION))
+        .and_then(|(_, values)| values.first())
         .map(String::as_str)
         .unwrap_or("0.3");
-    match parse_major_version(requested) {
-        Some(SUPPORTED_MAJOR_VERSION) => Ok(()),
-        _ => Err(A2AError::version_not_supported(requested)),
-    }
+    A2AVersion::parse(requested)
+        .filter(|version| supported.contains(version))
+        .ok_or_else(|| A2AError::version_not_supported(requested))
 }
 
 /// Build [`ServiceParams`] from an axum [`HeaderMap`].
@@ -61,7 +51,7 @@ pub(crate) fn extract_service_params(headers: &HeaderMap) -> ServiceParams {
 
 /// §3.6.1 lets a client send `A2A-Version` as a query parameter instead of a
 /// header, so the query form fills in when the header is absent. Every HTTP
-/// binding calls this before [`check_a2a_version`].
+/// binding calls this before [`negotiate_version`].
 pub(crate) fn add_query_version(params: &mut ServiceParams, uri: &Uri) {
     if params.contains_key("a2a-version") {
         return;
@@ -96,22 +86,41 @@ impl User {
     }
 }
 
-/// Context for a single request being processed.
+/// Context for a single request being processed, built once by the
+/// transport that received it.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
 pub struct CallContext {
     pub method: String,
+    /// The negotiated protocol version: the request is served with its
+    /// semantics (§3.6.2).
+    pub version: A2AVersion,
     pub service_params: ServiceParams,
     pub tenant: Option<String>,
     pub user: Option<User>,
 }
 
 impl CallContext {
+    /// A context for `method` at version 1.0.
     pub fn new(method: impl Into<String>, params: ServiceParams) -> Self {
         CallContext {
             method: method.into(),
+            version: A2AVersion::V1_0,
             service_params: params,
             tenant: None,
             user: None,
         }
+    }
+
+    pub fn with_version(mut self, version: A2AVersion) -> Self {
+        self.version = version;
+        self
+    }
+}
+
+impl Default for CallContext {
+    fn default() -> Self {
+        CallContext::new("", ServiceParams::new())
     }
 }
 
@@ -249,6 +258,38 @@ mod tests {
             !params.contains_key("x-binary"),
             "non-ASCII value should be skipped, not produce an empty entry"
         );
+    }
+
+    #[test]
+    fn test_negotiate_version() {
+        let with =
+            |name: &str, value: &str| ServiceParams::from([(name.into(), vec![value.into()])]);
+        let v1_0: &[A2AVersion] = &[A2AVersion::V1_0];
+        let both: &[A2AVersion] = &[A2AVersion::V1_0, A2AVersion::V1_1];
+
+        assert_eq!(
+            negotiate_version(&with("a2a-version", "1.0"), v1_0).unwrap(),
+            A2AVersion::V1_0
+        );
+        // Keys are compared case-insensitively, for transports that keep case.
+        assert_eq!(
+            negotiate_version(&with("A2A-Version", "1.1"), both).unwrap(),
+            A2AVersion::V1_1
+        );
+        for (params, supported) in [
+            (ServiceParams::new(), both),
+            (with("a2a-version", ""), both),
+            (with("a2a-version", "1.1"), v1_0),
+            (with("a2a-version", "1.2"), both),
+            (with("a2a-version", "2.0"), both),
+        ] {
+            let error = negotiate_version(&params, supported).unwrap_err();
+            assert_eq!(
+                error.code,
+                a2a::error_code::VERSION_NOT_SUPPORTED,
+                "{params:?}"
+            );
+        }
     }
 
     #[test]

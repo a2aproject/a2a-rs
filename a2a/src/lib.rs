@@ -10,6 +10,7 @@ pub mod event;
 pub mod jsonrpc;
 pub mod timestamp;
 pub mod types;
+pub mod version;
 
 pub use agent_card::*;
 pub use errordetails::*;
@@ -18,6 +19,7 @@ pub use event::*;
 pub use jsonrpc::*;
 pub use timestamp::*;
 pub use types::*;
+pub use version::A2AVersion;
 
 /// The A2A protocol version this SDK implements.
 pub const VERSION: &str = "1.0";

@@ -9,13 +9,14 @@ use a2a::{A2AError, Message, StreamResponse};
 use a2a_pb::pbconv;
 use a2a_pb::proto;
 use a2a_server::RequestHandler;
+use a2a_server::middleware::{CallContext, negotiate_version};
 use futures::StreamExt;
 
 use crate::common::{
     A2A_COLLABORATIVE_CHANNEL_SERVICE, A2A_SLIMRPC_SERVICE, METHOD_CANCEL_TASK, METHOD_COLLABORATE,
     METHOD_CREATE_PUSH_CONFIG, METHOD_DELETE_PUSH_CONFIG, METHOD_GET_EXTENDED_AGENT_CARD,
     METHOD_GET_PUSH_CONFIG, METHOD_GET_TASK, METHOD_LIST_PUSH_CONFIGS, METHOD_LIST_TASKS,
-    METHOD_SEND_MESSAGE, METHOD_SEND_STREAMING_MESSAGE, METHOD_SUBSCRIBE_TO_TASK, ServiceParamsMap,
+    METHOD_SEND_MESSAGE, METHOD_SEND_STREAMING_MESSAGE, METHOD_SUBSCRIBE_TO_TASK,
     context_to_service_params, decode_proto_request, encode_proto_message,
 };
 use crate::errors::a2a_error_to_rpc_error;
@@ -39,11 +40,11 @@ impl<H: RequestHandler> SlimRpcHandler<H> {
             METHOD_SEND_MESSAGE,
             "SendMessageRequest",
             pbconv::from_proto_send_message_request,
-            |handler, params, request| {
+            |handler, ctx, request| {
                 Box::pin(async move {
                     // A request that fails conversion is the caller's.
                     let request = request.map_err(pbconv::invalid_request)?;
-                    handler.send_message(&params, request).await
+                    handler.send_message(&ctx, request).await
                 })
             },
             |response| encode_proto_message(&pbconv::to_proto_send_message_response(response)),
@@ -57,9 +58,7 @@ impl<H: RequestHandler> SlimRpcHandler<H> {
             METHOD_GET_TASK,
             "GetTaskRequest",
             pbconv::from_proto_get_task_request,
-            |handler, params, request| {
-                Box::pin(async move { handler.get_task(&params, request).await })
-            },
+            |handler, ctx, request| Box::pin(async move { handler.get_task(&ctx, request).await }),
             |response| encode_proto_message(&pbconv::to_proto_task(response)),
         );
 
@@ -69,8 +68,8 @@ impl<H: RequestHandler> SlimRpcHandler<H> {
             METHOD_LIST_TASKS,
             "ListTasksRequest",
             pbconv::from_proto_list_tasks_request,
-            |handler, params, request| {
-                Box::pin(async move { handler.list_tasks(&params, request).await })
+            |handler, ctx, request| {
+                Box::pin(async move { handler.list_tasks(&ctx, request).await })
             },
             |response| encode_proto_message(&pbconv::to_proto_list_tasks_response(response)),
         );
@@ -81,8 +80,8 @@ impl<H: RequestHandler> SlimRpcHandler<H> {
             METHOD_CANCEL_TASK,
             "CancelTaskRequest",
             pbconv::from_proto_cancel_task_request,
-            |handler, params, request| {
-                Box::pin(async move { handler.cancel_task(&params, request).await })
+            |handler, ctx, request| {
+                Box::pin(async move { handler.cancel_task(&ctx, request).await })
             },
             |response| encode_proto_message(&pbconv::to_proto_task(response)),
         );
@@ -95,8 +94,8 @@ impl<H: RequestHandler> SlimRpcHandler<H> {
             METHOD_CREATE_PUSH_CONFIG,
             "TaskPushNotificationConfig",
             pbconv::from_proto_create_task_push_notification_config_request,
-            |handler, params, request| {
-                Box::pin(async move { handler.create_push_config(&params, request).await })
+            |handler, ctx, request| {
+                Box::pin(async move { handler.create_push_config(&ctx, request).await })
             },
             |response| {
                 encode_proto_message(&pbconv::to_proto_task_push_notification_config(response))
@@ -109,8 +108,8 @@ impl<H: RequestHandler> SlimRpcHandler<H> {
             METHOD_GET_PUSH_CONFIG,
             "GetTaskPushNotificationConfigRequest",
             pbconv::from_proto_get_task_push_notification_config_request,
-            |handler, params, request| {
-                Box::pin(async move { handler.get_push_config(&params, request).await })
+            |handler, ctx, request| {
+                Box::pin(async move { handler.get_push_config(&ctx, request).await })
             },
             |response| {
                 encode_proto_message(&pbconv::to_proto_task_push_notification_config(response))
@@ -123,8 +122,8 @@ impl<H: RequestHandler> SlimRpcHandler<H> {
             METHOD_LIST_PUSH_CONFIGS,
             "ListTaskPushNotificationConfigsRequest",
             pbconv::from_proto_list_task_push_notification_configs_request,
-            |handler, params, request| {
-                Box::pin(async move { handler.list_push_configs(&params, request).await })
+            |handler, ctx, request| {
+                Box::pin(async move { handler.list_push_configs(&ctx, request).await })
             },
             |response| {
                 encode_proto_message(
@@ -139,8 +138,8 @@ impl<H: RequestHandler> SlimRpcHandler<H> {
             METHOD_GET_EXTENDED_AGENT_CARD,
             "GetExtendedAgentCardRequest",
             pbconv::from_proto_get_extended_agent_card_request,
-            |handler, params, request| {
-                Box::pin(async move { handler.get_extended_agent_card(&params, request).await })
+            |handler, ctx, request| {
+                Box::pin(async move { handler.get_extended_agent_card(&ctx, request).await })
             },
             |response| encode_proto_message(&pbconv::to_proto_agent_card(response)),
         );
@@ -151,9 +150,9 @@ impl<H: RequestHandler> SlimRpcHandler<H> {
             METHOD_DELETE_PUSH_CONFIG,
             "DeleteTaskPushNotificationConfigRequest",
             pbconv::from_proto_delete_task_push_notification_config_request,
-            |handler, params, request| {
+            |handler, ctx, request| {
                 Box::pin(async move {
-                    handler.delete_push_config(&params, request).await?;
+                    handler.delete_push_config(&ctx, request).await?;
                     Ok(())
                 })
             },
@@ -231,16 +230,26 @@ fn capped(text: &str) -> &str {
         .map_or(text, |(end, _)| &text[..end])
 }
 
+/// The request's [`CallContext`], after the §3.6.2 version negotiation the
+/// other bindings apply.
+fn call_context<H: RequestHandler>(
+    handler: &H,
+    context: &slim_rpc::Context,
+    method: &str,
+) -> Result<CallContext, slim_rpc::RpcError> {
+    let params = context_to_service_params(context);
+    let version = negotiate_version(&params, handler.supported_versions())
+        .map_err(|error| a2a_error_to_rpc_error(&error))?;
+    Ok(CallContext::new(method, params).with_version(version))
+}
+
 fn register_unary_unary<H, ReqProto, ReqNative, ResNative, DecodeReq, EncodeRes>(
     server: &slim_rpc::Server,
     handler: Arc<H>,
     method_name: &'static str,
     request_name: &'static str,
     decode_req: DecodeReq,
-    call: impl Fn(Arc<H>, ServiceParamsMap, ReqNative) -> HandlerFuture<ResNative>
-    + Send
-    + Sync
-    + 'static,
+    call: impl Fn(Arc<H>, CallContext, ReqNative) -> HandlerFuture<ResNative> + Send + Sync + 'static,
     encode_res: EncodeRes,
 ) where
     H: RequestHandler,
@@ -264,10 +273,10 @@ fn register_unary_unary<H, ReqProto, ReqNative, ResNative, DecodeReq, EncodeRes>
             let encode_res = encode_res.clone();
 
             async move {
+                let ctx = call_context(handler.as_ref(), &context, method_name)?;
                 let proto_request = decode_proto_request::<ReqProto>(request, request_name)?;
-                let params = context_to_service_params(&context);
                 let request = decode_req(&proto_request);
-                let response = call(handler, params, request)
+                let response = call(handler, ctx, request)
                     .await
                     .map_err(|error| a2a_error_to_rpc_error(&error))?;
                 Ok(encode_res(&response))
@@ -287,16 +296,16 @@ where
             let handler = handler.clone();
 
             async move {
+                let ctx = call_context(handler.as_ref(), &context, METHOD_SEND_STREAMING_MESSAGE)?;
                 let proto_request = decode_proto_request::<proto::SendMessageRequest>(
                     request,
                     "SendMessageRequest",
                 )?;
-                let params = context_to_service_params(&context);
                 let request = pbconv::from_proto_send_message_request(&proto_request).map_err(
                     |violation| a2a_error_to_rpc_error(&pbconv::invalid_request(violation)),
                 )?;
                 let stream = handler
-                    .send_streaming_message(&params, request)
+                    .send_streaming_message(&ctx, request)
                     .await
                     .map_err(|error| a2a_error_to_rpc_error(&error))?;
 
@@ -317,14 +326,14 @@ where
             let handler = handler.clone();
 
             async move {
+                let ctx = call_context(handler.as_ref(), &context, METHOD_SUBSCRIBE_TO_TASK)?;
                 let proto_request = decode_proto_request::<proto::SubscribeToTaskRequest>(
                     request,
                     "SubscribeToTaskRequest",
                 )?;
-                let params = context_to_service_params(&context);
                 let request = pbconv::from_proto_subscribe_to_task_request(&proto_request);
                 let stream = handler
-                    .subscribe_to_task(&params, request)
+                    .subscribe_to_task(&ctx, request)
                     .await
                     .map_err(|error| a2a_error_to_rpc_error(&error))?;
 
@@ -344,6 +353,10 @@ fn map_stream_response(
 
 #[cfg(test)]
 mod tests {
+    use a2a::{A2AVersion, StreamResponse};
+    use a2a_server::handler::DefaultRequestHandler;
+    use a2a_server::task_store::InMemoryTaskStore;
+
     use super::*;
 
     #[test]
@@ -377,37 +390,69 @@ mod tests {
         assert_eq!(capped("short"), "short");
     }
 
-    #[test]
-    fn test_slimrpc_handler_new() {
-        use a2a::*;
-        use a2a_server::handler::DefaultRequestHandler;
-        use a2a_server::task_store::InMemoryTaskStore;
+    struct NoopExecutor;
 
-        struct NoopExecutor;
-
-        impl a2a_server::AgentExecutor for NoopExecutor {
-            fn execute(
-                &self,
-                _ctx: a2a_server::executor::ExecutorContext,
-            ) -> futures::stream::BoxStream<'static, Result<a2a::event::StreamResponse, A2AError>>
-            {
-                Box::pin(futures::stream::empty())
-            }
-
-            fn cancel(
-                &self,
-                _ctx: a2a_server::executor::ExecutorContext,
-            ) -> futures::stream::BoxStream<'static, Result<a2a::event::StreamResponse, A2AError>>
-            {
-                Box::pin(futures::stream::empty())
-            }
+    impl a2a_server::AgentExecutor for NoopExecutor {
+        fn execute(
+            &self,
+            _ctx: a2a_server::executor::ExecutorContext,
+        ) -> futures::stream::BoxStream<'static, Result<StreamResponse, A2AError>> {
+            Box::pin(futures::stream::empty())
         }
 
-        let handler = Arc::new(DefaultRequestHandler::new(
-            NoopExecutor,
-            InMemoryTaskStore::new(),
-        ));
-        let slimrpc_handler = SlimRpcHandler::new(handler);
-        let _ = slimrpc_handler;
+        fn cancel(
+            &self,
+            _ctx: a2a_server::executor::ExecutorContext,
+        ) -> futures::stream::BoxStream<'static, Result<StreamResponse, A2AError>> {
+            Box::pin(futures::stream::empty())
+        }
+    }
+
+    fn handler(versions: &[A2AVersion]) -> DefaultRequestHandler {
+        DefaultRequestHandler::new(NoopExecutor, InMemoryTaskStore::new())
+            .with_protocol_versions(versions.iter().copied())
+    }
+
+    fn context(metadata: &[(&str, &str)]) -> slim_rpc::Context {
+        let metadata = metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        slim_rpc::Context::for_rpc(None, None).with_message_metadata(metadata)
+    }
+
+    #[test]
+    fn test_call_context_negotiates_against_the_handler() {
+        let method = METHOD_SEND_STREAMING_MESSAGE;
+        let v1_0 = handler(&[A2AVersion::V1_0]);
+        for metadata in [
+            &[][..],
+            &[("a2a-version", "1.1")],
+            &[("a2a-version", "99.0")],
+        ] {
+            let error = call_context(&v1_0, &context(metadata), method).unwrap_err();
+            assert_eq!(
+                error.code(),
+                slim_rpc::RpcCode::FailedPrecondition,
+                "{metadata:?}"
+            );
+            assert!(
+                error.to_string().contains("version not supported"),
+                "{error}"
+            );
+        }
+
+        let ctx = call_context(&v1_0, &context(&[("A2A-Version", "1.0")]), method).unwrap();
+        assert_eq!(ctx.version, A2AVersion::V1_0);
+        assert_eq!(ctx.method, method);
+
+        let both = handler(&[A2AVersion::V1_0, A2AVersion::V1_1]);
+        let ctx = call_context(&both, &context(&[("a2a-version", "1.1")]), method).unwrap();
+        assert_eq!(ctx.version, A2AVersion::V1_1);
+    }
+
+    #[test]
+    fn test_slimrpc_handler_new() {
+        let _ = SlimRpcHandler::new(Arc::new(handler(&[A2AVersion::V1_0])));
     }
 }

@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::handler::RequestHandler;
 use crate::middleware::{
-    ServiceParams, add_query_version, check_a2a_version, extract_service_params,
+    CallContext, add_query_version, extract_service_params, negotiate_version,
 };
 use crate::sse;
 
@@ -77,15 +77,17 @@ async fn handle_jsonrpc<H: RequestHandler>(
         return error_response(id, A2AError::invalid_request("invalid jsonrpc version"));
     }
 
-    if let Err(error) = check_a2a_version(&params) {
-        return error_response(id, error);
-    }
+    let version = match negotiate_version(&params, state.handler.supported_versions()) {
+        Ok(version) => version,
+        Err(error) => return error_response(id, error),
+    };
+    let ctx = CallContext::new(method, params).with_version(version);
 
     if methods::is_streaming(method) {
-        return handle_streaming_request(&state, &params, &request).await;
+        return handle_streaming_request(&state, &ctx, &request).await;
     }
 
-    handle_unary_request(&state, &params, &request).await
+    handle_unary_request(&state, &ctx, &request).await
 }
 
 /// A body that failed to deserialize into [`JsonRpcRequest`]: invalid JSON
@@ -118,7 +120,7 @@ fn malformed_request_response(body: &[u8], error: serde_json::Error) -> axum::re
 
 async fn handle_unary_request<H: RequestHandler>(
     state: &JsonRpcState<H>,
-    params: &ServiceParams,
+    ctx: &CallContext,
     request: &JsonRpcRequest,
 ) -> axum::response::Response {
     let id = request.id.clone();
@@ -129,7 +131,7 @@ async fn handle_unary_request<H: RequestHandler>(
         {
             Ok(req) => state
                 .handler
-                .send_message(params, req)
+                .send_message(ctx, req)
                 .await
                 .and_then(|r| protojson_value(&r)),
             Err(e) => Err(invalid_params(e)),
@@ -137,7 +139,7 @@ async fn handle_unary_request<H: RequestHandler>(
         methods::GET_TASK => match protojson_conv::from_value::<GetTaskRequest>(raw_params) {
             Ok(req) => state
                 .handler
-                .get_task(params, req)
+                .get_task(ctx, req)
                 .await
                 .and_then(|r| protojson_value(&r)),
             Err(e) => Err(invalid_params(e)),
@@ -145,7 +147,7 @@ async fn handle_unary_request<H: RequestHandler>(
         methods::LIST_TASKS => match protojson_conv::from_value::<ListTasksRequest>(raw_params) {
             Ok(req) => state
                 .handler
-                .list_tasks(params, req)
+                .list_tasks(ctx, req)
                 .await
                 .and_then(|r| protojson_value(&r)),
             Err(e) => Err(invalid_params(e)),
@@ -153,7 +155,7 @@ async fn handle_unary_request<H: RequestHandler>(
         methods::CANCEL_TASK => match protojson_conv::from_value::<CancelTaskRequest>(raw_params) {
             Ok(req) => state
                 .handler
-                .cancel_task(params, req)
+                .cancel_task(ctx, req)
                 .await
                 .and_then(|r| protojson_value(&r)),
             Err(e) => Err(invalid_params(e)),
@@ -161,7 +163,7 @@ async fn handle_unary_request<H: RequestHandler>(
         methods::CREATE_PUSH_CONFIG => match parse_create_push_config_request(raw_params) {
             Ok(req) => state
                 .handler
-                .create_push_config(params, req)
+                .create_push_config(ctx, req)
                 .await
                 .and_then(|r| protojson_value(&r)),
             Err(e) => Err(invalid_params(e)),
@@ -170,7 +172,7 @@ async fn handle_unary_request<H: RequestHandler>(
             match protojson_conv::from_value::<GetTaskPushNotificationConfigRequest>(raw_params) {
                 Ok(req) => state
                     .handler
-                    .get_push_config(params, req)
+                    .get_push_config(ctx, req)
                     .await
                     .and_then(|r| protojson_value(&r)),
                 Err(e) => Err(invalid_params(e)),
@@ -180,7 +182,7 @@ async fn handle_unary_request<H: RequestHandler>(
             match protojson_conv::from_value::<ListTaskPushNotificationConfigsRequest>(raw_params) {
                 Ok(req) => state
                     .handler
-                    .list_push_configs(params, req)
+                    .list_push_configs(ctx, req)
                     .await
                     .and_then(|r| protojson_value(&r)),
                 Err(e) => Err(invalid_params(e)),
@@ -191,7 +193,7 @@ async fn handle_unary_request<H: RequestHandler>(
             {
                 Ok(req) => state
                     .handler
-                    .delete_push_config(params, req)
+                    .delete_push_config(ctx, req)
                     .await
                     .map(|_| Value::Null),
                 Err(e) => Err(invalid_params(e)),
@@ -201,7 +203,7 @@ async fn handle_unary_request<H: RequestHandler>(
             match protojson_conv::from_value::<GetExtendedAgentCardRequest>(raw_params) {
                 Ok(req) => state
                     .handler
-                    .get_extended_agent_card(params, req)
+                    .get_extended_agent_card(ctx, req)
                     .await
                     .and_then(|r| protojson_value(&r)),
                 Err(e) => Err(invalid_params(e)),
@@ -222,7 +224,7 @@ async fn handle_unary_request<H: RequestHandler>(
 
 async fn handle_streaming_request<H: RequestHandler>(
     state: &JsonRpcState<H>,
-    params: &ServiceParams,
+    ctx: &CallContext,
     request: &JsonRpcRequest,
 ) -> axum::response::Response {
     let id = request.id.clone();
@@ -231,7 +233,7 @@ async fn handle_streaming_request<H: RequestHandler>(
     match request.method.as_str() {
         methods::SEND_STREAMING_MESSAGE => {
             match protojson_conv::from_value::<SendMessageRequest>(raw_params) {
-                Ok(req) => match state.handler.send_streaming_message(params, req).await {
+                Ok(req) => match state.handler.send_streaming_message(ctx, req).await {
                     Ok(stream) => {
                         sse::sse_jsonrpc_stream(id, protojson_stream(stream)).into_response()
                     }
@@ -242,7 +244,7 @@ async fn handle_streaming_request<H: RequestHandler>(
         }
         methods::SUBSCRIBE_TO_TASK => {
             match protojson_conv::from_value::<SubscribeToTaskRequest>(raw_params) {
-                Ok(req) => match state.handler.subscribe_to_task(params, req).await {
+                Ok(req) => match state.handler.subscribe_to_task(ctx, req).await {
                     Ok(stream) => {
                         sse::sse_jsonrpc_stream(id, protojson_stream(stream)).into_response()
                     }
@@ -1090,6 +1092,53 @@ mod tests {
             "expected success, got {:?}",
             parsed.error
         );
+    }
+
+    /// §3.6.2: a 1.1 request is refused until the handler serves 1.1, and
+    /// then reaches it with the negotiated version and the method name.
+    #[tokio::test]
+    async fn test_version_negotiation_follows_the_handler() {
+        let rpc = JsonRpcRequest::new(
+            JsonRpcId::Number(1),
+            methods::GET_TASK,
+            Some(serde_json::json!({"id": "t1"})),
+        );
+        let call = |handler: Arc<CapturingHandler>, version: &'static str| {
+            let req = Request::builder()
+                .uri("/")
+                .method("POST")
+                .header("content-type", "application/json")
+                .header("a2a-version", version)
+                .body(Body::from(serde_json::to_string(&rpc).unwrap()))
+                .unwrap();
+            async move {
+                let resp = jsonrpc_router(handler).oneshot(req).await.unwrap();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<JsonRpcResponse>(&body)
+                    .unwrap()
+                    .error
+                    .map(|e| e.code)
+            }
+        };
+
+        let (default, _) = CapturingHandler::new();
+        assert_eq!(
+            call(default.clone(), "1.1").await,
+            Some(error_code::VERSION_NOT_SUPPORTED)
+        );
+        assert_eq!(default.take_context("get_task"), None);
+
+        let (both, _) = CapturingHandler::supporting(&[A2AVersion::V1_0, A2AVersion::V1_1]);
+        for (header, version) in [("1.1", A2AVersion::V1_1), ("1.0", A2AVersion::V1_0)] {
+            assert_eq!(
+                call(both.clone(), header).await,
+                Some(error_code::TASK_NOT_FOUND)
+            );
+            assert_eq!(
+                both.take_context("get_task"),
+                Some((methods::GET_TASK.to_owned(), version))
+            );
+        }
     }
 
     #[tokio::test]

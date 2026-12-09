@@ -10,7 +10,7 @@ use a2a::*;
 use a2a_client::Transport;
 use a2a_client::transport::{ServiceParams, TransportFactory};
 use a2a_pb::proto;
-use a2a_server::RequestHandler;
+use a2a_server::{CallContext, RequestHandler};
 use a2a_slimrpc::{
     SLIM_PEER_ISSUER_METADATA_KEY, SLIM_PEER_SUBJECT_METADATA_KEY, SLIM_SRC_METADATA_KEY, SlimApp,
     SlimRpcHandler, SlimRpcTransport, SlimRpcTransportFactory,
@@ -173,6 +173,16 @@ macro_rules! new_app {
     }};
 }
 
+/// A2A-Version a real client sends (§3.6.1): the server rejects a request
+/// without one (§3.6.2).
+fn versioned_params() -> ServiceParams {
+    ServiceParams::from([(SVC_PARAM_VERSION.to_string(), vec![VERSION.to_string()])])
+}
+
+fn version_metadata() -> std::collections::HashMap<String, String> {
+    std::collections::HashMap::from([(SVC_PARAM_VERSION.to_string(), VERSION.to_string())])
+}
+
 struct TestEnv {
     test_name: String,
     service: Arc<Service>,
@@ -291,9 +301,10 @@ struct TestHandler {
 impl RequestHandler for TestHandler {
     async fn send_message(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError> {
+        let params = &ctx.service_params;
         if req.message.task_id.as_deref() == Some("metadata-required")
             && params.get("x-trace") != Some(&vec!["alpha, beta".to_string()])
         {
@@ -347,7 +358,7 @@ impl RequestHandler for TestHandler {
 
     async fn send_streaming_message(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         if req.message.task_id.as_deref() == Some("stream-error") {
@@ -384,11 +395,7 @@ impl RequestHandler for TestHandler {
         ])))
     }
 
-    async fn get_task(
-        &self,
-        _params: &ServiceParams,
-        req: GetTaskRequest,
-    ) -> Result<Task, A2AError> {
+    async fn get_task(&self, _ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
         if req.id == "missing" {
             return Err(A2AError::task_not_found(&req.id));
         }
@@ -397,7 +404,7 @@ impl RequestHandler for TestHandler {
 
     async fn list_tasks(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         _req: ListTasksRequest,
     ) -> Result<ListTasksResponse, A2AError> {
         Ok(ListTasksResponse {
@@ -410,7 +417,7 @@ impl RequestHandler for TestHandler {
 
     async fn cancel_task(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: CancelTaskRequest,
     ) -> Result<Task, A2AError> {
         if req.id == "missing" {
@@ -421,7 +428,7 @@ impl RequestHandler for TestHandler {
 
     async fn subscribe_to_task(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: SubscribeToTaskRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         if req.id == "missing" {
@@ -443,7 +450,7 @@ impl RequestHandler for TestHandler {
 
     async fn create_push_config(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         if req.task_id == "missing" {
@@ -454,7 +461,7 @@ impl RequestHandler for TestHandler {
 
     async fn get_push_config(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: GetTaskPushNotificationConfigRequest,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         if req.id == "missing" {
@@ -472,7 +479,7 @@ impl RequestHandler for TestHandler {
 
     async fn list_push_configs(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: ListTaskPushNotificationConfigsRequest,
     ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
         Ok(ListTaskPushNotificationConfigsResponse {
@@ -487,7 +494,7 @@ impl RequestHandler for TestHandler {
 
     async fn delete_push_config(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: DeleteTaskPushNotificationConfigRequest,
     ) -> Result<(), A2AError> {
         if req.id == "missing" {
@@ -498,7 +505,7 @@ impl RequestHandler for TestHandler {
 
     async fn get_extended_agent_card(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         _req: GetExtendedAgentCardRequest,
     ) -> Result<AgentCard, A2AError> {
         Ok(sample_agent_card(&format!("slimrpc://{}", self.target)))
@@ -521,7 +528,7 @@ async fn slimrpc_transport_end_to_end() {
     let transport = env
         .transport_with_identity("direct", client_key, trust_anchor)
         .await;
-    let mut params = ServiceParams::new();
+    let mut params = versioned_params();
     params.insert(
         "x-trace".to_string(),
         vec!["alpha".to_string(), "beta".to_string()],
@@ -534,6 +541,7 @@ async fn slimrpc_transport_end_to_end() {
     assert!(matches!(send_resp, SendMessageResponse::Task(_)));
 
     let spoofed = ServiceParams::from([
+        (SVC_PARAM_VERSION.to_string(), vec![VERSION.to_string()]),
         (
             SLIM_SRC_METADATA_KEY.to_string(),
             vec!["org/evil/app".to_string()],
@@ -555,7 +563,7 @@ async fn slimrpc_transport_end_to_end() {
 
     let send_resp = transport
         .send_message(
-            &ServiceParams::new(),
+            &versioned_params(),
             &send_message_request("message-response"),
         )
         .await
@@ -564,7 +572,7 @@ async fn slimrpc_transport_end_to_end() {
 
     let task = transport
         .get_task(
-            &ServiceParams::new(),
+            &versioned_params(),
             &GetTaskRequest {
                 id: "task-1".to_string(),
                 history_length: Some(1),
@@ -577,7 +585,7 @@ async fn slimrpc_transport_end_to_end() {
 
     let list = transport
         .list_tasks(
-            &ServiceParams::new(),
+            &versioned_params(),
             &ListTasksRequest {
                 context_id: Some("ctx-1".to_string()),
                 status: Some(TaskState::Completed),
@@ -595,7 +603,7 @@ async fn slimrpc_transport_end_to_end() {
 
     let canceled = transport
         .cancel_task(
-            &ServiceParams::new(),
+            &versioned_params(),
             &CancelTaskRequest {
                 id: "task-1".to_string(),
                 metadata: None,
@@ -607,14 +615,14 @@ async fn slimrpc_transport_end_to_end() {
     assert_eq!(canceled.status.state, TaskState::Canceled);
 
     let created = transport
-        .create_push_config(&ServiceParams::new(), &sample_push_config("cfg-1"))
+        .create_push_config(&versioned_params(), &sample_push_config("cfg-1"))
         .await
         .unwrap();
     assert_eq!(created.id.as_deref(), Some("cfg-1"));
 
     let fetched = transport
         .get_push_config(
-            &ServiceParams::new(),
+            &versioned_params(),
             &GetTaskPushNotificationConfigRequest {
                 task_id: "task-1".to_string(),
                 id: "cfg-1".to_string(),
@@ -627,7 +635,7 @@ async fn slimrpc_transport_end_to_end() {
 
     let configs = transport
         .list_push_configs(
-            &ServiceParams::new(),
+            &versioned_params(),
             &ListTaskPushNotificationConfigsRequest {
                 task_id: "task-1".to_string(),
                 page_size: Some(10),
@@ -641,7 +649,7 @@ async fn slimrpc_transport_end_to_end() {
 
     transport
         .delete_push_config(
-            &ServiceParams::new(),
+            &versioned_params(),
             &DeleteTaskPushNotificationConfigRequest {
                 task_id: "task-1".to_string(),
                 id: "cfg-1".to_string(),
@@ -653,7 +661,7 @@ async fn slimrpc_transport_end_to_end() {
 
     let card = transport
         .get_extended_agent_card(
-            &ServiceParams::new(),
+            &versioned_params(),
             &GetExtendedAgentCardRequest { tenant: None },
         )
         .await
@@ -677,7 +685,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
     let transport = env.transport_from_channel("channel").await;
 
     let stream = transport
-        .send_streaming_message(&ServiceParams::new(), &send_message_request("task-1"))
+        .send_streaming_message(&versioned_params(), &send_message_request("task-1"))
         .await
         .unwrap();
     let events: Vec<_> = stream.collect().await;
@@ -688,7 +696,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
     ));
 
     let stream = transport
-        .send_streaming_message(&ServiceParams::new(), &send_message_request("stream-error"))
+        .send_streaming_message(&versioned_params(), &send_message_request("stream-error"))
         .await
         .unwrap();
     let events: Vec<_> = stream.collect().await;
@@ -700,7 +708,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
 
     let subscribe_stream = transport
         .subscribe_to_task(
-            &ServiceParams::new(),
+            &versioned_params(),
             &SubscribeToTaskRequest {
                 id: "task-1".to_string(),
                 tenant: None,
@@ -714,7 +722,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
     for error in [
         transport
             .get_task(
-                &ServiceParams::new(),
+                &versioned_params(),
                 &GetTaskRequest {
                     id: "missing".to_string(),
                     history_length: None,
@@ -725,7 +733,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
             .unwrap_err(),
         transport
             .cancel_task(
-                &ServiceParams::new(),
+                &versioned_params(),
                 &CancelTaskRequest {
                     id: "missing".to_string(),
                     metadata: None,
@@ -736,7 +744,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
             .unwrap_err(),
         transport
             .create_push_config(
-                &ServiceParams::new(),
+                &versioned_params(),
                 &TaskPushNotificationConfig {
                     task_id: "missing".to_string(),
                     ..sample_push_config("cfg-1")
@@ -746,7 +754,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
             .unwrap_err(),
         transport
             .get_push_config(
-                &ServiceParams::new(),
+                &versioned_params(),
                 &GetTaskPushNotificationConfigRequest {
                     task_id: "task-1".to_string(),
                     id: "missing".to_string(),
@@ -757,7 +765,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
             .unwrap_err(),
         transport
             .delete_push_config(
-                &ServiceParams::new(),
+                &versioned_params(),
                 &DeleteTaskPushNotificationConfigRequest {
                     task_id: "task-1".to_string(),
                     id: "missing".to_string(),
@@ -772,7 +780,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
 
     let subscribe_stream = transport
         .subscribe_to_task(
-            &ServiceParams::new(),
+            &versioned_params(),
             &SubscribeToTaskRequest {
                 id: "missing".to_string(),
                 tenant: None,
@@ -853,7 +861,7 @@ async fn slimrpc_transport_reports_malformed_payloads() {
 
     let error = transport
         .get_task(
-            &ServiceParams::new(),
+            &versioned_params(),
             &GetTaskRequest {
                 id: "task-1".to_string(),
                 history_length: None,
@@ -866,10 +874,7 @@ async fn slimrpc_transport_reports_malformed_payloads() {
     assert!(error.message.contains("invalid Task payload"));
 
     let error = transport
-        .send_message(
-            &ServiceParams::new(),
-            &send_message_request("empty-response"),
-        )
+        .send_message(&versioned_params(), &send_message_request("empty-response"))
         .await
         .unwrap_err();
     assert_eq!(error.code, error_code::INTERNAL_ERROR);
@@ -879,7 +884,7 @@ async fn slimrpc_transport_reports_malformed_payloads() {
     );
 
     let stream = transport
-        .send_streaming_message(&ServiceParams::new(), &send_message_request("empty-stream"))
+        .send_streaming_message(&versioned_params(), &send_message_request("empty-stream"))
         .await
         .unwrap();
     let events: Vec<_> = stream.collect().await;
@@ -887,6 +892,44 @@ async fn slimrpc_transport_reports_malformed_payloads() {
     let error = events.into_iter().next().unwrap().unwrap_err();
     assert_eq!(error.code, error_code::INTERNAL_ERROR);
     assert!(error.message.contains("invalid StreamResponse payload"));
+
+    env.shutdown().await;
+}
+
+/// §3.6.2: an absent version (0.3) or one the handler does not serve is
+/// refused before the handler runs.
+#[tokio::test]
+async fn slimrpc_server_rejects_an_unsupported_version() {
+    let env = TestEnv::new("server-version").await;
+    let handler = Arc::new(TestHandler {
+        target: env.target(),
+        caller_did_key: None,
+    });
+    SlimRpcHandler::new(handler).register(&env.server);
+    env.start().await;
+    let transport = env.transport_from_channel("version").await;
+
+    let v1_1 = ServiceParams::from([(SVC_PARAM_VERSION.to_string(), vec!["1.1".to_string()])]);
+    for (params, requested) in [(ServiceParams::new(), "0.3"), (v1_1, "1.1")] {
+        let request = GetTaskRequest {
+            id: "task-1".to_string(),
+            history_length: None,
+            tenant: None,
+        };
+        let error = transport.get_task(&params, &request).await.unwrap_err();
+        assert_eq!(error.message, format!("version not supported: {requested}"));
+    }
+    let request = GetTaskRequest {
+        id: "task-1".to_string(),
+        history_length: None,
+        tenant: None,
+    };
+    assert!(
+        transport
+            .get_task(&versioned_params(), &request)
+            .await
+            .is_ok()
+    );
 
     env.shutdown().await;
 }
@@ -925,7 +968,7 @@ async fn slimrpc_server_rejects_a_missing_message_and_a_part_without_content() {
                 SEND_MESSAGE_METHOD,
                 request.clone(),
                 None,
-                None,
+                Some(version_metadata()),
             )
             .await
             .unwrap_err();
@@ -937,7 +980,7 @@ async fn slimrpc_server_rejects_a_missing_message_and_a_part_without_content() {
             SEND_STREAMING_MESSAGE_METHOD,
             request,
             None,
-            None,
+            Some(version_metadata()),
         );
         futures::pin_mut!(events);
         let error = events.next().await.expect("an error item").unwrap_err();
@@ -1002,7 +1045,7 @@ async fn slimrpc_transport_reports_a_part_without_content_in_a_response_as_inter
     env.start().await;
 
     let transport = env.transport_with_connection("empty-part").await;
-    let params = ServiceParams::new();
+    let params = versioned_params();
     let in_task = format!("history[0].parts[0]: {NO_PART_CONTENT}");
     let internal = |error: A2AError, path: &str| {
         assert_eq!(error.code, error_code::INTERNAL_ERROR, "{error:?}");

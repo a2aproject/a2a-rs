@@ -11,7 +11,9 @@ use a2a_grpc::{GrpcHandler, GrpcTransport, GrpcTransportFactory};
 use a2a_pb::proto;
 use a2a_pb::proto::a2a_service_client::A2aServiceClient;
 use a2a_pb::proto::a2a_service_server::A2aServiceServer;
-use a2a_server::{DefaultRequestHandler, InMemoryTaskStore, RequestHandler, ServiceParams};
+use a2a_server::{
+    CallContext, DefaultRequestHandler, InMemoryTaskStore, RequestHandler, ServiceParams,
+};
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
@@ -88,7 +90,7 @@ struct StoredTaskExecutor;
 impl RequestHandler for TestHandler {
     async fn send_message(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError> {
         let task_id = req.message.task_id.unwrap_or_else(|| "task-1".to_string());
@@ -100,7 +102,7 @@ impl RequestHandler for TestHandler {
 
     async fn send_streaming_message(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         _req: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         Ok(Box::pin(stream::iter(vec![
@@ -121,11 +123,7 @@ impl RequestHandler for TestHandler {
         ])))
     }
 
-    async fn get_task(
-        &self,
-        _params: &ServiceParams,
-        req: GetTaskRequest,
-    ) -> Result<Task, A2AError> {
+    async fn get_task(&self, _ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
         if req.id == "missing" {
             return Err(A2AError::task_not_found(&req.id));
         }
@@ -144,7 +142,7 @@ impl RequestHandler for TestHandler {
 
     async fn list_tasks(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         _req: ListTasksRequest,
     ) -> Result<ListTasksResponse, A2AError> {
         Ok(ListTasksResponse {
@@ -157,7 +155,7 @@ impl RequestHandler for TestHandler {
 
     async fn cancel_task(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: CancelTaskRequest,
     ) -> Result<Task, A2AError> {
         if req.id == "missing" {
@@ -168,7 +166,7 @@ impl RequestHandler for TestHandler {
 
     async fn subscribe_to_task(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: SubscribeToTaskRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         if req.id == "missing" {
@@ -190,7 +188,7 @@ impl RequestHandler for TestHandler {
 
     async fn create_push_config(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         if req.task_id == "missing" {
@@ -201,7 +199,7 @@ impl RequestHandler for TestHandler {
 
     async fn get_push_config(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: GetTaskPushNotificationConfigRequest,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         if req.id == "missing" {
@@ -219,7 +217,7 @@ impl RequestHandler for TestHandler {
 
     async fn list_push_configs(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: ListTaskPushNotificationConfigsRequest,
     ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
         Ok(ListTaskPushNotificationConfigsResponse {
@@ -234,7 +232,7 @@ impl RequestHandler for TestHandler {
 
     async fn delete_push_config(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         req: DeleteTaskPushNotificationConfigRequest,
     ) -> Result<(), A2AError> {
         if req.id == "missing" {
@@ -245,7 +243,7 @@ impl RequestHandler for TestHandler {
 
     async fn get_extended_agent_card(
         &self,
-        _params: &ServiceParams,
+        _ctx: &CallContext,
         _req: GetExtendedAgentCardRequest,
     ) -> Result<AgentCard, A2AError> {
         Ok(sample_agent_card())

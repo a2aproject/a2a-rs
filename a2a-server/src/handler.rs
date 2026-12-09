@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::sync::{RwLock, broadcast, oneshot};
 
-use crate::middleware::ServiceParams;
+use crate::middleware::{CallContext, ServiceParams};
 use crate::pagination::resolve_page_size;
 use crate::task_store::apply_history_length;
 
@@ -759,71 +759,78 @@ async fn drive_execution(
 /// Transport-agnostic request handler interface.
 ///
 /// This is the core interface consumed by all protocol bindings
-/// (JSON-RPC, REST, gRPC). The [`DefaultRequestHandler`] provides a
+/// (JSON-RPC, REST, gRPC, SLIMRPC), each of which builds a [`CallContext`]
+/// per request. The [`DefaultRequestHandler`] provides a
 /// standard implementation that orchestrates task lifecycle, storage,
 /// and executor dispatch.
 #[async_trait]
 pub trait RequestHandler: Send + Sync + 'static {
+    /// The protocol versions this handler serves. Transports refuse any
+    /// other version with `VersionNotSupportedError` before calling it
+    /// (§3.6.2).
+    fn supported_versions(&self) -> &[A2AVersion] {
+        &[A2AVersion::V1_0]
+    }
+
     async fn send_message(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError>;
 
     async fn send_streaming_message(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError>;
 
-    async fn get_task(&self, params: &ServiceParams, req: GetTaskRequest)
-    -> Result<Task, A2AError>;
+    async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError>;
 
     async fn list_tasks(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: ListTasksRequest,
     ) -> Result<ListTasksResponse, A2AError>;
 
     async fn cancel_task(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: CancelTaskRequest,
     ) -> Result<Task, A2AError>;
 
     async fn subscribe_to_task(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: SubscribeToTaskRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError>;
 
     async fn create_push_config(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError>;
 
     async fn get_push_config(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: GetTaskPushNotificationConfigRequest,
     ) -> Result<TaskPushNotificationConfig, A2AError>;
 
     async fn list_push_configs(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: ListTaskPushNotificationConfigsRequest,
     ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError>;
 
     async fn delete_push_config(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: DeleteTaskPushNotificationConfigRequest,
     ) -> Result<(), A2AError>;
 
     async fn get_extended_agent_card(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: GetExtendedAgentCardRequest,
     ) -> Result<AgentCard, A2AError>;
 }
@@ -859,6 +866,7 @@ pub struct DefaultRequestHandler {
     default_input_modes: Vec<String>,
     authorizer: Option<Arc<dyn RequestAuthorizer>>,
     extended_agent_card: Option<Arc<dyn ExtendedAgentCardResolver>>,
+    versions: Vec<A2AVersion>,
 }
 
 /// Supplies the authenticated extended Agent Card (§12.4, §10.1).
@@ -894,7 +902,18 @@ impl DefaultRequestHandler {
             default_input_modes: Vec::new(),
             authorizer: None,
             extended_agent_card: None,
+            versions: vec![A2AVersion::V1_0],
         }
+    }
+
+    /// The protocol versions to serve, 1.0 alone by default. A request for
+    /// any other version gets `VersionNotSupportedError`.
+    pub fn with_protocol_versions(
+        mut self,
+        versions: impl IntoIterator<Item = A2AVersion>,
+    ) -> Self {
+        self.versions = versions.into_iter().collect();
+        self
     }
 
     /// Serve `card` as the extended Agent Card, identically for every caller.
@@ -1228,12 +1247,16 @@ impl DefaultRequestHandler {
 
 #[async_trait]
 impl RequestHandler for DefaultRequestHandler {
+    fn supported_versions(&self) -> &[A2AVersion] {
+        &self.versions
+    }
+
     async fn send_message(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError> {
-        self.authorize(params, req.message.task_id.as_deref())?;
+        self.authorize(&ctx.service_params, req.message.task_id.as_deref())?;
         // ACTS CORE-HIST-003: configuration.historyLength governs this
         // response's own inline task the same way it governs a later
         // GetTask, so it has to be applied here too, not just there.
@@ -1241,7 +1264,9 @@ impl RequestHandler for DefaultRequestHandler {
             .configuration
             .as_ref()
             .and_then(|configuration| configuration.history_length);
-        let (task_id, _, mut stream) = self.start_execution(params, req.clone(), true).await?;
+        let (task_id, _, mut stream) = self
+            .start_execution(&ctx.service_params, req.clone(), true)
+            .await?;
         let mut last_event = None;
 
         while let Some(item) = stream.next().await {
@@ -1287,17 +1312,19 @@ impl RequestHandler for DefaultRequestHandler {
 
     async fn send_streaming_message(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-        self.authorize(params, req.message.task_id.as_deref())?;
+        self.authorize(&ctx.service_params, req.message.task_id.as_deref())?;
         self.require_streaming()?;
         // The history cap binds every Task in the response, streamed ones too.
         let history_length = req
             .configuration
             .as_ref()
             .and_then(|configuration| configuration.history_length);
-        let (_, initial_task, stream) = self.start_execution(params, req, false).await?;
+        let (_, initial_task, stream) = self
+            .start_execution(&ctx.service_params, req, false)
+            .await?;
         let stream = open_with_task(stream, initial_task);
         Ok(Box::pin(stream.map(move |item| {
             item.map(|mut event| {
@@ -1309,12 +1336,8 @@ impl RequestHandler for DefaultRequestHandler {
         })))
     }
 
-    async fn get_task(
-        &self,
-        params: &ServiceParams,
-        req: GetTaskRequest,
-    ) -> Result<Task, A2AError> {
-        self.authorize(params, Some(&req.id))?;
+    async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
+        self.authorize(&ctx.service_params, Some(&req.id))?;
         let mut task = self
             .task_store
             .get(&req.id)
@@ -1338,10 +1361,10 @@ impl RequestHandler for DefaultRequestHandler {
     /// [`TaskStore::list`](crate::TaskStore::list).
     async fn list_tasks(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: ListTasksRequest,
     ) -> Result<ListTasksResponse, A2AError> {
-        self.authorize(params, None)?;
+        self.authorize(&ctx.service_params, None)?;
         let page_size = resolve_page_size(req.page_size);
         let req = ListTasksRequest {
             page_size: Some(page_size as i32),
@@ -1361,10 +1384,10 @@ impl RequestHandler for DefaultRequestHandler {
 
     async fn cancel_task(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: CancelTaskRequest,
     ) -> Result<Task, A2AError> {
-        self.authorize(params, Some(&req.id))?;
+        self.authorize(&ctx.service_params, Some(&req.id))?;
         let task = self.load_task(&req.id).await?;
 
         // Idempotent: re-cancelling an already-canceled task is a no-op that
@@ -1431,7 +1454,7 @@ impl RequestHandler for DefaultRequestHandler {
             context_id: task.context_id.clone(),
             metadata: req.metadata,
             user: None,
-            service_params: params.clone(),
+            service_params: ctx.service_params.clone(),
             tenant: req.tenant,
         };
 
@@ -1529,10 +1552,10 @@ impl RequestHandler for DefaultRequestHandler {
 
     async fn subscribe_to_task(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: SubscribeToTaskRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-        self.authorize(params, Some(&req.id))?;
+        self.authorize(&ctx.service_params, Some(&req.id))?;
         self.require_streaming()?;
         // Registered before the store is read: an execution that starts from
         // here on attaches this subscription itself, so nothing is missed.
@@ -1582,19 +1605,19 @@ impl RequestHandler for DefaultRequestHandler {
 
     async fn create_push_config(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
-        self.authorize(params, Some(&req.task_id))?;
+        self.authorize(&ctx.service_params, Some(&req.task_id))?;
         self.push_config_store_checked()?.save(req).await
     }
 
     async fn get_push_config(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: GetTaskPushNotificationConfigRequest,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
-        self.authorize(params, Some(&req.task_id))?;
+        self.authorize(&ctx.service_params, Some(&req.task_id))?;
         self.push_config_store_checked()?
             .get(&req.task_id, &req.id)
             .await
@@ -1602,10 +1625,10 @@ impl RequestHandler for DefaultRequestHandler {
 
     async fn list_push_configs(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: ListTaskPushNotificationConfigsRequest,
     ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
-        self.authorize(params, Some(&req.task_id))?;
+        self.authorize(&ctx.service_params, Some(&req.task_id))?;
         let mut configs = self.push_config_store_checked()?.list(&req.task_id).await?;
         configs.sort_by(|left, right| left.id.cmp(&right.id));
 
@@ -1633,10 +1656,10 @@ impl RequestHandler for DefaultRequestHandler {
 
     async fn delete_push_config(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: DeleteTaskPushNotificationConfigRequest,
     ) -> Result<(), A2AError> {
-        self.authorize(params, Some(&req.task_id))?;
+        self.authorize(&ctx.service_params, Some(&req.task_id))?;
         self.push_config_store_checked()?
             .delete(&req.task_id, &req.id)
             .await
@@ -1644,10 +1667,10 @@ impl RequestHandler for DefaultRequestHandler {
 
     async fn get_extended_agent_card(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         _req: GetExtendedAgentCardRequest,
     ) -> Result<AgentCard, A2AError> {
-        self.authorize(params, None)?;
+        self.authorize(&ctx.service_params, None)?;
         Self::require_capability(self.capabilities.extended_agent_card, || {
             A2AError::unsupported_operation(
                 "the agent card does not declare an extended agent card",
@@ -1657,7 +1680,7 @@ impl RequestHandler for DefaultRequestHandler {
             &self.extended_agent_card,
             self.capabilities.extended_agent_card,
         ) {
-            (Some(resolver), _) => resolver.resolve(params),
+            (Some(resolver), _) => resolver.resolve(&ctx.service_params),
             // A2A defines a code for exactly this condition: the card
             // declares an extended card, but this deployment has not
             // configured one. The client can act on that difference.
@@ -2293,7 +2316,7 @@ mod tests {
     async fn task_awaiting_input(handler: &DefaultRequestHandler) -> Task {
         let response = handler
             .send_message(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 SendMessageRequest {
                     message: make_message(),
                     configuration: None,
@@ -2388,7 +2411,7 @@ mod tests {
                 };
                 let error = if streaming {
                     match handler
-                        .send_streaming_message(&ServiceParams::new(), req)
+                        .send_streaming_message(&CallContext::default(), req)
                         .await
                     {
                         Ok(_) => panic!("invalid role was accepted"),
@@ -2396,7 +2419,7 @@ mod tests {
                     }
                 } else {
                     handler
-                        .send_message(&ServiceParams::new(), req)
+                        .send_message(&CallContext::default(), req)
                         .await
                         .unwrap_err()
                 };
@@ -2454,7 +2477,7 @@ mod tests {
             };
             let error = if streaming {
                 match handler
-                    .send_streaming_message(&ServiceParams::new(), request)
+                    .send_streaming_message(&CallContext::default(), request)
                     .await
                 {
                     Ok(_) => panic!("invalid role was accepted"),
@@ -2462,7 +2485,7 @@ mod tests {
                 }
             } else {
                 handler
-                    .send_message(&ServiceParams::new(), request)
+                    .send_message(&CallContext::default(), request)
                     .await
                     .unwrap_err()
             };
@@ -2493,7 +2516,7 @@ mod tests {
             };
             let task = if streaming {
                 let mut stream = handler
-                    .send_streaming_message(&ServiceParams::new(), request)
+                    .send_streaming_message(&CallContext::default(), request)
                     .await
                     .unwrap();
                 match stream.next().await.unwrap().unwrap() {
@@ -2502,7 +2525,7 @@ mod tests {
                 }
             } else {
                 match handler
-                    .send_message(&ServiceParams::new(), request)
+                    .send_message(&CallContext::default(), request)
                     .await
                     .unwrap()
                 {
@@ -2525,7 +2548,7 @@ mod tests {
         seed_task(&handler, "pending-task", "pending-context").await;
         let task = handler
             .cancel_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 CancelTaskRequest {
                     id: "pending-task".into(),
                     metadata: None,
@@ -2541,14 +2564,14 @@ mod tests {
     #[tokio::test]
     async fn test_send_message_creates_task() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let req = SendMessageRequest {
             message: make_message(),
             configuration: None,
             metadata: None,
             tenant: None,
         };
-        let result = handler.send_message(&params, req).await.unwrap();
+        let result = handler.send_message(&ctx, req).await.unwrap();
         match result {
             SendMessageResponse::Task(task) => {
                 assert_eq!(task.status.state, TaskState::Completed);
@@ -2561,14 +2584,14 @@ mod tests {
     async fn test_send_streaming_message() {
         use futures::StreamExt;
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let req = SendMessageRequest {
             message: make_message(),
             configuration: None,
             metadata: None,
             tenant: None,
         };
-        let mut stream = handler.send_streaming_message(&params, req).await.unwrap();
+        let mut stream = handler.send_streaming_message(&ctx, req).await.unwrap();
         let event = stream.next().await.unwrap().unwrap();
         assert!(matches!(event, StreamResponse::Task(_)));
     }
@@ -2581,14 +2604,14 @@ mod tests {
     async fn test_streamed_task_event_has_a_backfilled_timestamp() {
         use futures::StreamExt;
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let req = SendMessageRequest {
             message: make_message(),
             configuration: None,
             metadata: None,
             tenant: None,
         };
-        let mut stream = handler.send_streaming_message(&params, req).await.unwrap();
+        let mut stream = handler.send_streaming_message(&ctx, req).await.unwrap();
         let event = stream.next().await.unwrap().unwrap();
         match event {
             StreamResponse::Task(task) => assert!(
@@ -2799,7 +2822,7 @@ mod tests {
         use futures::StreamExt;
 
         let (handler, release) = make_resumable_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let mut message = make_message();
         message.task_id = Some("t-disconnect".into());
         message.context_id = Some("c-disconnect".into());
@@ -2807,7 +2830,7 @@ mod tests {
 
         let mut stream = handler
             .send_streaming_message(
-                &params,
+                &ctx,
                 SendMessageRequest {
                     message,
                     configuration: None,
@@ -2827,7 +2850,7 @@ mod tests {
 
         let mut resumed = handler
             .subscribe_to_task(
-                &params,
+                &ctx,
                 SubscribeToTaskRequest {
                     id: "t-disconnect".into(),
                     tenant: None,
@@ -2918,7 +2941,7 @@ mod tests {
             InMemoryTaskStore::new(),
         );
         let events: Vec<_> = handler
-            .send_streaming_message(&ServiceParams::new(), send_request())
+            .send_streaming_message(&CallContext::default(), send_request())
             .await
             .unwrap()
             .collect()
@@ -2930,7 +2953,7 @@ mod tests {
 
         let task = handler
             .get_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 GetTaskRequest {
                     id: task_id,
                     history_length: None,
@@ -2971,14 +2994,14 @@ mod tests {
             InMemoryTaskStore::new(),
         );
         let error = handler
-            .send_message(&ServiceParams::new(), send_request())
+            .send_message(&CallContext::default(), send_request())
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::INVALID_AGENT_RESPONSE);
 
         let listed = handler
             .list_tasks(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 ListTasksRequest {
                     context_id: None,
                     status: None,
@@ -3024,13 +3047,13 @@ mod tests {
             return_immediately: None,
         });
         handler
-            .send_message(&ServiceParams::new(), request)
+            .send_message(&CallContext::default(), request)
             .await
             .unwrap_err();
 
         let listed = handler
             .list_tasks(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 ListTasksRequest {
                     context_id: None,
                     status: None,
@@ -3076,12 +3099,12 @@ mod tests {
             return_immediately: Some(true),
         });
         handler
-            .send_message(&ServiceParams::new(), request)
+            .send_message(&CallContext::default(), request)
             .await
             .unwrap();
         let task_id = handler
             .list_tasks(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 ListTasksRequest {
                     context_id: None,
                     status: None,
@@ -3100,7 +3123,7 @@ mod tests {
             .clone();
         let canceled = handler
             .cancel_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 CancelTaskRequest {
                     id: task_id.clone(),
                     metadata: None,
@@ -3113,7 +3136,7 @@ mod tests {
 
         let stored = handler
             .get_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 GetTaskRequest {
                     id: task_id,
                     history_length: None,
@@ -3146,15 +3169,15 @@ mod tests {
             }),
             InMemoryTaskStore::new(),
         );
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let ask = SendMessageRequest {
             message: Message::new(Role::User, vec![Part::text("ask")]),
             ..send_request()
         };
-        handler.send_message(&params, ask).await.unwrap();
+        handler.send_message(&ctx, ask).await.unwrap();
         let task_id = handler
             .list_tasks(
-                &params,
+                &ctx,
                 ListTasksRequest {
                     context_id: None,
                     status: None,
@@ -3178,11 +3201,11 @@ mod tests {
             },
             ..send_request()
         };
-        handler.send_message(&params, answer).await.unwrap();
+        handler.send_message(&ctx, answer).await.unwrap();
 
         let task = handler
             .get_task(
-                &params,
+                &ctx,
                 GetTaskRequest {
                     id: task_id,
                     history_length: None,
@@ -3243,24 +3266,24 @@ mod tests {
     /// task's history as text.
     async fn answer_the_question(handler: &DefaultRequestHandler, streaming: bool) -> Vec<String> {
         async fn turn(handler: &DefaultRequestHandler, streaming: bool, message: Message) {
-            let params = ServiceParams::new();
+            let ctx = CallContext::default();
             let request = SendMessageRequest {
                 message,
                 ..send_request()
             };
             if streaming {
                 let _: Vec<_> = handler
-                    .send_streaming_message(&params, request)
+                    .send_streaming_message(&ctx, request)
                     .await
                     .unwrap()
                     .collect()
                     .await;
             } else {
-                handler.send_message(&params, request).await.unwrap();
+                handler.send_message(&ctx, request).await.unwrap();
             }
         }
 
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         turn(
             handler,
             streaming,
@@ -3269,7 +3292,7 @@ mod tests {
         .await;
         let task_id = handler
             .list_tasks(
-                &params,
+                &ctx,
                 ListTasksRequest {
                     context_id: None,
                     status: None,
@@ -3293,7 +3316,7 @@ mod tests {
         turn(handler, streaming, answer).await;
         let task = handler
             .get_task(
-                &params,
+                &ctx,
                 GetTaskRequest {
                     id: task_id,
                     history_length: None,
@@ -3358,7 +3381,7 @@ mod tests {
             ..send_request()
         };
         let events: Vec<_> = handler
-            .send_streaming_message(&ServiceParams::new(), request)
+            .send_streaming_message(&CallContext::default(), request)
             .await
             .unwrap()
             .collect()
@@ -3389,7 +3412,7 @@ mod tests {
             InMemoryTaskStore::new(),
         );
         let error = handler
-            .send_message(&ServiceParams::new(), send_request())
+            .send_message(&CallContext::default(), send_request())
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::INVALID_AGENT_RESPONSE);
@@ -3416,7 +3439,7 @@ mod tests {
             InMemoryTaskStore::new(),
         );
         let stream = handler
-            .send_streaming_message(&ServiceParams::new(), send_request())
+            .send_streaming_message(&CallContext::default(), send_request())
             .await
             .unwrap();
         let events = within(stream.collect::<Vec<_>>()).await;
@@ -3435,7 +3458,7 @@ mod tests {
         .unwrap();
         let task = handler
             .get_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 GetTaskRequest {
                     id: task_id,
                     history_length: None,
@@ -3451,7 +3474,7 @@ mod tests {
     async fn only_task_id(handler: &DefaultRequestHandler) -> TaskId {
         let listed = handler
             .list_tasks(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 ListTasksRequest {
                     context_id: None,
                     status: None,
@@ -3491,7 +3514,7 @@ mod tests {
             InMemoryTaskStore::new(),
         );
         let _stream = handler
-            .send_streaming_message(&ServiceParams::new(), send_request())
+            .send_streaming_message(&CallContext::default(), send_request())
             .await
             .unwrap();
         let task_id = only_task_id(&handler).await;
@@ -3579,7 +3602,7 @@ mod tests {
             metadata: None,
             tenant: None,
         };
-        tokio::spawn(async move { handler.cancel_task(&ServiceParams::new(), request).await })
+        tokio::spawn(async move { handler.cancel_task(&CallContext::default(), request).await })
     }
 
     /// Releases a cancel `start_cancel` started and checks its own answer.
@@ -3600,7 +3623,7 @@ mod tests {
     async fn test_message_answer_ends_the_stream_before_a_pending_cancel() {
         let (handler, race) = cancel_race_handler();
         let mut stream = handler
-            .send_streaming_message(&ServiceParams::new(), send_request())
+            .send_streaming_message(&CallContext::default(), send_request())
             .await
             .unwrap();
         let task_id = only_task_id(&handler).await;
@@ -3623,13 +3646,13 @@ mod tests {
     async fn test_message_answer_ends_an_attached_subscription_before_a_pending_cancel() {
         let (handler, race) = cancel_race_handler();
         let _stream = handler
-            .send_streaming_message(&ServiceParams::new(), send_request())
+            .send_streaming_message(&CallContext::default(), send_request())
             .await
             .unwrap();
         let task_id = only_task_id(&handler).await;
         let subscription = handler
             .subscribe_to_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 SubscribeToTaskRequest {
                     id: task_id.clone(),
                     tenant: None,
@@ -3659,19 +3682,18 @@ mod tests {
     #[tokio::test]
     async fn test_message_answer_ends_a_waiting_subscription_before_a_pending_cancel() {
         let (handler, race) = cancel_race_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let ask = SendMessageRequest {
             message: Message::new(Role::User, vec![Part::text("ask")]),
             ..send_request()
         };
-        let SendMessageResponse::Task(task) = handler.send_message(&params, ask).await.unwrap()
-        else {
+        let SendMessageResponse::Task(task) = handler.send_message(&ctx, ask).await.unwrap() else {
             panic!("expected a task awaiting input");
         };
         assert_eq!(task.status.state, TaskState::InputRequired);
         let subscription = handler
             .subscribe_to_task(
-                &params,
+                &ctx,
                 SubscribeToTaskRequest {
                     id: task.id.clone(),
                     tenant: None,
@@ -3688,7 +3710,7 @@ mod tests {
             ..send_request()
         };
         let _stream = handler
-            .send_streaming_message(&params, follow_up)
+            .send_streaming_message(&ctx, follow_up)
             .await
             .unwrap();
         let cancel = start_cancel(&handler, &task.id);
@@ -3730,7 +3752,7 @@ mod tests {
         request: SendMessageRequest,
     ) -> Vec<StreamResponse> {
         let stream = handler
-            .send_streaming_message(&ServiceParams::new(), request)
+            .send_streaming_message(&CallContext::default(), request)
             .await
             .unwrap();
         timeout(
@@ -3744,7 +3766,7 @@ mod tests {
     async fn stored_task(handler: &DefaultRequestHandler, id: &str) -> Task {
         handler
             .get_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 GetTaskRequest {
                     id: id.into(),
                     history_length: None,
@@ -4115,13 +4137,13 @@ mod tests {
     #[tokio::test]
     async fn test_get_task_not_found() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let req = GetTaskRequest {
             id: "nonexistent".into(),
             history_length: None,
             tenant: None,
         };
-        let result = handler.get_task(&params, req).await;
+        let result = handler.get_task(&ctx, req).await;
         assert!(result.is_err());
     }
 
@@ -4149,7 +4171,7 @@ mod tests {
                 .with_media_type("application/x-unsupported-type-12345"),
         ];
         let err = handler
-            .send_message(&ServiceParams::new(), req)
+            .send_message(&CallContext::default(), req)
             .await
             .expect_err("an undeclared content type must be rejected");
         assert_eq!(err.code, error_code::CONTENT_TYPE_NOT_SUPPORTED);
@@ -4162,7 +4184,7 @@ mod tests {
         let mut req = send_req(None, None);
         req.message.parts = vec![Part::text("hello").with_media_type("text/plain")];
         handler
-            .send_message(&ServiceParams::new(), req)
+            .send_message(&CallContext::default(), req)
             .await
             .expect("a declared content type must be accepted");
     }
@@ -4176,7 +4198,7 @@ mod tests {
             Part::data(serde_json::json!({"value": "x"})).with_media_type("application/x-anything"),
         ];
         handler
-            .send_message(&ServiceParams::new(), req)
+            .send_message(&CallContext::default(), req)
             .await
             .expect("no declared modes means no restriction");
     }
@@ -4189,7 +4211,7 @@ mod tests {
         // MUST NOT create one. Silently minting a task here is what let a
         // mistyped or replayed id start a fresh conversation.
         let err = handler
-            .send_message(&ServiceParams::new(), send_req(Some("t-absent"), None))
+            .send_message(&CallContext::default(), send_req(Some("t-absent"), None))
             .await
             .expect_err("an unknown taskId must not create a task");
         assert_eq!(err.code, error_code::TASK_NOT_FOUND);
@@ -4220,7 +4242,7 @@ mod tests {
             .await
             .unwrap();
         let err = handler
-            .send_message(&ServiceParams::new(), send_req(Some("t-done"), None))
+            .send_message(&CallContext::default(), send_req(Some("t-done"), None))
             .await
             .expect_err("a follow-up to a terminal task must not be accepted");
         assert_eq!(err.code, error_code::UNSUPPORTED_OPERATION);
@@ -4235,7 +4257,7 @@ mod tests {
         // addressing the wrong conversation was never told.
         let err = handler
             .send_message(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 send_req(Some("t-ctx"), Some("c-wrong")),
             )
             .await
@@ -4254,7 +4276,10 @@ mod tests {
         let handler = make_handler();
         seed_task(&handler, "t-ok", "c-ok").await;
         handler
-            .send_message(&ServiceParams::new(), send_req(Some("t-ok"), Some("c-ok")))
+            .send_message(
+                &CallContext::default(),
+                send_req(Some("t-ok"), Some("c-ok")),
+            )
             .await
             .expect("a matching pair must be accepted");
     }
@@ -4273,7 +4298,7 @@ mod tests {
         turn1.parts = vec![Part::text("turn one")];
         let resp1 = handler
             .send_message(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 SendMessageRequest {
                     message: turn1,
                     configuration: None,
@@ -4294,7 +4319,7 @@ mod tests {
             turn.parts = vec![Part::text(text)];
             handler
                 .send_message(
-                    &ServiceParams::new(),
+                    &CallContext::default(),
                     SendMessageRequest {
                         message: turn,
                         configuration: None,
@@ -4327,7 +4352,7 @@ mod tests {
         message.parts = vec![Part::text("done")];
         let resp = handler
             .send_message(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 SendMessageRequest {
                     message,
                     configuration: Some(SendMessageConfiguration {
@@ -4359,7 +4384,7 @@ mod tests {
         seed_task(&handler, "t-infer", "c-infer").await;
         // §3.4.3: contextId MUST be inferred when only taskId is given.
         handler
-            .send_message(&ServiceParams::new(), send_req(Some("t-infer"), None))
+            .send_message(&CallContext::default(), send_req(Some("t-infer"), None))
             .await
             .unwrap();
         let task = handler.task_store.get("t-infer").await.unwrap().unwrap();
@@ -4373,7 +4398,7 @@ mod tests {
         // The server generates the id. A contextId alone is allowed and starts
         // a new task within that conversation.
         let resp = handler
-            .send_message(&ServiceParams::new(), send_req(None, Some("c-new")))
+            .send_message(&CallContext::default(), send_req(None, Some("c-new")))
             .await
             .expect("a message with no taskId must still create a task");
         let _ = resp;
@@ -4398,7 +4423,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_task_after_send() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let mut msg = make_message();
         msg.task_id = Some("t1".into());
         msg.context_id = Some("c1".into());
@@ -4409,10 +4434,10 @@ mod tests {
             metadata: None,
             tenant: None,
         };
-        handler.send_message(&params, req).await.unwrap();
+        handler.send_message(&ctx, req).await.unwrap();
         let task = handler
             .get_task(
-                &params,
+                &ctx,
                 GetTaskRequest {
                     id: "t1".into(),
                     history_length: None,
@@ -4427,7 +4452,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_tasks() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let req = ListTasksRequest {
             context_id: None,
             status: None,
@@ -4438,7 +4463,7 @@ mod tests {
             include_artifacts: None,
             tenant: None,
         };
-        let resp = handler.list_tasks(&params, req).await.unwrap();
+        let resp = handler.list_tasks(&ctx, req).await.unwrap();
         assert!(resp.tasks.is_empty());
     }
 
@@ -4469,13 +4494,13 @@ mod tests {
             .await
             .unwrap();
         let handler = DefaultRequestHandler::new(EchoExecutor, store);
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         for (include_artifacts, expected) in
             [(None, false), (Some(false), false), (Some(true), true)]
         {
             let resp = handler
                 .list_tasks(
-                    &params,
+                    &ctx,
                     ListTasksRequest {
                         context_id: None,
                         status: None,
@@ -4500,20 +4525,20 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_task_not_found() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let req = CancelTaskRequest {
             id: "nonexistent".into(),
             metadata: None,
             tenant: None,
         };
-        let result = handler.cancel_task(&params, req).await;
+        let result = handler.cancel_task(&ctx, req).await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn test_cancel_task_working() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         // First create a task via the store directly
         let task = Task {
             id: "t2".into(),
@@ -4533,14 +4558,14 @@ mod tests {
             metadata: None,
             tenant: None,
         };
-        let result = handler.cancel_task(&params, req).await.unwrap();
+        let result = handler.cancel_task(&ctx, req).await.unwrap();
         assert_eq!(result.status.state, TaskState::Canceled);
     }
 
     #[tokio::test]
     async fn test_cancel_task_concurrent_both_succeed_idempotently() {
         let handler = Arc::new(make_handler());
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let task = Task {
             id: "t-race".into(),
             context_id: "c-race".into(),
@@ -4558,15 +4583,15 @@ mod tests {
         let handlers = vec![Arc::clone(&handler), Arc::clone(&handler)];
         let mut results = Vec::new();
         for handler in handlers {
-            let params = params.clone();
+            let ctx = ctx.clone();
             let req = CancelTaskRequest {
                 id: "t-race".into(),
                 metadata: None,
                 tenant: None,
             };
-            results.push(tokio::spawn(async move {
-                handler.cancel_task(&params, req).await
-            }));
+            results.push(tokio::spawn(
+                async move { handler.cancel_task(&ctx, req).await },
+            ));
         }
         for result in results {
             let task = result.await.unwrap().unwrap();
@@ -4577,7 +4602,7 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_task_already_completed() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let task = Task {
             id: "t3".into(),
             context_id: "c3".into(),
@@ -4596,7 +4621,7 @@ mod tests {
             metadata: None,
             tenant: None,
         };
-        let result = handler.cancel_task(&params, req).await;
+        let result = handler.cancel_task(&ctx, req).await;
         match result {
             Ok(_) => panic!("expected cancel of COMPLETED to fail"),
             Err(error) => assert_eq!(error.code, error_code::TASK_NOT_CANCELABLE),
@@ -4606,7 +4631,7 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_task_already_canceled_is_idempotent() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let task = Task {
             id: "t-canceled".into(),
             context_id: "c-canceled".into(),
@@ -4625,14 +4650,14 @@ mod tests {
             metadata: None,
             tenant: None,
         };
-        let result = handler.cancel_task(&params, req).await.unwrap();
+        let result = handler.cancel_task(&ctx, req).await.unwrap();
         assert_eq!(result.status.state, TaskState::Canceled);
     }
 
     #[tokio::test]
     async fn test_cancel_task_failed_and_rejected_are_not_cancelable() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         for (id, state) in [
             ("t-failed", TaskState::Failed),
             ("t-rejected", TaskState::Rejected),
@@ -4655,7 +4680,7 @@ mod tests {
                 .unwrap();
             let result = handler
                 .cancel_task(
-                    &params,
+                    &ctx,
                     CancelTaskRequest {
                         id: id.into(),
                         metadata: None,
@@ -4692,7 +4717,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_task_applies_history_length() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         handler
             .task_store
             .create(task_with_history("hist", "c", 3))
@@ -4701,7 +4726,7 @@ mod tests {
 
         let full = handler
             .get_task(
-                &params,
+                &ctx,
                 GetTaskRequest {
                     id: "hist".into(),
                     history_length: None,
@@ -4714,7 +4739,7 @@ mod tests {
 
         let last = handler
             .get_task(
-                &params,
+                &ctx,
                 GetTaskRequest {
                     id: "hist".into(),
                     history_length: Some(1),
@@ -4728,7 +4753,7 @@ mod tests {
         for hl in [0, -1] {
             let empty = handler
                 .get_task(
-                    &params,
+                    &ctx,
                     GetTaskRequest {
                         id: "hist".into(),
                         history_length: Some(hl),
@@ -4756,12 +4781,12 @@ mod tests {
         let handler = DefaultRequestHandler::new(EchoExecutor, InMemoryTaskStore::new())
             .with_authorizer(reject_unauthenticated)
             .with_push_config_store(InMemoryPushConfigStore::new());
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
 
         assert!(
             handler
                 .send_message(
-                    &params,
+                    &ctx,
                     SendMessageRequest {
                         message: make_message(),
                         configuration: None,
@@ -4775,7 +4800,7 @@ mod tests {
         assert!(
             handler
                 .get_task(
-                    &params,
+                    &ctx,
                     GetTaskRequest {
                         id: "t".into(),
                         history_length: None,
@@ -4788,7 +4813,7 @@ mod tests {
         assert!(
             handler
                 .list_tasks(
-                    &params,
+                    &ctx,
                     ListTasksRequest {
                         context_id: None,
                         status: None,
@@ -4806,7 +4831,7 @@ mod tests {
         assert!(
             handler
                 .cancel_task(
-                    &params,
+                    &ctx,
                     CancelTaskRequest {
                         id: "t".into(),
                         metadata: None,
@@ -4819,7 +4844,7 @@ mod tests {
         assert!(
             handler
                 .subscribe_to_task(
-                    &params,
+                    &ctx,
                     SubscribeToTaskRequest {
                         id: "t".into(),
                         tenant: None,
@@ -4831,7 +4856,7 @@ mod tests {
         assert!(
             handler
                 .create_push_config(
-                    &params,
+                    &ctx,
                     TaskPushNotificationConfig {
                         url: "https://example.com/push".into(),
                         id: None,
@@ -4847,7 +4872,7 @@ mod tests {
         assert!(
             handler
                 .get_push_config(
-                    &params,
+                    &ctx,
                     GetTaskPushNotificationConfigRequest {
                         task_id: "t".into(),
                         id: "cfg".into(),
@@ -4860,7 +4885,7 @@ mod tests {
         assert!(
             handler
                 .list_push_configs(
-                    &params,
+                    &ctx,
                     ListTaskPushNotificationConfigsRequest {
                         task_id: "t".into(),
                         page_size: None,
@@ -4874,7 +4899,7 @@ mod tests {
         assert!(
             handler
                 .delete_push_config(
-                    &params,
+                    &ctx,
                     DeleteTaskPushNotificationConfigRequest {
                         task_id: "t".into(),
                         id: "cfg".into(),
@@ -4886,7 +4911,7 @@ mod tests {
         );
         assert!(
             handler
-                .get_extended_agent_card(&params, GetExtendedAgentCardRequest { tenant: None })
+                .get_extended_agent_card(&ctx, GetExtendedAgentCardRequest { tenant: None })
                 .await
                 .is_err()
         );
@@ -4895,12 +4920,12 @@ mod tests {
     #[tokio::test]
     async fn test_subscribe_to_an_unknown_task_is_not_found() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let req = SubscribeToTaskRequest {
             id: "t1".into(),
             tenant: None,
         };
-        let result = handler.subscribe_to_task(&params, req).await;
+        let result = handler.subscribe_to_task(&ctx, req).await;
         match result {
             Ok(_) => panic!("expected subscribe_to_task to fail"),
             Err(error) => assert_eq!(error.code, error_code::TASK_NOT_FOUND),
@@ -4929,7 +4954,7 @@ mod tests {
             .unwrap();
         let result = handler
             .subscribe_to_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 SubscribeToTaskRequest {
                     id: "t-done".into(),
                     tenant: None,
@@ -4946,11 +4971,11 @@ mod tests {
     #[tokio::test]
     async fn test_subscribe_to_a_task_awaiting_input_opens_with_the_stored_task() {
         let handler = make_input_required_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let task = task_awaiting_input(&handler).await;
         let stored = handler
             .get_task(
-                &params,
+                &ctx,
                 GetTaskRequest {
                     id: task.id.clone(),
                     history_length: None,
@@ -4963,7 +4988,7 @@ mod tests {
 
         let mut subscription = handler
             .subscribe_to_task(
-                &params,
+                &ctx,
                 SubscribeToTaskRequest {
                     id: task.id.clone(),
                     tenant: None,
@@ -4980,11 +5005,11 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_ends_a_subscription_to_a_task_awaiting_input() {
         let handler = make_input_required_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let task = task_awaiting_input(&handler).await;
         let subscription = handler
             .subscribe_to_task(
-                &params,
+                &ctx,
                 SubscribeToTaskRequest {
                     id: task.id.clone(),
                     tenant: None,
@@ -4995,7 +5020,7 @@ mod tests {
 
         let canceled = handler
             .cancel_task(
-                &params,
+                &ctx,
                 CancelTaskRequest {
                     id: task.id.clone(),
                     metadata: None,
@@ -5034,11 +5059,11 @@ mod tests {
                 InputRequiredExecutor { cancel },
                 InMemoryTaskStore::new(),
             );
-            let params = ServiceParams::new();
+            let ctx = CallContext::default();
             let task = task_awaiting_input(&handler).await;
             let subscription = handler
                 .subscribe_to_task(
-                    &params,
+                    &ctx,
                     SubscribeToTaskRequest {
                         id: task.id.clone(),
                         tenant: None,
@@ -5049,7 +5074,7 @@ mod tests {
 
             let error = handler
                 .cancel_task(
-                    &params,
+                    &ctx,
                     CancelTaskRequest {
                         id: task.id.clone(),
                         metadata: None,
@@ -5144,14 +5169,14 @@ mod tests {
     async fn test_cancel_between_turns_gives_waiting_subscriptions_all_its_events() {
         let handler =
             DefaultRequestHandler::new(ArtifactThenCancelExecutor, InMemoryTaskStore::new());
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let task = task_awaiting_input(&handler).await;
         let mut subscriptions = Vec::new();
         for _ in 0..2 {
             subscriptions.push(
                 handler
                     .subscribe_to_task(
-                        &params,
+                        &ctx,
                         SubscribeToTaskRequest {
                             id: task.id.clone(),
                             tenant: None,
@@ -5164,7 +5189,7 @@ mod tests {
 
         let canceled = handler
             .cancel_task(
-                &params,
+                &ctx,
                 CancelTaskRequest {
                     id: task.id.clone(),
                     metadata: None,
@@ -5300,7 +5325,7 @@ mod tests {
                 async move {
                     handler
                         .subscribe_to_task(
-                            &ServiceParams::new(),
+                            &CallContext::default(),
                             SubscribeToTaskRequest { id, tenant: None },
                         )
                         .await
@@ -5313,7 +5338,7 @@ mod tests {
 
             let canceled = handler
                 .cancel_task(
-                    &ServiceParams::new(),
+                    &CallContext::default(),
                     CancelTaskRequest {
                         id: task.id.clone(),
                         metadata: None,
@@ -5419,7 +5444,7 @@ mod tests {
         let task = task_awaiting_input(&handler).await;
         let subscription = handler
             .subscribe_to_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 SubscribeToTaskRequest {
                     id: task.id.clone(),
                     tenant: None,
@@ -5438,7 +5463,7 @@ mod tests {
                 message.task_id = Some(id);
                 handler
                     .send_message(
-                        &ServiceParams::new(),
+                        &CallContext::default(),
                         SendMessageRequest {
                             message,
                             configuration: None,
@@ -5460,7 +5485,7 @@ mod tests {
             async move {
                 handler
                     .cancel_task(
-                        &ServiceParams::new(),
+                        &CallContext::default(),
                         CancelTaskRequest {
                             id,
                             metadata: None,
@@ -5504,7 +5529,7 @@ mod tests {
         );
         let stored = handler
             .get_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 GetTaskRequest {
                     id: task.id.clone(),
                     history_length: None,
@@ -5712,7 +5737,7 @@ mod tests {
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
         handler
             .subscribe_to_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 SubscribeToTaskRequest {
                     id: task_id.into(),
                     tenant: None,
@@ -5754,7 +5779,7 @@ mod tests {
         let task = task_awaiting_input(&handler).await;
         let subscription = subscribe_to(&handler, &task.id).await;
         let error = handler
-            .cancel_task(&ServiceParams::new(), cancel_request(&task.id))
+            .cancel_task(&CallContext::default(), cancel_request(&task.id))
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::INTERNAL_ERROR);
@@ -5783,7 +5808,7 @@ mod tests {
         let task = task_awaiting_input(&handler).await;
         let subscription = subscribe_to(&handler, &task.id).await;
         let canceled = handler
-            .cancel_task(&ServiceParams::new(), cancel_request(&task.id))
+            .cancel_task(&CallContext::default(), cancel_request(&task.id))
             .await
             .unwrap();
         assert_eq!(canceled.status.state, TaskState::Canceled);
@@ -5818,7 +5843,7 @@ mod tests {
         // The artifact's push goes nowhere; CANCELED's push is refused.
         armed.store(true, Ordering::SeqCst);
         let error = handler
-            .cancel_task(&ServiceParams::new(), cancel_request(&task.id))
+            .cancel_task(&CallContext::default(), cancel_request(&task.id))
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::INVALID_PARAMS, "{error:?}");
@@ -5854,8 +5879,8 @@ mod tests {
             let id = task.id.clone();
             let stop = stop.clone();
             async move {
-                let params = ServiceParams::new();
-                let cancel = handler.cancel_task(&params, cancel_request(&id));
+                let ctx = CallContext::default();
+                let cancel = handler.cancel_task(&ctx, cancel_request(&id));
                 tokio::select! {
                     r = cancel => Some(r),
                     () = stop.notified() => None,
@@ -5902,8 +5927,8 @@ mod tests {
             let id = task.id.clone();
             let stop = stop.clone();
             async move {
-                let params = ServiceParams::new();
-                let cancel = handler.cancel_task(&params, cancel_request(&id));
+                let ctx = CallContext::default();
+                let cancel = handler.cancel_task(&ctx, cancel_request(&id));
                 tokio::select! {
                     r = cancel => Some(r),
                     () = stop.notified() => None,
@@ -5932,20 +5957,14 @@ mod tests {
     #[tokio::test]
     async fn test_subscriptions_to_a_task_awaiting_input_follow_its_next_turn() {
         let handler = make_input_required_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let task = task_awaiting_input(&handler).await;
         let subscribe = || SubscribeToTaskRequest {
             id: task.id.clone(),
             tenant: None,
         };
-        let first = handler
-            .subscribe_to_task(&params, subscribe())
-            .await
-            .unwrap();
-        let second = handler
-            .subscribe_to_task(&params, subscribe())
-            .await
-            .unwrap();
+        let first = handler.subscribe_to_task(&ctx, subscribe()).await.unwrap();
+        let second = handler.subscribe_to_task(&ctx, subscribe()).await.unwrap();
 
         // The whole next turn runs before either stream is polled: what it
         // publishes must still reach both.
@@ -5953,7 +5972,7 @@ mod tests {
         follow_up.task_id = Some(task.id.clone());
         let response = handler
             .send_message(
-                &params,
+                &ctx,
                 SendMessageRequest {
                     message: follow_up,
                     configuration: None,
@@ -5985,18 +6004,18 @@ mod tests {
         assert!(follows_the_turn(second.collect().await));
 
         // Over: a new subscription is refused as for any finished task.
-        let result = handler.subscribe_to_task(&params, subscribe()).await;
+        let result = handler.subscribe_to_task(&ctx, subscribe()).await;
         assert!(matches!(result, Err(error) if error.code == error_code::UNSUPPORTED_OPERATION));
     }
 
     #[tokio::test]
     async fn test_a_dropped_subscription_to_a_task_awaiting_input_unregisters() {
         let handler = make_input_required_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let task = task_awaiting_input(&handler).await;
         let subscription = handler
             .subscribe_to_task(
-                &params,
+                &ctx,
                 SubscribeToTaskRequest {
                     id: task.id.clone(),
                     tenant: None,
@@ -6014,7 +6033,7 @@ mod tests {
         use futures::StreamExt;
 
         let (handler, release) = make_resumable_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let mut message = make_message();
         message.task_id = Some("t-resume".into());
         message.context_id = Some("c-resume".into());
@@ -6022,7 +6041,7 @@ mod tests {
 
         let response = handler
             .send_message(
-                &params,
+                &ctx,
                 SendMessageRequest {
                     message,
                     configuration: Some(SendMessageConfiguration {
@@ -6047,7 +6066,7 @@ mod tests {
 
         let mut subscription = handler
             .subscribe_to_task(
-                &params,
+                &ctx,
                 SubscribeToTaskRequest {
                     id: "t-resume".into(),
                     tenant: None,
@@ -6074,7 +6093,7 @@ mod tests {
 
         let result = handler
             .subscribe_to_task(
-                &params,
+                &ctx,
                 SubscribeToTaskRequest {
                     id: "t-resume".into(),
                     tenant: None,
@@ -6090,10 +6109,10 @@ mod tests {
     #[tokio::test]
     async fn test_push_config_not_supported_without_store() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let result = handler
             .create_push_config(
-                &params,
+                &ctx,
                 TaskPushNotificationConfig {
                     task_id: "t1".into(),
                     url: "http://example.com".into(),
@@ -6111,10 +6130,10 @@ mod tests {
     async fn test_list_push_configs_invalid_page_token_errors() {
         install_crypto_provider();
         let handler = make_handler_with_push_configs();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         handler
             .create_push_config(
-                &params,
+                &ctx,
                 TaskPushNotificationConfig {
                     task_id: "t1".into(),
                     url: "https://example.com/callback".into(),
@@ -6129,7 +6148,7 @@ mod tests {
 
         let result = handler
             .list_push_configs(
-                &params,
+                &ctx,
                 ListTaskPushNotificationConfigsRequest {
                     task_id: "t1".into(),
                     page_size: None,
@@ -6154,7 +6173,7 @@ mod tests {
 
         let resp = handler
             .list_tasks(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 ListTasksRequest {
                     context_id: None,
                     status: None,
@@ -6266,7 +6285,7 @@ mod tests {
 
         let resp = handler
             .list_tasks(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 ListTasksRequest {
                     context_id: None,
                     status: None,
@@ -6303,7 +6322,7 @@ mod tests {
 
         let resp = handler
             .list_tasks(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 ListTasksRequest {
                     context_id: None,
                     status: None,
@@ -6333,7 +6352,7 @@ mod tests {
 
         let resp = handler
             .list_tasks(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 ListTasksRequest {
                     context_id: None,
                     status: None,
@@ -6363,7 +6382,7 @@ mod tests {
 
         let resp = handler
             .list_push_configs(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 ListTaskPushNotificationConfigsRequest {
                     task_id: "t1".into(),
                     page_size: Some(1_000_000),
@@ -6383,13 +6402,13 @@ mod tests {
     async fn test_list_push_configs_page_size_is_capped() {
         install_crypto_provider();
         let handler = make_handler_with_push_configs();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         // Keep the count below InMemoryPushConfigStore's per-task cap
         // (MAX_PUSH_CONFIGS_PER_TASK), which rejects the 51st config.
         for i in 0..40 {
             handler
                 .create_push_config(
-                    &params,
+                    &ctx,
                     TaskPushNotificationConfig {
                         task_id: "t1".into(),
                         url: format!("https://example.com/callback/{i}"),
@@ -6410,7 +6429,7 @@ mod tests {
         // which is the only route that can reach it.
         let resp = handler
             .list_push_configs(
-                &params,
+                &ctx,
                 ListTaskPushNotificationConfigsRequest {
                     task_id: "t1".into(),
                     page_size: Some(1000),
@@ -6427,11 +6446,11 @@ mod tests {
     async fn test_push_config_crud_with_store() {
         install_crypto_provider();
         let handler = make_handler_with_push_configs();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
 
         let created = handler
             .create_push_config(
-                &params,
+                &ctx,
                 TaskPushNotificationConfig {
                     task_id: "t1".into(),
                     url: "https://example.com/first".into(),
@@ -6447,7 +6466,7 @@ mod tests {
 
         handler
             .create_push_config(
-                &params,
+                &ctx,
                 TaskPushNotificationConfig {
                     task_id: "t1".into(),
                     url: "https://example.com/second".into(),
@@ -6462,7 +6481,7 @@ mod tests {
 
         let fetched = handler
             .get_push_config(
-                &params,
+                &ctx,
                 GetTaskPushNotificationConfigRequest {
                     task_id: "t1".into(),
                     id: "cfg-1".into(),
@@ -6475,7 +6494,7 @@ mod tests {
 
         let first_page = handler
             .list_push_configs(
-                &params,
+                &ctx,
                 ListTaskPushNotificationConfigsRequest {
                     task_id: "t1".into(),
                     page_size: Some(1),
@@ -6491,7 +6510,7 @@ mod tests {
 
         let default_page = handler
             .list_push_configs(
-                &params,
+                &ctx,
                 ListTaskPushNotificationConfigsRequest {
                     task_id: "t1".into(),
                     page_size: Some(0),
@@ -6506,7 +6525,7 @@ mod tests {
 
         handler
             .delete_push_config(
-                &params,
+                &ctx,
                 DeleteTaskPushNotificationConfigRequest {
                     task_id: "t1".into(),
                     id: "cfg-1".into(),
@@ -6518,7 +6537,7 @@ mod tests {
 
         let remaining = handler
             .list_push_configs(
-                &params,
+                &ctx,
                 ListTaskPushNotificationConfigsRequest {
                     task_id: "t1".into(),
                     page_size: None,
@@ -6537,7 +6556,7 @@ mod tests {
         install_crypto_provider();
         let (url, mut receiver, shutdown_tx, server) = start_push_webhook().await;
         let handler = make_push_delivery_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let mut message = make_message();
         message.task_id = Some("t-push-request".into());
         message.context_id = Some("c-push-request".into());
@@ -6545,7 +6564,7 @@ mod tests {
 
         let response = handler
             .send_message(
-                &params,
+                &ctx,
                 SendMessageRequest {
                     message,
                     configuration: Some(SendMessageConfiguration {
@@ -6578,7 +6597,7 @@ mod tests {
 
         let saved = handler
             .get_push_config(
-                &params,
+                &ctx,
                 GetTaskPushNotificationConfigRequest {
                     task_id: "t-push-request".into(),
                     id: "cfg-request".into(),
@@ -6620,11 +6639,11 @@ mod tests {
         install_crypto_provider();
         let (url, mut receiver, shutdown_tx, server) = start_push_webhook().await;
         let handler = make_push_delivery_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
 
         handler
             .create_push_config(
-                &params,
+                &ctx,
                 TaskPushNotificationConfig {
                     task_id: "t-push-stored".into(),
                     url: url.clone(),
@@ -6643,7 +6662,7 @@ mod tests {
         seed_task(&handler, "t-push-stored", "c-push-stored").await;
         let response = handler
             .send_message(
-                &params,
+                &ctx,
                 SendMessageRequest {
                     message,
                     configuration: None,
@@ -6711,11 +6730,12 @@ mod tests {
             ("urn:ext:optional", None),
             ("urn:ext:required", Some(true)),
         ]);
-        let mut params = ServiceParams::new();
-        params.insert("a2a-extensions".into(), vec!["urn:ext:optional".into()]);
+        let mut ctx = CallContext::default();
+        ctx.service_params
+            .insert("a2a-extensions".into(), vec!["urn:ext:optional".into()]);
 
         let error = handler
-            .send_message(&params, send_request())
+            .send_message(&ctx, send_request())
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::EXTENSION_SUPPORT_REQUIRED);
@@ -6727,7 +6747,7 @@ mod tests {
 
         let error = handler
             .get_task(
-                &params,
+                &ctx,
                 GetTaskRequest {
                     id: "t1".into(),
                     history_length: None,
@@ -6751,15 +6771,16 @@ mod tests {
             vec!["urn:ext:other, urn:ext:required".to_string()],
             vec!["urn:ext:other".to_string(), "urn:ext:required".to_string()],
         ] {
-            let mut params = ServiceParams::new();
-            params.insert("a2a-extensions".into(), activated);
-            handler.send_message(&params, send_request()).await.unwrap();
+            let mut ctx = CallContext::default();
+            ctx.service_params
+                .insert("a2a-extensions".into(), activated);
+            handler.send_message(&ctx, send_request()).await.unwrap();
         }
 
         // Nothing required: no activation needed.
         let handler = handler_with_extensions(vec![("urn:ext:optional", None)]);
         handler
-            .send_message(&ServiceParams::new(), send_request())
+            .send_message(&CallContext::default(), send_request())
             .await
             .unwrap();
     }
@@ -6797,7 +6818,7 @@ mod tests {
             return_immediately: None,
         });
         handler
-            .send_message(&ServiceParams::new(), request)
+            .send_message(&CallContext::default(), request)
             .await
             .unwrap_err();
 
@@ -6887,14 +6908,14 @@ mod tests {
             },
             crate::HttpPushSender::new(None),
         );
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         seed_task(&handler, "t-push-race", "c-push-race").await;
         // A delivery failure must not prevent the owner from inspecting and
         // removing the task's push configurations.
         for id in ["cfg-1", "cfg-2"] {
             handler
                 .create_push_config(
-                    &params,
+                    &ctx,
                     TaskPushNotificationConfig {
                         id: Some(id.into()),
                         ..push_config("t-push-race")
@@ -6905,10 +6926,7 @@ mod tests {
         }
         let mut request = send_request();
         request.message.task_id = Some("t-push-race".into());
-        let _stream = handler
-            .send_streaming_message(&params, request)
-            .await
-            .unwrap();
+        let _stream = handler.send_streaming_message(&ctx, request).await.unwrap();
         timeout(Duration::from_secs(5), started.notified())
             .await
             .unwrap();
@@ -6918,7 +6936,7 @@ mod tests {
         assert!(
             handler
                 .cancel_task(
-                    &params,
+                    &ctx,
                     CancelTaskRequest {
                         id: "t-push-race".into(),
                         metadata: None,
@@ -6939,7 +6957,7 @@ mod tests {
         };
         assert_eq!(
             handler
-                .get_push_config(&params, get_config("cfg-1"))
+                .get_push_config(&ctx, get_config("cfg-1"))
                 .await
                 .unwrap()
                 .id
@@ -6948,7 +6966,7 @@ mod tests {
         );
         handler
             .delete_push_config(
-                &params,
+                &ctx,
                 DeleteTaskPushNotificationConfigRequest {
                     task_id: "t-push-race".into(),
                     id: "cfg-1".into(),
@@ -6959,7 +6977,7 @@ mod tests {
             .unwrap();
         assert!(
             handler
-                .get_push_config(&params, get_config("cfg-1"))
+                .get_push_config(&ctx, get_config("cfg-1"))
                 .await
                 .is_err()
         );
@@ -6971,7 +6989,7 @@ mod tests {
             .unwrap();
         assert!(
             handler
-                .get_push_config(&params, get_config("cfg-2"))
+                .get_push_config(&ctx, get_config("cfg-2"))
                 .await
                 .is_err()
         );
@@ -7008,14 +7026,14 @@ mod tests {
             InMemoryPushConfigStore::new(),
             crate::HttpPushSender::new(None),
         );
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         seed_task(&handler, "t-cancel-push-error", "c-cancel-push-error").await;
         let task = handler.load_task("t-cancel-push-error").await.unwrap();
         let active = handler.execution_manager.start(task).await.unwrap();
         let mut subscriber = active.subscribe();
         handler
             .create_push_config(
-                &params,
+                &ctx,
                 TaskPushNotificationConfig {
                     url: "http://127.0.0.1:9/callback".into(),
                     ..push_config("t-cancel-push-error")
@@ -7026,7 +7044,7 @@ mod tests {
 
         handler
             .cancel_task(
-                &params,
+                &ctx,
                 CancelTaskRequest {
                     id: "t-cancel-push-error".into(),
                     metadata: None,
@@ -7088,9 +7106,9 @@ mod tests {
             InMemoryPushConfigStore::new(),
             crate::HttpPushSender::new(None),
         );
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let mut stream = handler
-            .send_streaming_message(&params, send_request())
+            .send_streaming_message(&ctx, send_request())
             .await
             .unwrap();
         let first = timeout(Duration::from_secs(5), stream.next())
@@ -7119,7 +7137,7 @@ mod tests {
         }
         handler
             .create_push_config(
-                &params,
+                &ctx,
                 TaskPushNotificationConfig {
                     url: "http://127.0.0.1:9/callback".into(),
                     ..push_config(&task_id)
@@ -7131,7 +7149,7 @@ mod tests {
         assert!(
             handler
                 .cancel_task(
-                    &params,
+                    &ctx,
                     CancelTaskRequest {
                         id: task_id.clone(),
                         metadata: None,
@@ -7177,9 +7195,9 @@ mod tests {
             }),
             InMemoryTaskStore::new(),
         );
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let mut stream = handler
-            .send_streaming_message(&params, send_request())
+            .send_streaming_message(&ctx, send_request())
             .await
             .unwrap();
         // §3.1.2: the stream begins with the task, then the executor's update.
@@ -7212,7 +7230,7 @@ mod tests {
             .to_owned();
         let canceled = handler
             .cancel_task(
-                &params,
+                &ctx,
                 CancelTaskRequest {
                     id: task_id.clone(),
                     metadata: None,
@@ -7251,7 +7269,7 @@ mod tests {
 
         let error = handler
             .cancel_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 CancelTaskRequest {
                     id: "t-apply-error".into(),
                     metadata: None,
@@ -7323,7 +7341,7 @@ mod tests {
 
         let error = handler
             .cancel_task(
-                &ServiceParams::new(),
+                &CallContext::default(),
                 CancelTaskRequest {
                     id: "t-store-error".into(),
                     metadata: None,
@@ -7376,7 +7394,7 @@ mod tests {
             async move {
                 handler
                     .cancel_task(
-                        &ServiceParams::new(),
+                        &CallContext::default(),
                         CancelTaskRequest {
                             id: "t-aborted-cancel".into(),
                             metadata: None,
@@ -7432,7 +7450,7 @@ mod tests {
             async move {
                 handler
                     .cancel_task(
-                        &ServiceParams::new(),
+                        &CallContext::default(),
                         CancelTaskRequest {
                             id: "t-blocked-registry".into(),
                             metadata: None,
@@ -7544,11 +7562,11 @@ mod tests {
                     Vec::<Step>::new()
                 }
             }));
-            let params = ServiceParams::new();
+            let ctx = CallContext::default();
             seed_task(&handler, "t-cancel-push", "c-cancel-push").await;
             handler
                 .create_push_config(
-                    &params,
+                    &ctx,
                     TaskPushNotificationConfig {
                         url: url.clone(),
                         ..push_config("t-cancel-push")
@@ -7559,7 +7577,7 @@ mod tests {
 
             let task = handler
                 .cancel_task(
-                    &params,
+                    &ctx,
                     CancelTaskRequest {
                         id: "t-cancel-push".into(),
                         metadata: None,
@@ -7600,11 +7618,11 @@ mod tests {
         let handler = push_delivery_handler(ScriptedExecutor(|_ctx: &ExecutorContext| {
             vec![(None, Err(A2AError::internal("boom")))]
         }));
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         seed_task(&handler, "t-cancel-error", "c-cancel-error").await;
         handler
             .create_push_config(
-                &params,
+                &ctx,
                 TaskPushNotificationConfig {
                     url: url.clone(),
                     ..push_config("t-cancel-error")
@@ -7615,7 +7633,7 @@ mod tests {
 
         handler
             .cancel_task(
-                &params,
+                &ctx,
                 CancelTaskRequest {
                     id: "t-cancel-error".into(),
                     metadata: None,
@@ -7642,9 +7660,9 @@ mod tests {
     #[tokio::test]
     async fn test_extended_agent_card_not_configured() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let result = handler
-            .get_extended_agent_card(&params, GetExtendedAgentCardRequest { tenant: None })
+            .get_extended_agent_card(&ctx, GetExtendedAgentCardRequest { tenant: None })
             .await;
         assert!(result.is_err());
     }
@@ -7701,21 +7719,18 @@ mod tests {
     #[tokio::test]
     async fn test_streaming_refused_when_the_card_declares_it_absent() {
         let handler = make_handler().with_capabilities(caps(Some(false), None));
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
 
         // The Ok arm is a BoxStream, which is not Debug, so match rather
         // than unwrap_err().
-        match handler
-            .send_streaming_message(&params, send_request())
-            .await
-        {
+        match handler.send_streaming_message(&ctx, send_request()).await {
             Err(error) => assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION),
             Ok(_) => panic!("streaming must be refused when the card declares it absent"),
         }
 
         match handler
             .subscribe_to_task(
-                &params,
+                &ctx,
                 SubscribeToTaskRequest {
                     id: "t1".into(),
                     tenant: None,
@@ -7733,17 +7748,17 @@ mod tests {
         // A store *is* configured; the card declaring `false` is what refuses.
         // Before #203 this combination served push regardless.
         let handler = make_handler_with_push_configs().with_capabilities(caps(None, Some(false)));
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
 
         let error = handler
-            .create_push_config(&params, push_config("t1"))
+            .create_push_config(&ctx, push_config("t1"))
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::PUSH_NOTIFICATION_NOT_SUPPORTED);
 
         let error = handler
             .list_push_configs(
-                &params,
+                &ctx,
                 ListTaskPushNotificationConfigsRequest {
                     task_id: "t1".into(),
                     page_size: None,
@@ -7762,18 +7777,18 @@ mod tests {
     #[tokio::test]
     async fn test_undeclared_capabilities_stay_permissive() {
         let handler = make_handler_with_push_configs();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
 
         assert!(
             handler
-                .send_streaming_message(&params, send_request())
+                .send_streaming_message(&ctx, send_request())
                 .await
                 .is_ok(),
             "an undeclared capability must not be treated as refused"
         );
         assert!(
             handler
-                .create_push_config(&params, push_config("t1"))
+                .create_push_config(&ctx, push_config("t1"))
                 .await
                 .is_ok()
         );
@@ -7784,7 +7799,7 @@ mod tests {
     /// builder method was called last.
     #[tokio::test]
     async fn test_builder_order_does_not_change_the_declared_capability() {
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
 
         for handler in [
             make_handler()
@@ -7795,7 +7810,7 @@ mod tests {
                 .with_capabilities(caps(None, Some(false))),
         ] {
             let error = handler
-                .create_push_config(&params, push_config("t1"))
+                .create_push_config(&ctx, push_config("t1"))
                 .await
                 .unwrap_err();
             assert_eq!(error.code, error_code::PUSH_NOTIFICATION_NOT_SUPPORTED);
@@ -7808,7 +7823,7 @@ mod tests {
     /// two builders could have drifted apart unnoticed.
     #[tokio::test]
     async fn test_with_push_notifications_defaults_the_capability() {
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
 
         let handler = make_handler().with_push_notifications(
             InMemoryPushConfigStore::new(),
@@ -7817,7 +7832,7 @@ mod tests {
         assert_eq!(handler.capabilities.push_notifications, Some(true));
         assert!(
             handler
-                .create_push_config(&params, push_config("t1"))
+                .create_push_config(&ctx, push_config("t1"))
                 .await
                 .is_ok()
         );
@@ -7830,7 +7845,7 @@ mod tests {
             );
         assert_eq!(handler.capabilities.push_notifications, Some(false));
         let error = handler
-            .create_push_config(&params, push_config("t1"))
+            .create_push_config(&ctx, push_config("t1"))
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::PUSH_NOTIFICATION_NOT_SUPPORTED);
@@ -7842,7 +7857,7 @@ mod tests {
     async fn test_missing_store_still_reports_push_unsupported() {
         let handler = make_handler();
         let error = handler
-            .create_push_config(&ServiceParams::new(), push_config("t1"))
+            .create_push_config(&CallContext::default(), push_config("t1"))
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::PUSH_NOTIFICATION_NOT_SUPPORTED);
@@ -7856,7 +7871,7 @@ mod tests {
     #[tokio::test]
     async fn test_artifacts_do_not_aggregate_across_tasks_in_one_context() {
         let handler = make_handler();
-        let params = ServiceParams::new();
+        let ctx = CallContext::default();
         let context_id = "ctx-shared";
 
         for (task_id, artifact_id) in [("t-first", "a-1"), ("t-second", "a-2")] {
@@ -7903,7 +7918,7 @@ mod tests {
         for (task_id, expected) in [("t-first", "a-1"), ("t-second", "a-2")] {
             let task = handler
                 .get_task(
-                    &params,
+                    &ctx,
                     GetTaskRequest {
                         id: task_id.into(),
                         history_length: None,
@@ -7955,7 +7970,7 @@ mod tests {
     async fn test_extended_agent_card_is_served_when_configured() {
         let handler = make_handler().with_extended_agent_card(extended_card("secret skills"));
         let card = handler
-            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .get_extended_agent_card(&CallContext::default(), extended_request())
             .await
             .unwrap();
         assert_eq!(card.name, "secret skills");
@@ -7981,7 +7996,7 @@ mod tests {
             extended_agent_card: Some(true),
         });
         let error = handler
-            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .get_extended_agent_card(&CallContext::default(), extended_request())
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::EXTENDED_CARD_NOT_CONFIGURED);
@@ -7995,7 +8010,7 @@ mod tests {
     #[tokio::test]
     async fn test_undeclared_and_unconfigured_extended_card_is_unsupported() {
         let error = make_handler()
-            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .get_extended_agent_card(&CallContext::default(), extended_request())
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
@@ -8008,7 +8023,7 @@ mod tests {
                 extensions: None,
                 extended_agent_card: None,
             })
-            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .get_extended_agent_card(&CallContext::default(), extended_request())
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
@@ -8022,7 +8037,7 @@ mod tests {
         let card = make_handler()
             .with_extended_agent_card(extended_card("secret skills"))
             .with_capabilities(AgentCapabilities::default())
-            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .get_extended_agent_card(&CallContext::default(), extended_request())
             .await
             .unwrap();
         assert_eq!(card.name, "secret skills");
@@ -8042,7 +8057,7 @@ mod tests {
                 extended_agent_card: Some(false),
             });
         let error = handler
-            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .get_extended_agent_card(&CallContext::default(), extended_request())
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
@@ -8058,15 +8073,16 @@ mod tests {
         });
 
         let card = handler
-            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .get_extended_agent_card(&CallContext::default(), extended_request())
             .await
             .unwrap();
         assert_eq!(card.name, "limited");
 
-        let mut params = ServiceParams::new();
-        params.insert("x-privileged".into(), vec!["yes".into()]);
+        let mut ctx = CallContext::default();
+        ctx.service_params
+            .insert("x-privileged".into(), vec!["yes".into()]);
         let card = handler
-            .get_extended_agent_card(&params, extended_request())
+            .get_extended_agent_card(&ctx, extended_request())
             .await
             .unwrap();
         assert_eq!(card.name, "full");
