@@ -593,6 +593,12 @@ mod tests {
         CallContext::new("", sample_params())
     }
 
+    /// The proxy leaves version negotiation to the agent behind it.
+    #[test]
+    fn test_proxy_accepts_every_known_version() {
+        assert_eq!(handler().supported_versions(), A2AVersion::ALL);
+    }
+
     #[tokio::test]
     async fn test_send_message_forwards_stripped_params_and_returns_the_transport_response() {
         let h = handler();

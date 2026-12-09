@@ -367,4 +367,111 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     }
+
+    fn req<T>(message: T, version: Option<&str>) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        if let Some(version) = version {
+            *request.metadata_mut() = metadata_with_version(version);
+        }
+        request
+    }
+
+    /// A negotiated version gets past the gate to the executor.
+    #[tokio::test]
+    async fn test_a_supported_version_reaches_the_executor() {
+        let handler = grpc_handler(&[A2AVersion::V1_0]);
+        let send = pbconv::to_proto_send_message_request(&a2a::SendMessageRequest {
+            message: a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("hi")]),
+            configuration: None,
+            metadata: None,
+            tenant: None,
+        });
+        let response = handler.send_message(req(send, Some("1.0"))).await;
+        let Some(proto::send_message_response::Payload::Task(task)) =
+            response.unwrap().into_inner().payload
+        else {
+            panic!("expected a task");
+        };
+        let cancel = proto::CancelTaskRequest {
+            id: task.id,
+            ..Default::default()
+        };
+        let canceled = handler.cancel_task(req(cancel, Some("1.0"))).await;
+        let state = canceled.unwrap().into_inner().status.unwrap().state;
+        assert_eq!(state, proto::TaskState::Canceled as i32);
+    }
+
+    /// Every RPC negotiates before it reads the request.
+    #[tokio::test]
+    async fn test_every_rpc_rejects_an_unsupported_or_missing_version() {
+        fn check<T: std::fmt::Debug>(rpc: &str, result: Result<T, tonic::Status>) {
+            let status = result.expect_err(rpc);
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{rpc}");
+            let error = crate::errors::status_to_a2a_error(&status);
+            assert_eq!(error.code, a2a::error_code::VERSION_NOT_SUPPORTED, "{rpc}");
+        }
+        let handler = grpc_handler(&[A2AVersion::V1_0]);
+        for version in [Some("9.9"), None] {
+            check(
+                "SendMessage",
+                handler.send_message(req(Default::default(), version)).await,
+            );
+            check(
+                "SendStreamingMessage",
+                handler
+                    .send_streaming_message(req(Default::default(), version))
+                    .await
+                    .map(|_| ()),
+            );
+            check(
+                "GetTask",
+                handler.get_task(req(Default::default(), version)).await,
+            );
+            check(
+                "ListTasks",
+                handler.list_tasks(req(Default::default(), version)).await,
+            );
+            check(
+                "CancelTask",
+                handler.cancel_task(req(Default::default(), version)).await,
+            );
+            check(
+                "SubscribeToTask",
+                handler
+                    .subscribe_to_task(req(Default::default(), version))
+                    .await
+                    .map(|_| ()),
+            );
+            check(
+                "CreateTaskPushNotificationConfig",
+                handler
+                    .create_task_push_notification_config(req(Default::default(), version))
+                    .await,
+            );
+            check(
+                "GetTaskPushNotificationConfig",
+                handler
+                    .get_task_push_notification_config(req(Default::default(), version))
+                    .await,
+            );
+            check(
+                "ListTaskPushNotificationConfigs",
+                handler
+                    .list_task_push_notification_configs(req(Default::default(), version))
+                    .await,
+            );
+            check(
+                "GetExtendedAgentCard",
+                handler
+                    .get_extended_agent_card(req(Default::default(), version))
+                    .await,
+            );
+            check(
+                "DeleteTaskPushNotificationConfig",
+                handler
+                    .delete_task_push_notification_config(req(Default::default(), version))
+                    .await,
+            );
+        }
+    }
 }
