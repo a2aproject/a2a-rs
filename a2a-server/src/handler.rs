@@ -10,14 +10,20 @@ use futures::{
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 use tokio::sync::{OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
+use tokio::time::Instant;
 
 use crate::middleware::ServiceParams;
 use crate::pagination::resolve_page_size;
 use crate::task_store::apply_history_length;
 
 const EXECUTION_BUFFER_CAPACITY: usize = 32;
+
+/// How long a reply waits, by default, for the turn that asked for input to
+/// end its stream; see [`DefaultRequestHandler::with_input_required_grace`].
+const DEFAULT_INPUT_REQUIRED_GRACE: Duration = Duration::from_secs(5);
 
 /// What a subscription attaches to: the events to come, the task as of the
 /// last event already published, and that event's sequence.
@@ -48,9 +54,12 @@ struct ActiveExecutionState {
 enum Turn {
     /// The executor is at work: the message is refused.
     Working,
-    /// The executor asked for input and has yet to end its stream: the
-    /// message waits.
+    /// The executor asked for input; the question is still being stored,
+    /// pushed and published: the message waits.
     Asked,
+    /// The question is stored, pushed and published, and the executor has
+    /// yet to end its stream: the message waits until `until` at most.
+    Published { until: Instant },
     /// The execution is no longer registered.
     Over,
     /// The driver stopped without deregistering the execution: its executor
@@ -98,14 +107,49 @@ impl ActiveExecution {
         });
     }
 
+    /// Starts the grace of a turn whose question has just been published.
+    /// Only a turn still at `Asked`: one that is over or abandoned stays so.
+    fn published(&self, grace: Duration) {
+        // A grace beyond the clock's range leaves the wait unbounded.
+        let Some(until) = Instant::now().checked_add(grace) else {
+            return;
+        };
+        self.turn.send_if_modified(|turn| {
+            let asked = *turn == Turn::Asked;
+            if asked {
+                *turn = Turn::Published { until };
+            }
+            asked
+        });
+    }
+
     /// Whether a message may continue the task: waits while the turn has
-    /// asked for input, then tells whether the execution deregistered (true)
-    /// or is still registered, its executor back at work or gone (false).
+    /// asked for input, until the turn's grace runs out once the question is
+    /// published, then tells whether the execution deregistered (true) or is
+    /// still registered, its executor back at work, gone or slow to end its
+    /// stream (false).
     async fn gave_way(&self) -> bool {
         let mut turn = self.turn.subscribe();
-        turn.wait_for(|turn| *turn != Turn::Asked)
-            .await
-            .is_ok_and(|turn| *turn == Turn::Over)
+        loop {
+            let current = *turn.borrow_and_update();
+            let changed = match current {
+                Turn::Over => return true,
+                Turn::Working | Turn::Abandoned => return false,
+                // Storing and pushing the question have bounds of their own.
+                Turn::Asked => turn.changed().await,
+                // Fixed when the question was published: a message that
+                // arrives later is refused at once.
+                Turn::Published { until } => {
+                    match tokio::time::timeout_at(until, turn.changed()).await {
+                        Ok(changed) => changed,
+                        Err(_) => return false,
+                    }
+                }
+            };
+            if changed.is_err() {
+                return false;
+            }
+        }
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ExecutionEvent> {
@@ -436,6 +480,7 @@ struct ExecutionRuntime {
     push_config_store: Option<Arc<dyn crate::PushConfigStore>>,
     push_sender: Option<Arc<crate::HttpPushSender>>,
     execution_manager: Arc<ExecutionManager>,
+    input_required_grace: Duration,
 }
 
 struct SubscriptionState {
@@ -778,6 +823,8 @@ async fn drive_execution(
                             break;
                         }
                         active.publish(Ok(&event), updated_task).await;
+                        // Only now: a slow push must not use up the grace.
+                        active.published(runtime.input_required_grace);
                         if is_terminal_event(&event) {
                             break;
                         }
@@ -906,6 +953,7 @@ pub struct DefaultRequestHandler {
     default_input_modes: Vec<String>,
     authorizer: Option<Arc<dyn RequestAuthorizer>>,
     extended_agent_card: Option<Arc<dyn ExtendedAgentCardResolver>>,
+    input_required_grace: Duration,
 }
 
 /// Supplies the authenticated extended Agent Card (§12.4, §10.1).
@@ -941,6 +989,7 @@ impl DefaultRequestHandler {
             default_input_modes: Vec::new(),
             authorizer: None,
             extended_agent_card: None,
+            input_required_grace: DEFAULT_INPUT_REQUIRED_GRACE,
         }
     }
 
@@ -1036,6 +1085,21 @@ impl DefaultRequestHandler {
     /// embedders that never call this see no change in behavior.
     pub fn with_default_input_modes(mut self, modes: impl Into<Vec<String>>) -> Self {
         self.default_input_modes = modes.into();
+        self
+    }
+
+    /// How long a reply to a task in `INPUT_REQUIRED` waits for the turn
+    /// that asked to end its executor's stream, counted from when the
+    /// question is published to subscribers. Storing and pushing the
+    /// question come before and do not count. A reply still waiting when the
+    /// grace runs out, or arriving after it, is refused as in progress, and
+    /// so is one whose turn goes back to work meanwhile. Zero refuses a
+    /// reply as soon as the question is published while the stream is still
+    /// open. Each question the turn publishes starts the grace again. A
+    /// grace too long to add to the clock leaves the wait unbounded.
+    /// Defaults to 5 seconds.
+    pub fn with_input_required_grace(mut self, grace: Duration) -> Self {
+        self.input_required_grace = grace;
         self
     }
 
@@ -1240,7 +1304,8 @@ impl DefaultRequestHandler {
         // The registry is checked first: while an earlier turn runs, its
         // events could be persisted between this read and the registration.
         // A turn that asked for input stays registered until its executor
-        // ends its stream; a reply waits for that instead of being refused.
+        // ends its stream; a reply waits for that, within the grace, instead
+        // of being refused. Refused, it drops the admission with it.
         let admission = match req.message.task_id.as_deref() {
             Some(task_id) => {
                 let admission = self.execution_manager.admit(task_id).await;
@@ -1283,6 +1348,7 @@ impl DefaultRequestHandler {
             push_config_store: self.push_config_store.clone(),
             push_sender: self.push_sender.clone(),
             execution_manager: Arc::clone(&self.execution_manager),
+            input_required_grace: self.input_required_grace,
         };
         let active_execution = active.clone();
         let execution_task_id = task_id.clone();

@@ -459,24 +459,9 @@ struct LingeringTurn {
     reply: tokio::task::JoinHandle<Result<SendMessageResponse, A2AError>>,
 }
 
-/// Starts a task whose first turn asks and lingers, and replies as soon as the question is
-/// stored. The reply must still be waiting 200 ms later: a reply refused at once is back well
-/// within that window.
-async fn reply_to_a_lingering_turn(then: Then) -> LingeringTurn {
-    let calls = Arc::new(Mutex::new(vec![]));
-    let (tail, done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let handler = Arc::new(DefaultRequestHandler::new(
-        AskAndLinger {
-            calls: calls.clone(),
-            tail: tail.clone(),
-            then,
-            done: done.clone(),
-        },
-        InMemoryTaskStore::new(),
-    ));
-    let params = ServiceParams::new();
-
-    // returns with the question, while the executor's stream is still open
+/// The first message of a task, answered as soon as the executor's first event is published,
+/// while its stream is still open.
+fn start() -> SendMessageRequest {
     let mut start = send("start", None);
     start.configuration = Some(SendMessageConfiguration {
         accepted_output_modes: None,
@@ -484,12 +469,64 @@ async fn reply_to_a_lingering_turn(then: Then) -> LingeringTurn {
         history_length: None,
         return_immediately: Some(true),
     });
-    let task = match handler.send_message(&params, start).await.unwrap() {
+    start
+}
+
+/// Sends `start` and returns the id of the task, which asks for input.
+async fn ask(handler: &DefaultRequestHandler) -> String {
+    let task = match handler
+        .send_message(&ServiceParams::new(), start())
+        .await
+        .unwrap()
+    {
         SendMessageResponse::Task(t) => t,
         other => panic!("expected a task, got {other:?}"),
     };
     assert_eq!(task.status.state, TaskState::InputRequired);
-    let id = task.id.clone();
+    task.id
+}
+
+/// The executor `AskAndLinger`, its calls, `tail` and `done`.
+struct Lingering {
+    executor: AskAndLinger,
+    calls: Arc<Mutex<Vec<String>>>,
+    tail: Arc<Notify>,
+    done: Arc<Notify>,
+}
+
+fn lingering(then: Then) -> Lingering {
+    let calls = Arc::new(Mutex::new(vec![]));
+    let (tail, done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    Lingering {
+        executor: AskAndLinger {
+            calls: calls.clone(),
+            tail: tail.clone(),
+            then,
+            done: done.clone(),
+        },
+        calls,
+        tail,
+        done,
+    }
+}
+
+/// Starts a task whose first turn asks and lingers, and replies as soon as the question is
+/// stored. The reply must still be waiting 200 ms later: a reply refused at once is back well
+/// within that window. `grace` is the handler's, its default if `None`.
+async fn reply_to_a_lingering_turn(then: Then, grace: Option<Duration>) -> LingeringTurn {
+    let Lingering {
+        executor,
+        calls,
+        tail,
+        done,
+    } = lingering(then);
+    let mut handler = DefaultRequestHandler::new(executor, InMemoryTaskStore::new());
+    if let Some(grace) = grace {
+        handler = handler.with_input_required_grace(grace);
+    }
+    let handler = Arc::new(handler);
+    let params = ServiceParams::new();
+    let id = ask(&handler).await;
 
     let (h, i) = (handler.clone(), id.clone());
     let mut reply = tokio::spawn(async move { h.send_message(&params, send("A", Some(&i))).await });
@@ -515,7 +552,7 @@ async fn reply_to_a_lingering_turn(then: Then) -> LingeringTurn {
 /// client fail every time against an executor that ends its stream a moment after it asks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reply_to_a_turn_that_asked_waits_for_it_to_end() {
-    let turn = reply_to_a_lingering_turn(Then::Ends).await;
+    let turn = reply_to_a_lingering_turn(Then::Ends, None).await;
 
     turn.tail.notify_one();
     let reply = tokio::time::timeout(Duration::from_secs(5), turn.reply)
@@ -534,7 +571,8 @@ async fn a_reply_to_a_turn_that_asked_waits_for_it_to_end() {
 /// reply is refused as in progress, like any message sent during a running turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reply_is_refused_when_the_turn_that_asked_resumes_work() {
-    let turn = reply_to_a_lingering_turn(Then::Resumes).await;
+    // A grace far beyond the watchdog: a refusal within it is not the grace running out.
+    let turn = reply_to_a_lingering_turn(Then::Resumes, Some(Duration::from_secs(3600))).await;
 
     turn.tail.notify_one();
     let refused = tokio::time::timeout(Duration::from_secs(5), turn.reply)
@@ -578,7 +616,7 @@ async fn a_reply_is_refused_when_the_turn_that_asked_resumes_work() {
 /// open. The task is then terminal, so the reply is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reply_is_released_when_the_task_is_canceled() {
-    let turn = reply_to_a_lingering_turn(Then::Ends).await;
+    let turn = reply_to_a_lingering_turn(Then::Ends, None).await;
 
     let req = CancelTaskRequest {
         id: turn.id.clone(),
@@ -614,7 +652,8 @@ async fn a_reply_is_released_when_the_task_is_canceled() {
 /// deregistered, so the reply is refused as in progress.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reply_does_not_wait_for_a_turn_whose_executor_panicked() {
-    let turn = reply_to_a_lingering_turn(Then::Panics).await;
+    // A grace far beyond the watchdog: a refusal within it is not the grace running out.
+    let turn = reply_to_a_lingering_turn(Then::Panics, Some(Duration::from_secs(3600))).await;
 
     turn.tail.notify_one();
     let refused = tokio::time::timeout(Duration::from_secs(5), turn.reply)
@@ -632,4 +671,206 @@ async fn a_reply_does_not_wait_for_a_turn_whose_executor_panicked() {
         format!("task execution is already in progress: {}", turn.id)
     );
     assert_eq!(*turn.calls.lock().unwrap(), vec!["start"]);
+}
+
+fn assert_in_progress(refused: &A2AError, id: &str) {
+    assert_eq!(
+        refused.code,
+        a2a::error_code::INVALID_REQUEST,
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.message,
+        format!("task execution is already in progress: {id}")
+    );
+}
+
+/// An executor that never ends its stream after it asks holds a waiting reply for the grace, and
+/// no longer: the reply is then refused as in progress, the task's admission is free again, and
+/// the task can still be canceled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_is_refused_once_the_grace_is_over() {
+    let grace = Duration::from_secs(2);
+    let mut turn = reply_to_a_lingering_turn(Then::Ends, Some(grace)).await;
+
+    // 200 ms have passed in the helper: still within the grace
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut turn.reply)
+        .await
+        .ok();
+    assert!(
+        early.is_none(),
+        "the reply was refused before the grace was over: {early:?}"
+    );
+    let refused = tokio::time::timeout(Duration::from_secs(5), &mut turn.reply)
+        .await
+        .expect("the reply still waits after the grace")
+        .unwrap()
+        .expect_err("a reply to a turn that outlasts its grace must be refused");
+    assert_in_progress(&refused, &turn.id);
+
+    // the admission was released: another reply is refused without waiting
+    let params = ServiceParams::new();
+    let again = tokio::time::timeout(
+        Duration::from_secs(1),
+        turn.handler
+            .send_message(&params, send("B", Some(&turn.id))),
+    )
+    .await
+    .expect("a second reply waited")
+    .expect_err("a second reply after the grace must be refused");
+    assert_in_progress(&again, &turn.id);
+    assert_eq!(*turn.calls.lock().unwrap(), vec!["start"]);
+
+    let req = CancelTaskRequest {
+        id: turn.id.clone(),
+        metadata: None,
+        tenant: None,
+    };
+    let canceled = tokio::time::timeout(
+        Duration::from_secs(5),
+        turn.handler.cancel_task(&params, req),
+    )
+    .await
+    .expect("the cancel did not finish")
+    .unwrap();
+    assert_eq!(canceled.status.state, TaskState::Canceled);
+}
+
+/// The grace is counted from when the question is published, not from when a reply arrives: a
+/// reply sent after it is over is refused at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_after_the_grace_is_refused_at_once() {
+    let grace = Duration::from_secs(2);
+    let Lingering {
+        executor, calls, ..
+    } = lingering(Then::Ends);
+    let handler = DefaultRequestHandler::new(executor, InMemoryTaskStore::new())
+        .with_input_required_grace(grace);
+    let id = ask(&handler).await;
+
+    tokio::time::sleep(grace + Duration::from_millis(500)).await;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(1),
+        handler.send_message(&ServiceParams::new(), send("A", Some(&id))),
+    )
+    .await
+    .expect("a reply after the grace waited")
+    .expect_err("a reply after the grace must be refused");
+    assert_in_progress(&refused, &id);
+    assert_eq!(*calls.lock().unwrap(), vec!["start"]);
+}
+
+/// The held write of a question: the task's id once the write is reached, and the release it
+/// waits for.
+type HeldQuestion = Arc<Mutex<Option<(oneshot::Sender<String>, oneshot::Receiver<()>)>>>;
+
+/// The in-memory store; the write of a task in INPUT_REQUIRED reports the task's id and waits
+/// for a release before it is made, as a slow store would.
+struct SlowQuestionStore {
+    inner: Arc<InMemoryTaskStore>,
+    held: HeldQuestion,
+}
+
+#[async_trait]
+impl TaskStore for SlowQuestionStore {
+    async fn create(&self, task: Task) -> Result<TaskVersion, A2AError> {
+        self.inner.create(task).await
+    }
+    async fn update(&self, task: Task) -> Result<TaskVersion, A2AError> {
+        if task.status.state == TaskState::InputRequired {
+            let held = self.held.lock().unwrap().take();
+            if let Some((reached, release)) = held {
+                let _ = reached.send(task.id.clone());
+                let _ = release.await;
+            }
+        }
+        self.inner.update(task).await
+    }
+    async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+        self.inner.get(task_id).await
+    }
+    async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
+        self.inner.list(req).await
+    }
+    async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
+        self.inner.begin_cancel(task_id).await
+    }
+}
+
+/// While the question is still being stored, longer than the grace, a waiting reply is not
+/// refused: the grace starts once the question is published, and the reply is refused only when
+/// it is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_grace_starts_when_the_question_is_published() {
+    let grace = Duration::from_secs(2);
+    let (reached_tx, reached) = oneshot::channel();
+    let (release, release_rx) = oneshot::channel();
+    let Lingering {
+        executor, calls, ..
+    } = lingering(Then::Ends);
+    let store = SlowQuestionStore {
+        inner: Arc::new(InMemoryTaskStore::new()),
+        held: Arc::new(Mutex::new(Some((reached_tx, release_rx)))),
+    };
+    let handler =
+        Arc::new(DefaultRequestHandler::new(executor, store).with_input_required_grace(grace));
+    let params = ServiceParams::new();
+
+    let (h, p) = (handler.clone(), params.clone());
+    let asking = tokio::spawn(async move { h.send_message(&p, start()).await });
+    let id = tokio::time::timeout(Duration::from_secs(5), reached)
+        .await
+        .expect("the question was not written")
+        .unwrap();
+
+    // the reply arrives while the question is being stored, which takes longer than the grace
+    let (h, p, i) = (handler.clone(), params.clone(), id.clone());
+    let mut reply = tokio::spawn(async move { h.send_message(&p, send("A", Some(&i))).await });
+    let early = tokio::time::timeout(grace * 3 / 2, &mut reply).await.ok();
+    assert!(
+        early.is_none(),
+        "the reply was refused before the question was published: {early:?}"
+    );
+
+    release.send(()).unwrap();
+    let asked = tokio::time::timeout(Duration::from_secs(5), asking)
+        .await
+        .expect("the question was not published")
+        .unwrap()
+        .unwrap();
+    match asked {
+        SendMessageResponse::Task(t) => assert_eq!(t.status.state, TaskState::InputRequired),
+        other => panic!("expected a task, got {other:?}"),
+    }
+    let early = tokio::time::timeout(grace / 2, &mut reply).await.ok();
+    assert!(
+        early.is_none(),
+        "the reply was refused before the grace was over: {early:?}"
+    );
+    let refused = tokio::time::timeout(Duration::from_secs(5), reply)
+        .await
+        .expect("the reply still waits after the grace")
+        .unwrap()
+        .expect_err("a reply to a turn that outlasts its grace must be refused");
+    assert_in_progress(&refused, &id);
+    assert_eq!(*calls.lock().unwrap(), vec!["start"]);
+}
+
+/// A grace too long for the clock to add leaves the wait unbounded: the reply waits for the turn
+/// and is answered when it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grace_beyond_the_clock_waits_for_the_turn() {
+    let turn = reply_to_a_lingering_turn(Then::Ends, Some(Duration::MAX)).await;
+
+    turn.tail.notify_one();
+    let reply = tokio::time::timeout(Duration::from_secs(5), turn.reply)
+        .await
+        .expect("the reply did not finish")
+        .unwrap()
+        .unwrap();
+    match reply {
+        SendMessageResponse::Task(t) => assert_eq!(t.status.state, TaskState::Completed),
+        other => panic!("expected a task, got {other:?}"),
+    }
+    assert_eq!(*turn.calls.lock().unwrap(), vec!["start", "A"]);
 }
