@@ -8320,6 +8320,101 @@ mod tests {
             .unwrap();
         assert_eq!(card.name, "full");
     }
+
+    fn with_push_config(config: TaskPushNotificationConfig) -> SendMessageRequest {
+        SendMessageRequest {
+            configuration: Some(SendMessageConfiguration {
+                accepted_output_modes: None,
+                task_push_notification_config: Some(config),
+                history_length: None,
+                return_immediately: None,
+            }),
+            ..send_request()
+        }
+    }
+
+    // The request's push config is saved before the new task, so the first
+    // event's push reaches it. If the task then fails to save, the config
+    // goes too.
+    #[tokio::test]
+    async fn a_new_task_that_fails_to_save_leaves_no_push_config() {
+        let task_store = InMemoryTaskStore::new();
+        // Saving a task id that is already taken fails.
+        let task = task_with_history("t-taken", "c-taken", 0);
+        task_store.create(task.clone()).await.unwrap();
+        let push_config_store = Arc::new(InMemoryPushConfigStore::new());
+        let runtime = ExecutionRuntime {
+            executor: Arc::new(EchoExecutor),
+            task_store: Arc::new(task_store),
+            push_config_store: Some(push_config_store.clone()),
+            push_sender: None,
+            execution_manager: Arc::new(ExecutionManager::default()),
+        };
+        let pending = PendingTask {
+            task,
+            push_config: Some(push_config("t-taken")),
+        };
+        let event = status_event(
+            &ExecutorContext::new("t-taken", "c-taken"),
+            TaskState::Working,
+            None,
+        );
+        let error = create_task(&runtime, pending, &event).await.unwrap_err();
+        assert_eq!(error.code, error_code::INTERNAL_ERROR);
+        let configs = push_config_store.list("t-taken").await.unwrap();
+        assert!(configs.is_empty(), "{configs:?}");
+    }
+
+    // A config that names its own tenant keeps it; the request's tenant only
+    // fills a missing one.
+    #[test]
+    fn a_request_push_config_keeps_its_own_tenant() {
+        let handler = DefaultRequestHandler::new(EchoExecutor, InMemoryTaskStore::new())
+            .with_push_config_store(InMemoryPushConfigStore::new());
+        let mut config = push_config("");
+        config.tenant = Some("own".into());
+        let mut request = with_push_config(config);
+        request.tenant = Some("request".into());
+        let config = handler
+            .request_push_config("t-tenant", &request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.task_id, "t-tenant");
+        assert_eq!(config.tenant.as_deref(), Some("own"));
+    }
+
+    // A Task or a Message event carries no update to merge into a task.
+    #[test]
+    fn merge_event_ignores_task_and_message_events() {
+        let mut task = task_with_history("t-merge", "c-merge", 1);
+        let before = task.clone();
+        merge_event(&mut task, &StreamResponse::Task(before.clone())).unwrap();
+        let answer = Message::new(Role::Agent, vec![Part::text("hi")]);
+        merge_event(&mut task, &StreamResponse::Message(answer)).unwrap();
+        assert_eq!(task, before);
+    }
+
+    #[tokio::test]
+    async fn an_update_for_a_task_not_in_the_store_is_task_not_found() {
+        let ctx = ExecutorContext::new("t-missing", "c-missing");
+        let event = status_event(&ctx, TaskState::Working, None);
+        let error = apply_event_to_task(&InMemoryTaskStore::new(), None, &event)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::TASK_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_second_execution_of_a_running_task_is_refused() {
+        let manager = ExecutionManager::default();
+        let _first = manager.start("t-twice".into(), None).await.unwrap();
+        let error = manager
+            .start("t-twice".into(), None)
+            .await
+            .err()
+            .expect("a second start fails");
+        assert!(error.to_string().contains("already in progress"), "{error}");
+    }
 }
 
 #[cfg(test)]

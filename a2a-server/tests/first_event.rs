@@ -5,7 +5,7 @@
 //! task, status or artifact event creates it, a Message answers without one.
 
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -113,7 +113,7 @@ fn handler(
         script: Box::new(script),
         probe: probe.clone(),
     };
-    // Pushes go to a closed loopback port and fail there, ignored.
+    // Pushes go to a local webhook that answers at once (`hook_url`).
     let sender = HttpPushSender::new(Some(HttpPushSenderConfig {
         validate_urls: false,
         ..Default::default()
@@ -186,10 +186,34 @@ enum Mode {
 
 const MODES: [Mode; 3] = [Mode::Blocking, Mode::ReturnImmediately, Mode::Streaming];
 
+/// A webhook that answers 200 at once, shared by every test here. Windows
+/// takes about a second to refuse a closed port, which would stall turns.
+fn hook_url() -> &'static str {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the webhook");
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        // Its own runtime: each test's runtime ends with the test.
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::OK });
+                axum::serve(listener, app).await.unwrap();
+            });
+        });
+        url
+    })
+}
+
 fn push_config(id: &str) -> TaskPushNotificationConfig {
     TaskPushNotificationConfig {
         task_id: String::new(),
-        url: "http://127.0.0.1:9/hook".into(),
+        url: hook_url().into(),
         id: Some(id.into()),
         token: None,
         authentication: None,
