@@ -51,6 +51,9 @@ jobs:
           - name: Windows x86_64
             runner: windows-2025
             target: x86_64-pc-windows-msvc
+          - name: Windows arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
     steps:
       # The tag, not the branch head: this can run after main has moved on,
       # and must not ship newer code under an older version's name.
