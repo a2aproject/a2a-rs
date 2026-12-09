@@ -1,0 +1,36 @@
+POST /message:send
+content-type: application/a2a+json
+a2a-version: 1.0
+
+{not json
+
+HTTP 400
+content-length: <n>
+content-type: application/a2a+json
+
+{
+  "error": {
+    "code": 400,
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.rpc.BadRequest",
+        "fieldViolations": [
+          {
+            "description": "Failed to parse the request body as JSON: key must be a string at line 1 column 2",
+            "field": ""
+          }
+        ]
+      },
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "domain": "a2a-protocol.org",
+        "metadata": {
+          "timestamp": "<timestamp>"
+        },
+        "reason": "INVALID_PARAMS"
+      }
+    ],
+    "message": "invalid request body",
+    "status": "INVALID_ARGUMENT"
+  }
+}

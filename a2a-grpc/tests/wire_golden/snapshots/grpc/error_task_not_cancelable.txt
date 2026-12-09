@@ -1,0 +1,12 @@
+/lf.a2a.v1.A2AService/CancelTask
+a2a-version: 1.0
+
+{
+  "id": "<uuid-1>"
+}
+
+FailedPrecondition
+message: task cannot be canceled: <uuid-1>
+detail: type.googleapis.com/google.rpc.ErrorInfo
+  reason: TASK_NOT_CANCELABLE
+  domain: a2a-protocol.org

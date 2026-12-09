@@ -1,0 +1,33 @@
+POST /
+content-type: application/json
+a2a-version: 1.0
+
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "method": "NoSuchMethod",
+  "params": {}
+}
+
+HTTP 200
+content-length: <n>
+content-type: application/json
+
+{
+  "error": {
+    "code": -32601,
+    "data": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "domain": "a2a-protocol.org",
+        "metadata": {
+          "timestamp": "<timestamp>"
+        },
+        "reason": "METHOD_NOT_FOUND"
+      }
+    ],
+    "message": "method not found: NoSuchMethod"
+  },
+  "id": 1,
+  "jsonrpc": "2.0"
+}

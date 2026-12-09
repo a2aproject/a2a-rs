@@ -30,8 +30,12 @@ tonic-tls = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
+axum = { workspace = true }
+http-body-util = "0.1"
 rcgen = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+tower = { workspace = true }
 
 [features]
 default = ["rustls-tls"]

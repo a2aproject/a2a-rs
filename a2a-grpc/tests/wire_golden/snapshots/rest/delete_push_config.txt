@@ -1,0 +1,8 @@
+DELETE /tasks/<uuid-1>/pushNotificationConfigs/cfg-1
+a2a-version: 1.0
+
+HTTP 200
+content-length: <n>
+content-type: application/a2a+json
+
+{}

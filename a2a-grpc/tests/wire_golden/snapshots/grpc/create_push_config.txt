@@ -1,0 +1,18 @@
+/lf.a2a.v1.A2AService/CreateTaskPushNotificationConfig
+a2a-version: 1.0
+
+{
+  "id": "cfg-1",
+  "taskId": "<uuid-1>",
+  "token": "secret",
+  "url": "https://example.com/webhook"
+}
+
+Ok
+
+{
+  "id": "cfg-1",
+  "taskId": "<uuid-1>",
+  "token": "secret",
+  "url": "https://example.com/webhook"
+}

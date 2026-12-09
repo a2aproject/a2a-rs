@@ -1,0 +1,24 @@
+GET /tasks/missing
+a2a-version: 1.0
+
+HTTP 404
+content-length: <n>
+content-type: application/a2a+json
+
+{
+  "error": {
+    "code": 404,
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "domain": "a2a-protocol.org",
+        "metadata": {
+          "timestamp": "<timestamp>"
+        },
+        "reason": "TASK_NOT_FOUND"
+      }
+    ],
+    "message": "task not found: missing",
+    "status": "NOT_FOUND"
+  }
+}

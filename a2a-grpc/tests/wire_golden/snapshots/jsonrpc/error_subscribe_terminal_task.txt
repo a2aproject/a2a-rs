@@ -1,0 +1,35 @@
+POST /
+content-type: application/json
+a2a-version: 1.0
+
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "method": "SubscribeToTask",
+  "params": {
+    "id": "<uuid-1>"
+  }
+}
+
+HTTP 200
+content-length: <n>
+content-type: application/json
+
+{
+  "error": {
+    "code": -32004,
+    "data": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "domain": "a2a-protocol.org",
+        "metadata": {
+          "timestamp": "<timestamp>"
+        },
+        "reason": "UNSUPPORTED_OPERATION"
+      }
+    ],
+    "message": "task <uuid-1> has already reached a terminal state"
+  },
+  "id": 1,
+  "jsonrpc": "2.0"
+}

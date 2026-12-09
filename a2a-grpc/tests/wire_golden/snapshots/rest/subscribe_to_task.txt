@@ -1,0 +1,60 @@
+GET /tasks/<uuid-1>:subscribe
+a2a-version: 1.0
+
+HTTP 200
+cache-control: no-cache
+content-type: text/event-stream
+
+id: 1
+data: {
+  "task": {
+    "contextId": "<uuid-2>",
+    "history": [
+      {
+        "messageId": "m-3",
+        "parts": [
+          {
+            "text": "wait"
+          }
+        ],
+        "role": "ROLE_USER"
+      }
+    ],
+    "id": "<uuid-1>",
+    "status": {
+      "message": {
+        "messageId": "agent-1",
+        "parts": [
+          {
+            "text": "What next?"
+          }
+        ],
+        "role": "ROLE_AGENT"
+      },
+      "state": "TASK_STATE_INPUT_REQUIRED",
+      "timestamp": "2001-02-03T04:05:01.678Z"
+    }
+  }
+}
+
+id: 2
+data: {
+  "statusUpdate": {
+    "contextId": "<uuid-2>",
+    "status": {
+      "message": {
+        "messageId": "agent-1",
+        "parts": [
+          {
+            "text": "What next?"
+          }
+        ],
+        "role": "ROLE_AGENT"
+      },
+      "state": "TASK_STATE_CANCELED",
+      "timestamp": "<timestamp>"
+    },
+    "taskId": "<uuid-1>"
+  }
+}
+

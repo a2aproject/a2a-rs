@@ -1,0 +1,42 @@
+GET /.well-known/agent-card.json
+
+HTTP 200
+access-control-allow-origin: *
+cache-control: max-age=300
+content-length: <n>
+content-type: application/json
+etag: "1.0.0"
+
+{
+  "capabilities": {
+    "extendedAgentCard": true,
+    "pushNotifications": true,
+    "streaming": true
+  },
+  "defaultInputModes": [
+    "text/plain"
+  ],
+  "defaultOutputModes": [
+    "text/plain"
+  ],
+  "description": "Echoes text for the wire snapshots.",
+  "name": "Golden Agent",
+  "skills": [
+    {
+      "description": "Repeats the input.",
+      "id": "echo",
+      "name": "Echo",
+      "tags": [
+        "echo"
+      ]
+    }
+  ],
+  "supportedInterfaces": [
+    {
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0",
+      "url": "http://localhost:9999/"
+    }
+  ],
+  "version": "1.0.0"
+}

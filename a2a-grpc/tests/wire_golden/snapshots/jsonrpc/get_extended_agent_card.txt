@@ -1,0 +1,52 @@
+POST /
+content-type: application/json
+a2a-version: 1.0
+
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "method": "GetExtendedAgentCard",
+  "params": {}
+}
+
+HTTP 200
+content-length: <n>
+content-type: application/json
+
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+    "capabilities": {
+      "extendedAgentCard": true,
+      "pushNotifications": true,
+      "streaming": true
+    },
+    "defaultInputModes": [
+      "text/plain"
+    ],
+    "defaultOutputModes": [
+      "text/plain"
+    ],
+    "description": "Echoes text for the wire snapshots.",
+    "name": "Golden Agent",
+    "skills": [
+      {
+        "description": "Repeats the input.",
+        "id": "echo",
+        "name": "Echo",
+        "tags": [
+          "echo"
+        ]
+      }
+    ],
+    "supportedInterfaces": [
+      {
+        "protocolBinding": "JSONRPC",
+        "protocolVersion": "1.0",
+        "url": "http://localhost:9999/"
+      }
+    ],
+    "version": "1.0.0"
+  }
+}

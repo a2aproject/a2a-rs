@@ -151,6 +151,23 @@ Note that when you add a word into the file, you should also update the first
 line which tells the spellcheck tool the total number of words included in the
 file
 
+### Wire snapshots
+
+`a2a-grpc/tests/wire_golden/` records what the server sends for the A2A 1.0
+flows on JSON-RPC, REST and gRPC, one file per exchange under `snapshots/`.
+`just test` runs it.
+
+While A2A 1.1 support is added behind a version gate, a 1.1 pull request must
+leave these files unchanged: a snapshot diff in a 1.1 PR is a review blocker. A
+change that is meant to alter 1.0 output, such as a bug fix, regenerates them
+and says why in the PR:
+
+```bash
+A2A_UPDATE_GOLDEN=1 cargo test -p a2a-grpc --test wire_golden
+```
+
+Review the resulting diff like code and commit it with the change.
+
 ### Commits
 
 It is a recommended best practice to keep your changes as logically grouped as

@@ -1,0 +1,11 @@
+/lf.a2a.v1.A2AService/DeleteTaskPushNotificationConfig
+a2a-version: 1.0
+
+{
+  "id": "cfg-1",
+  "taskId": "<uuid-1>"
+}
+
+Ok
+
+{}

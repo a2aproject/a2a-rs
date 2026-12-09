@@ -1,0 +1,27 @@
+POST /tasks/<uuid-1>:cancel
+content-type: application/a2a+json
+a2a-version: 1.0
+
+{}
+
+HTTP 400
+content-length: <n>
+content-type: application/a2a+json
+
+{
+  "error": {
+    "code": 400,
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "domain": "a2a-protocol.org",
+        "metadata": {
+          "timestamp": "<timestamp>"
+        },
+        "reason": "TASK_NOT_CANCELABLE"
+      }
+    ],
+    "message": "task cannot be canceled: <uuid-1>",
+    "status": "FAILED_PRECONDITION"
+  }
+}
