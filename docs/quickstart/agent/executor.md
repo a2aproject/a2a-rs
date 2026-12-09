@@ -32,4 +32,6 @@ The `sleep` before each event only makes the streaming visible. Without it, the 
 
 `cancel` is called when a client cancels a task. The greeter reports the task `Canceled`.
 
+When the task is canceled, `ctx.cancel` fires in the `execute` call that is still running. An agent waiting on a model or a tool should wait on `ctx.cancel.cancelled()` too, and end its stream when it fires, yielding nothing more.
+
 Next, [start the server](start-the-server.md).
