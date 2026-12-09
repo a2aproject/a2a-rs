@@ -2201,15 +2201,33 @@ mod tests {
         }
     }
 
-    /// Records the metadata of the cancel it is asked to run.
+    /// Leaves each task WORKING, and records the metadata of the cancel it
+    /// is asked to run.
     struct CancelMetadataExecutor(Arc<std::sync::Mutex<Option<HashMap<String, Value>>>>);
+
+    fn status_stream(
+        ctx: ExecutorContext,
+        state: TaskState,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        let update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+            task_id: ctx.task_id,
+            context_id: ctx.context_id,
+            status: TaskStatus {
+                state,
+                message: None,
+                timestamp: None,
+            },
+            metadata: None,
+        });
+        Box::pin(futures::stream::once(async move { Ok(update) }))
+    }
 
     impl crate::AgentExecutor for CancelMetadataExecutor {
         fn execute(
             &self,
-            _: ExecutorContext,
+            ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            Box::pin(futures::stream::empty())
+            status_stream(ctx, TaskState::Working)
         }
 
         fn cancel(
@@ -2217,17 +2235,7 @@ mod tests {
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
             *self.0.lock().unwrap() = ctx.metadata.clone();
-            let update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: ctx.task_id,
-                context_id: ctx.context_id,
-                status: TaskStatus {
-                    state: TaskState::Canceled,
-                    message: None,
-                    timestamp: None,
-                },
-                metadata: None,
-            });
-            Box::pin(futures::stream::once(async move { Ok(update) }))
+            status_stream(ctx, TaskState::Canceled)
         }
     }
 
