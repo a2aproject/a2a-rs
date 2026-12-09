@@ -145,6 +145,10 @@ const SUBSCRIBE_DROPPED_SETTLED_ID: &str = "task-subscribe-dropped-settled";
 /// Every connection drops after a `Working` update.
 const SUBSCRIBE_ALWAYS_DROPPED_ID: &str = "task-subscribe-always-dropped";
 
+/// Streams a `Working` update, a payload kind from a later version, and the
+/// completed task, answered by [`drop_subscribe_connections`] too.
+const SUBSCRIBE_UNKNOWN_PAYLOAD_ID: &str = "task-subscribe-unknown-payload";
+
 /// How long [`SUBSCRIBE_DROPPED_SLOW_ID`]'s first stream stays open.
 const SLOW_STREAM_HEALTHY_FOR: std::time::Duration = std::time::Duration::from_millis(600);
 
@@ -189,6 +193,30 @@ async fn drop_subscribe_connections(
             *counter += 1;
             *counter
         };
+        if task_id == SUBSCRIBE_UNKNOWN_PAYLOAD_ID {
+            state
+                .received_calls
+                .lock()
+                .unwrap()
+                .push("subscribe_to_task");
+            let results = [
+                serde_json::to_value(working_status_update(&task_id).unwrap()).unwrap(),
+                serde_json::json!({"futureEvent": {"taskId": task_id}}),
+                serde_json::to_value(task_event(&task_id, TaskState::Completed).unwrap()).unwrap(),
+            ];
+            let body: String = results
+                .into_iter()
+                .map(|result| {
+                    let message =
+                        serde_json::json!({"jsonrpc": "2.0", "id": rpc["id"], "result": result});
+                    format!("data: {message}\n\n")
+                })
+                .collect();
+            return axum::response::Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+        }
         if let Some((event, wait)) = dropped_stream_event(&task_id, call) {
             state
                 .received_calls
@@ -1496,6 +1524,26 @@ async fn task_subscribe_reconnects_after_the_connection_drops_mid_stream() {
         "expected the cause and a reconnect warning: {stderr}"
     );
     assert_eq!(subscribe_calls(&server), 2);
+}
+
+/// Spec §3.2.3: an event of a payload kind the CLI does not know is skipped.
+/// It is neither printed nor treated as a dropped connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_subscribe_skips_an_unknown_payload_kind() {
+    let server = TestServer::spawn().await;
+
+    let (events, stderr, success) =
+        subscribe_dropped(&server, &["--timeout", "2s"], SUBSCRIBE_UNKNOWN_PAYLOAD_ID);
+
+    assert!(success, "{stderr}");
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(
+        events[0]["statusUpdate"]["status"]["state"],
+        "TASK_STATE_WORKING"
+    );
+    assert_eq!(events[1]["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+    assert!(!stderr.contains("reconnecting"), "{stderr}");
+    assert_eq!(subscribe_calls(&server), 1);
 }
 
 /// `--timeout` is for the outage, so a stream that was open for longer than

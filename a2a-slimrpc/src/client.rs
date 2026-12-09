@@ -215,13 +215,7 @@ impl Transport for SlimRpcTransport {
             )
             .await?;
 
-        Ok(Box::pin(stream.map(|item| {
-            item.and_then(|response| {
-                pbconv::from_proto_stream_response(&response)
-                    .map_err(pbconv::invalid_response)?
-                    .ok_or_else(|| A2AError::internal("empty StreamResponse payload"))
-            })
-        })))
+        Ok(decode_stream(stream))
     }
 
     async fn get_task(
@@ -280,13 +274,7 @@ impl Transport for SlimRpcTransport {
             )
             .await?;
 
-        Ok(Box::pin(stream.map(|item| {
-            item.and_then(|response| {
-                pbconv::from_proto_stream_response(&response)
-                    .map_err(pbconv::invalid_response)?
-                    .ok_or_else(|| A2AError::internal("empty StreamResponse payload"))
-            })
-        })))
+        Ok(decode_stream(stream))
     }
 
     async fn create_push_config(
@@ -419,6 +407,23 @@ impl TransportFactory for SlimRpcTransportFactory {
     }
 }
 
+/// Decodes a server stream. A payload kind this client does not know arrives
+/// with no payload set, and is skipped (spec §3.2.3).
+fn decode_stream(
+    stream: impl futures::Stream<Item = Result<a2a_pb::proto::StreamResponse, A2AError>>
+    + Send
+    + 'static,
+) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+    Box::pin(stream.filter_map(|item| {
+        std::future::ready(
+            item.and_then(|response| {
+                pbconv::from_proto_stream_response(&response).map_err(pbconv::invalid_response)
+            })
+            .transpose(),
+        )
+    }))
+}
+
 /// Parse a SLIMRPC target from agent card interface data.
 pub fn parse_slimrpc_target(target: &str) -> Result<Arc<ProtoName>, A2AError> {
     let normalized = target
@@ -448,6 +453,65 @@ pub fn parse_slimrpc_target(target: &str) -> Result<Arc<ProtoName>, A2AError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `StreamResponse` whose payload is a kind this client does not know:
+    /// field 99, length-delimited, as a later version could add it.
+    fn unknown_kind_on_the_wire() -> a2a_pb::proto::StreamResponse {
+        let bytes = [0x9a, 0x06, 0x02, 0x08, 0x01];
+        let decoded =
+            <a2a_pb::proto::StreamResponse as prost::Message>::decode(&bytes[..]).unwrap();
+        assert!(decoded.payload.is_none());
+        decoded
+    }
+
+    fn proto_event(state: TaskState) -> a2a_pb::proto::StreamResponse {
+        pbconv::to_proto_stream_response(&StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+            task_id: "t1".into(),
+            context_id: "c1".into(),
+            status: TaskStatus {
+                state,
+                message: None,
+                timestamp: None,
+            },
+            metadata: None,
+        }))
+    }
+
+    /// Spec §3.2.3: an unknown payload kind is skipped, and the events around
+    /// it still arrive in order.
+    #[tokio::test]
+    async fn test_stream_skips_an_unknown_payload_between_known_events() {
+        let items: Vec<_> = decode_stream(futures::stream::iter(vec![
+            Ok(proto_event(TaskState::Working)),
+            Ok(unknown_kind_on_the_wire()),
+            Ok(proto_event(TaskState::Completed)),
+        ]))
+        .collect()
+        .await;
+        let states: Vec<_> = items
+            .iter()
+            .map(|item| match item {
+                Ok(StreamResponse::StatusUpdate(event)) => event.status.state.clone(),
+                other => panic!("unexpected item {other:?}"),
+            })
+            .collect();
+        assert_eq!(states, [TaskState::Working, TaskState::Completed]);
+    }
+
+    /// Errors on the stream are still reported.
+    #[tokio::test]
+    async fn test_stream_reports_an_error_item() {
+        let items: Vec<_> = decode_stream(futures::stream::iter(vec![
+            Ok(unknown_kind_on_the_wire()),
+            Err(A2AError::internal("boom")),
+        ]))
+        .collect()
+        .await;
+        assert!(
+            matches!(items.as_slice(), [Err(error)] if error.message.contains("boom")),
+            "{items:?}"
+        );
+    }
 
     #[test]
     fn test_parse_slimrpc_target_plain_name() {

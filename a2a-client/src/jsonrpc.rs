@@ -231,6 +231,58 @@ pub(crate) fn find_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+/// `StreamResponse` payload keys this client knows, in both ProtoJSON spellings.
+const STREAM_PAYLOAD_KEYS: [&str; 6] = [
+    "task",
+    "message",
+    "statusUpdate",
+    "status_update",
+    "artifactUpdate",
+    "artifact_update",
+];
+
+/// Keys of a 0.3 event or a JSON-RPC envelope. An object with any of them is
+/// malformed, not a payload kind from a later version.
+const NOT_A_PAYLOAD_KEYS: [&str; 9] = [
+    "kind",
+    "jsonrpc",
+    "id",
+    "result",
+    "taskId",
+    "contextId",
+    "messageId",
+    "status",
+    "parts",
+];
+
+/// Decodes one `StreamResponse`. A payload kind this client does not know is
+/// skipped (spec §3.2.3); an empty or null payload is still an error.
+fn decode_stream_value(value: Value, context: &str) -> Option<Result<StreamResponse, A2AError>> {
+    let unknown_kind = value.as_object().is_some_and(|fields| {
+        !fields.is_empty()
+            && !fields.keys().any(|key| {
+                STREAM_PAYLOAD_KEYS.contains(&key.as_str())
+                    || NOT_A_PAYLOAD_KEYS.contains(&key.as_str())
+            })
+    });
+    match protojson_conv::from_value::<StreamResponse>(value) {
+        Ok(event) => Some(Ok(event)),
+        Err(protojson_conv::ProtoJsonPayloadError::MissingPayload(_)) if unknown_kind => None,
+        Err(error) => Some(Err(A2AError::internal(format!("{context}: {error}")))),
+    }
+}
+
+/// [`decode_stream_value`] for the text of an event.
+fn decode_stream_text(data: &str, context: &str) -> Option<Result<StreamResponse, A2AError>> {
+    match serde_json::from_str::<Value>(data) {
+        Ok(value) => decode_stream_value(value, context),
+        Err(error) => Some(Err(A2AError::internal(format!(
+            "{context}: {}",
+            protojson_conv::ProtoJsonPayloadError::Json(error)
+        )))),
+    }
+}
+
 /// Interpret whatever is left in the buffer when the byte stream ends.
 ///
 /// Anything not terminated by an SSE event boundary would otherwise be
@@ -285,12 +337,7 @@ pub(crate) fn parse_stream_tail(
             return Some(Err(parse_jsonrpc_error(error)));
         }
         if let Some(result) = response.result {
-            return Some(match protojson_conv::from_value::<StreamResponse>(result) {
-                Ok(event) => Ok(event),
-                Err(error) => Err(A2AError::internal(format!(
-                    "failed to parse JSON-RPC result at end of stream: {error}"
-                ))),
-            });
+            return decode_stream_value(result, "failed to parse JSON-RPC result at end of stream");
         }
     }
 
@@ -468,12 +515,7 @@ fn parse_sse_stream_with_id(
                         return Some(ParsedEvent::deliver(Err(parse_jsonrpc_error(err))));
                     }
                     if let Some(result) = rpc_resp.result {
-                        match protojson_conv::from_value::<StreamResponse>(result) {
-                            Ok(sr) => Some(ParsedEvent::deliver(Ok(sr))),
-                            Err(e) => Some(ParsedEvent::deliver(Err(A2AError::internal(format!(
-                                "SSE parse error: {e}"
-                            ))))),
-                        }
+                        decode_stream_value(result, "SSE parse error").map(ParsedEvent::deliver)
                     } else {
                         None
                     }
@@ -491,12 +533,7 @@ fn parse_sse_stream_with_id(
                         )));
                     }
                     // Fallback: parse directly as StreamResponse
-                    match protojson_conv::from_str::<StreamResponse>(&data) {
-                        Ok(sr) => Some(ParsedEvent::deliver(Ok(sr))),
-                        Err(e) => Some(ParsedEvent::deliver(Err(A2AError::internal(format!(
-                            "SSE parse error: {e}"
-                        ))))),
-                    }
+                    decode_stream_text(&data, "SSE parse error").map(ParsedEvent::deliver)
                 }
             }
         },
@@ -534,12 +571,7 @@ pub(crate) fn parse_sse_stream_rest(
                 return Some(ParsedEvent::deliver(Err(error)));
             }
 
-            match protojson_conv::from_str::<StreamResponse>(&data) {
-                Ok(sr) => Some(ParsedEvent::deliver(Ok(sr))),
-                Err(e) => Some(ParsedEvent::deliver(Err(A2AError::internal(format!(
-                    "SSE parse error: {e}"
-                ))))),
-            }
+            decode_stream_text(&data, "SSE parse error").map(ParsedEvent::deliver)
         },
         None,
     )
@@ -1351,10 +1383,8 @@ mod tests {
     /// must surface a parse error instead of silently dropping the event.
     #[tokio::test]
     async fn test_parse_sse_stream_invalid_protojson_result_surfaces_error() {
-        let rpc_resp = JsonRpcResponse::success(
-            JsonRpcId::Number(1),
-            serde_json::json!({"not_a_stream_response_field": 42}),
-        );
+        let rpc_resp =
+            JsonRpcResponse::success(JsonRpcId::Number(1), serde_json::json!({"task": 42}));
         let data = serde_json::to_string(&rpc_resp).unwrap();
         let sse_text = format!("data: {data}\n\n");
         let stream = byte_stream(vec![sse_text]);
@@ -1373,7 +1403,7 @@ mod tests {
     async fn test_parse_sse_stream_direct_invalid_protojson_surfaces_error() {
         // Not a JSON-RPC envelope (missing `jsonrpc`/`id`) and not a valid
         // StreamResponse — exercises the `Err(_)` fallback branch.
-        let sse_text = "data: {\"foo\":\"bar\"}\n\n".to_string();
+        let sse_text = "data: {\"task\":\"bar\"}\n\n".to_string();
         let stream = byte_stream(vec![sse_text]);
         let items: Vec<_> = parse_sse_stream(stream).collect().await;
         assert_eq!(items.len(), 1, "expected one error item, got {items:?}");
@@ -2255,7 +2285,7 @@ mod tests {
     async fn test_stream_tail_reports_an_unconvertible_envelope_result() {
         let body = serde_json::to_string(&JsonRpcResponse::success(
             JsonRpcId::Number(1),
-            serde_json::json!({"notAStreamResponse": true}),
+            serde_json::json!({"task": true}),
         ))
         .unwrap();
 
@@ -2264,6 +2294,135 @@ mod tests {
         assert_eq!(items.len(), 1, "expected one item, got {items:?}");
         let error = items.into_iter().next().unwrap().unwrap_err();
         assert!(error.message.contains("end of stream"), "{}", error.message);
+    }
+
+    /// A status update and a completed task as ProtoJSON, for the skip tests.
+    fn known_stream_events() -> (Value, Value) {
+        let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+            task_id: "t1".into(),
+            context_id: "c1".into(),
+            status: TaskStatus {
+                state: TaskState::Working,
+                message: None,
+                timestamp: None,
+            },
+            metadata: None,
+        });
+        let completed = StreamResponse::Task(Task {
+            id: "t1".into(),
+            context_id: "c1".into(),
+            status: TaskStatus {
+                state: TaskState::Completed,
+                message: None,
+                timestamp: None,
+            },
+            artifacts: None,
+            history: None,
+            metadata: None,
+        });
+        (
+            protojson_conv::to_value(&working).unwrap(),
+            protojson_conv::to_value(&completed).unwrap(),
+        )
+    }
+
+    /// One SSE body carrying `payloads`, wrapped in JSON-RPC envelopes or not.
+    fn sse_body(payloads: &[Value], jsonrpc: bool) -> String {
+        payloads
+            .iter()
+            .map(|payload| {
+                let value = if jsonrpc {
+                    serde_json::to_value(JsonRpcResponse::success(
+                        JsonRpcId::Number(1),
+                        payload.clone(),
+                    ))
+                    .unwrap()
+                } else {
+                    payload.clone()
+                };
+                format!("data: {value}\n\n")
+            })
+            .collect()
+    }
+
+    /// Spec §3.2.3: a payload kind from a later version is skipped, and the
+    /// events around it still arrive in order, on both HTTP bindings.
+    #[tokio::test]
+    async fn test_sse_streams_skip_an_unknown_payload_between_known_events() {
+        let (working, completed) = known_stream_events();
+        let unknown = json!({"futureEvent": {"taskId": "t1", "note": {"nested": [1, 2]}}});
+        for jsonrpc in [true, false] {
+            let body = sse_body(
+                &[working.clone(), unknown.clone(), completed.clone()],
+                jsonrpc,
+            );
+            let bytes = byte_stream(vec![body]);
+            let items: Vec<_> = if jsonrpc {
+                parse_sse_stream(bytes)
+            } else {
+                parse_sse_stream_rest(bytes)
+            }
+            .collect()
+            .await;
+            assert_eq!(items.len(), 2, "jsonrpc={jsonrpc}: {items:?}");
+            assert!(
+                matches!(&items[0], Ok(StreamResponse::StatusUpdate(_))),
+                "{items:?}"
+            );
+            assert!(
+                matches!(&items[1], Ok(StreamResponse::Task(task)) if task.status.state == TaskState::Completed),
+                "{items:?}"
+            );
+        }
+    }
+
+    /// An unknown payload kind in an unterminated final event, or in a plain
+    /// JSON-RPC envelope at the end of the stream, is skipped too.
+    #[tokio::test]
+    async fn test_stream_tail_skips_an_unknown_payload() {
+        let unknown = json!({"futureEvent": {"taskId": "t1"}});
+        let envelope = serde_json::to_string(&JsonRpcResponse::success(
+            JsonRpcId::Number(1),
+            unknown.clone(),
+        ))
+        .unwrap();
+        for body in [envelope.clone(), format!("data: {envelope}")] {
+            let items: Vec<_> = parse_sse_stream(byte_stream(vec![body.clone()]))
+                .collect()
+                .await;
+            assert!(items.is_empty(), "{body}: {items:?}");
+        }
+        let items: Vec<_> = parse_sse_stream_rest(byte_stream(vec![format!("data: {unknown}")]))
+            .collect()
+            .await;
+        assert!(items.is_empty(), "{items:?}");
+    }
+
+    /// Not every payload that fails to decode is an unknown kind: an empty
+    /// event, a known kind set to null, and a 0.3-style event stay errors.
+    #[tokio::test]
+    async fn test_sse_streams_report_empty_null_and_legacy_payloads() {
+        for payload in [
+            json!({}),
+            json!({"task": null}),
+            json!({"statusUpdate": null, "futureEvent": {}}),
+            json!({"kind": "status-update", "taskId": "t1", "status": {}}),
+        ] {
+            for jsonrpc in [true, false] {
+                let bytes = byte_stream(vec![sse_body(std::slice::from_ref(&payload), jsonrpc)]);
+                let items: Vec<_> = if jsonrpc {
+                    parse_sse_stream(bytes)
+                } else {
+                    parse_sse_stream_rest(bytes)
+                }
+                .collect()
+                .await;
+                assert!(
+                    matches!(items.as_slice(), [Err(error)] if error.message.contains("SSE parse error")),
+                    "{payload} jsonrpc={jsonrpc}: {items:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
