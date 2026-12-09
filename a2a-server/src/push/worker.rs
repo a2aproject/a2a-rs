@@ -11,7 +11,7 @@ use a2a::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::mpsc::error::{SendError, TryRecvError};
+use tokio::sync::mpsc::error::SendError;
 use tokio::sync::{Semaphore, mpsc, watch};
 
 /// How often an idle lane rechecks whether a writer gave up mid-send.
@@ -145,9 +145,8 @@ impl Shared {
     /// queue. Writers clone it under the same lock, so none can race this.
     fn retire(&self, key: &LaneKey, jobs: &mpsc::Receiver<Job>) -> bool {
         let mut lanes = self.lanes();
-        let Some(lane) = lanes.get_mut(key) else {
-            return true;
-        };
+        // Only `retire` removes the entry of a lane whose task runs.
+        let lane = lanes.get_mut(key).expect("a running lane has an entry");
         let held = lane
             .queue
             .as_ref()
@@ -179,9 +178,7 @@ impl Shared {
 
     fn record(&self, key: &LaneKey, outcome: Result<(), A2AError>) {
         let mut lanes = self.lanes();
-        let Some(lane) = lanes.get_mut(key) else {
-            return;
-        };
+        let lane = lanes.get_mut(key).expect("a running lane has an entry");
         match outcome {
             Ok(()) => lane.failures = 0,
             Err(error) => {
@@ -232,17 +229,13 @@ async fn run_lane(shared: Arc<Shared>, key: LaneKey, mut jobs: mpsc::Receiver<Jo
     loop {
         let job = match jobs.try_recv() {
             Ok(job) => job,
-            Err(TryRecvError::Disconnected) => return,
-            Err(TryRecvError::Empty) => {
-                if shared.retire(&key, &jobs) {
-                    return;
-                }
-                match tokio::time::timeout(IDLE_RECHECK, jobs.recv()).await {
-                    Ok(Some(job)) => job,
-                    Ok(None) => return,
-                    Err(_) => continue,
-                }
-            }
+            // Nothing queued: end, unless a writer still holds the queue.
+            Err(_) if shared.retire(&key, &jobs) => return,
+            Err(_) => match tokio::time::timeout(IDLE_RECHECK, jobs.recv()).await {
+                Ok(Some(job)) => job,
+                // Idle for a while, or the queue closed: check again.
+                _ => continue,
+            },
         };
         shared.deliver(&key, job).await;
     }
@@ -332,10 +325,10 @@ mod tests {
     }
 
     fn seq(event: &StreamResponse) -> u64 {
-        let StreamResponse::StatusUpdate(update) = event else {
-            panic!("{event:?}");
-        };
-        update.metadata.as_ref().unwrap()["seq"].as_u64().unwrap()
+        let json = serde_json::to_value(event).unwrap();
+        let seq = json.pointer("/statusUpdate/metadata/seq");
+        seq.and_then(serde_json::Value::as_u64)
+            .expect("a status update with a seq")
     }
 
     async fn next(seen: &mut Seen) -> (String, u64) {
@@ -396,6 +389,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_stops_after_consecutive_failures_until_reset() {
+        // Lanes run on this test's thread, so they log through this.
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_test_writer()
+            .finish();
+        let _log = tracing::subscriber::set_default(subscriber);
         let (base, mut seen, _hook) = start_hook().await;
         let worker = worker(HttpPushSenderConfig {
             max_consecutive_failures: 2,
@@ -428,6 +427,72 @@ mod tests {
         worker.enqueue("t1", configs.clone(), &canceled).await;
         assert!(worker.drain(Duration::from_secs(5)).await);
         assert_eq!(count(&mut seen), 0);
+        assert!(worker.shared.lanes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_a_dead_lane_is_replaced() {
+        let (base, mut seen, _hook) = start_hook().await;
+        let worker = worker(HttpPushSenderConfig::default());
+        // A lane whose task ended without retiring: its queue has no receiver.
+        let (dead, _) = mpsc::channel(1);
+        let lane = Lane {
+            queue: Some(Arc::new(dead)),
+            failures: 0,
+        };
+        let key = ("t1".to_owned(), "ok".to_owned());
+        worker.shared.lanes().insert(key, lane);
+        let configs = vec![config(&base, "ok")];
+        worker
+            .enqueue("t1", configs, &event(0, TaskState::Working))
+            .await;
+        assert_eq!(next(&mut seen).await, ("ok".into(), 0));
+        assert!(worker.drain(Duration::from_secs(5)).await);
+        assert!(worker.shared.lanes().is_empty());
+    }
+
+    // A writer that lost a race on a dead queue leaves the lane alone.
+    #[test]
+    fn test_discard_leaves_a_missing_or_newer_queue_alone() {
+        let worker = worker(HttpPushSenderConfig::default());
+        let key = ("t1".to_owned(), "ok".to_owned());
+        let old = Arc::new(mpsc::channel(1).0);
+        worker.shared.discard(&key, &old);
+        assert!(worker.shared.lanes().is_empty());
+        let new = Arc::new(mpsc::channel(1).0);
+        let lane = Lane {
+            queue: Some(new.clone()),
+            failures: 0,
+        };
+        worker.shared.lanes().insert(key.clone(), lane);
+        worker.shared.discard(&key, &old);
+        let lanes = worker.shared.lanes();
+        assert!(
+            lanes[&key]
+                .queue
+                .as_ref()
+                .is_some_and(|q| Arc::ptr_eq(q, &new))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_lane_waits_for_a_writer_mid_send() {
+        let (base, mut seen, _hook) = start_hook().await;
+        let worker = worker(HttpPushSenderConfig::default());
+        // A writer that took the lane's queue and has not sent yet.
+        let key = ("t1".to_owned(), "ok".to_owned());
+        let held = worker.shared.queue(&key);
+        // Long enough for the idle lane to recheck at least once.
+        tokio::time::sleep(IDLE_RECHECK + Duration::from_millis(200)).await;
+        assert!(!worker.drain(Duration::ZERO).await, "the lane retired");
+        let job = Job {
+            config: config(&base, "ok"),
+            event: Arc::new(event(0, TaskState::Working)),
+        };
+        assert!(held.send(job).await.is_ok());
+        assert_eq!(next(&mut seen).await, ("ok".into(), 0));
+        drop(held);
+        assert!(worker.drain(Duration::from_secs(5)).await);
         assert!(worker.shared.lanes().is_empty());
     }
 

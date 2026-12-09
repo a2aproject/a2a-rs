@@ -6223,6 +6223,19 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // Without a worker there is nothing to drain or reset; a config with no
+    // id has no lane to reset.
+    #[tokio::test]
+    async fn test_push_drain_and_reset_are_no_ops_without_a_lane() {
+        install_crypto_provider();
+        let handler = make_handler();
+        assert!(handler.drain_push_notifications(Duration::ZERO).await);
+        handler.reset_push_failures("t1", Some("cfg-1"));
+        let handler = make_handler_with_push_configs();
+        handler.reset_push_failures("t1", None);
+        assert!(handler.drain_push_notifications(Duration::ZERO).await);
+    }
+
     #[tokio::test]
     async fn test_list_push_configs_invalid_page_token_errors() {
         install_crypto_provider();
