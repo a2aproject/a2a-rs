@@ -131,9 +131,10 @@ Building from source is covered next.
 
 Install a current stable Rust toolchain and the
 [Go CLI](https://github.com/a2aproject/a2a-cli#installation) (`a2a`). The local
-example below uses Go CLI v0.3.0. Native Rust dependencies also need a C/C++
-toolchain and CMake. The local example additionally needs Docker for the gateway
-and Go 1.25.2 or later with CGO enabled and a C compiler for the existing Go echo
+example below uses the CLI release that CI tests (`A2A_CLI_VERSION`). Native
+Rust dependencies also need a C/C++ toolchain and CMake. The local example
+additionally needs Docker for the gateway and the Go version from the echo
+agent's `go.mod`, with CGO enabled and a C compiler for the existing Go echo
 agent. The agent's SLIM native libraries are installed in step 2 below.
 
 Obtain the workspace if you do not already have a checkout:
@@ -204,10 +205,11 @@ The CLI's `--endpoint` names the **remote agent**, not the gateway and not
 
 Use three terminals: one for the gateway, one for the echo agent, and the build
 shell for the CLI. The gateway and CLI commands run from the `a2a-rs` workspace
-root; the agent runs from a separate `slim-a2a-go` checkout. This example uses the
-SLIM gateway image `2.3.0`, the released
-[`slim-a2a-go` v0.3.0 echo agent](https://github.com/agntcy/slim-a2a-go/tree/v0.3.0/examples/echo_agent),
-and this workspace's locked Rust dependencies.
+root; the agent runs from a separate `slim-a2a-go` checkout. This example uses
+this workspace's locked Rust dependencies and the versions that CI tests and
+Renovate keeps current: export `A2A_CLI_VERSION`, `SLIM_GATEWAY_IMAGE` and
+`SLIM_A2A_GO_REF` with the values in the `env:` block of
+[`cli-plugin-interop.yml`](../.github/workflows/cli-plugin-interop.yml).
 
 To run the same round trip unattended, as CI does, put `a2a`,
 `a2a-transport-slimrpc` and the built echo agent (as `slimrpc-echo-agent`) on
@@ -226,7 +228,7 @@ interface. Run this from the `a2a-rs` workspace root:
 docker run --rm --name a2a-slimrpc-demo \
   -p 127.0.0.1:46357:46357 \
   -v "$PWD/a2acli-transport-slimrpc/examples/slim-gateway.yaml:/config.yaml:ro" \
-  ghcr.io/agntcy/slim:2.3.0 /slim --config /config.yaml
+  "$SLIM_GATEWAY_IMAGE" /slim --config /config.yaml
 ```
 
 Leave the gateway running. A gateway routes messages; it does not answer A2A
@@ -239,9 +241,10 @@ sibling checkout of the released Go example:
 
 ```sh
 cd ..
-git clone --depth 1 --branch v0.3.0 https://github.com/agntcy/slim-a2a-go.git
+git clone https://github.com/agntcy/slim-a2a-go.git
 cd slim-a2a-go
-go run github.com/agntcy/slim-bindings-go/v2/cmd/slim-bindings-setup@v2.1.0
+git checkout "$SLIM_A2A_GO_REF"
+go run github.com/agntcy/slim-bindings-go/v3/cmd/slim-bindings-setup
 GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn \
   go run ./examples/echo_agent/cmd/server \
   --a2a-version v1 --slim-endpoint http://127.0.0.1:46357
@@ -253,7 +256,7 @@ start despite protobuf registration conflicts from its A2A version imports;
 `--a2a-version v1` selects the service implemented by this Rust transport.
 
 Wait for `echo agent ready` with `slim_name=agntcy/demo/echo_agent`. This
-[agent](https://github.com/agntcy/slim-a2a-go/blob/v0.3.0/examples/echo_agent/cmd/server/main.go)
+[agent](https://github.com/agntcy/slim-a2a-go/blob/main/examples/echo_agent/cmd/server/main.go)
 connects to `http://127.0.0.1:46357`, uses the shared secret shown above, and
 returns the supplied text in a task artifact before completing the task. Its
 fixed identity is `agntcy/demo/echo_agent`; the plugin uses the distinct identity
