@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use tokio::sync::RwLock;
 
 use super::apply_history_length;
+use super::cursor::ListKey;
 use super::store::{TaskStore, TaskVersion};
 use crate::pagination::resolve_page_size;
 
@@ -143,7 +144,7 @@ impl TaskStore for InMemoryTaskStore {
 
     async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
         let store = self.tasks.read().await;
-        let mut tasks: Vec<Task> = store
+        let mut tasks: Vec<(ListKey, &Task)> = store
             .entries
             .values()
             .filter(|entry| {
@@ -176,41 +177,37 @@ impl TaskStore for InMemoryTaskStore {
                 }
                 true
             })
-            .map(|e| e.task.clone())
+            .map(|entry| (ListKey::of(&entry.task), &entry.task))
             .collect();
 
-        // Sort by ID for deterministic output
-        tasks.sort_by(|a, b| a.id.cmp(&b.id));
+        // Newest status timestamp first, then by id; a token resumes after
+        // the key it names, so tasks added between pages cannot shift a page.
+        // A task whose status timestamp changes moves to its new place.
+        tasks.sort_by(|a, b| a.0.cmp(&b.0));
 
-        // Apply pagination
         // Defence in depth: DefaultRequestHandler clamps before calling a
         // store, but a store reached by another route must still bound its
         // own page.
         let page_size = resolve_page_size(req.page_size);
-        let start = if let Some(ref token) = req.page_token {
-            // Simple offset-based pagination
-            token
-                .parse::<usize>()
-                .map_err(|_| A2AError::invalid_params("invalid page token"))?
-        } else {
-            0
+        let start = match ListKey::from_token(req.page_token.as_deref())? {
+            Some(after) => tasks.partition_point(|(key, _)| *key <= after),
+            None => 0,
         };
 
         let total_size = tasks.len();
-        // Make sure start is within bounds
-        let start = start.min(total_size);
         let end = start.saturating_add(page_size).min(total_size);
-        let page = tasks[start..end].to_vec();
+        let page = &tasks[start..end];
 
         let next_page_token = if end < total_size {
-            Some(end.to_string())
+            page.last().map(|(key, _)| key.to_token())
         } else {
             None
         };
 
         let page = page
-            .into_iter()
-            .map(|mut task| {
+            .iter()
+            .map(|(_, task)| {
+                let mut task = (*task).clone();
                 apply_history_length(&mut task, req.history_length);
                 task
             })
@@ -530,7 +527,7 @@ mod tests {
                 .iter()
                 .map(|task| task.id.as_str())
                 .collect::<Vec<_>>(),
-            ["at-cutoff", "recent"]
+            ["recent", "at-cutoff"]
         );
     }
 
@@ -709,6 +706,15 @@ mod tests {
         let result = store.list(&req).await;
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().code, error_code::INVALID_PARAMS);
+
+        // An offset token from before keyset paging is not a cursor.
+        let result = store
+            .list(&ListTasksRequest {
+                page_token: Some("1".into()),
+                ..req
+            })
+            .await;
+        assert_eq!(result.unwrap_err().code, error_code::INVALID_PARAMS);
     }
 
     #[tokio::test]
@@ -725,7 +731,8 @@ mod tests {
             context_id: None,
             status: None,
             page_size: None,
-            page_token: Some("999".to_string()),
+            // Past every task: no timestamp sorts last, and "zz" after "t2".
+            page_token: Some(ListKey::of(&make_task("zz", "c1", TaskState::Submitted)).to_token()),
             history_length: None,
             status_timestamp_after: None,
             include_artifacts: None,
@@ -739,5 +746,97 @@ mod tests {
             "must not hand back another token"
         );
         assert_eq!(resp.total_size, 3);
+    }
+
+    fn stamped(id: &str, seconds: i64) -> Task {
+        let mut task = make_task(id, "c1", TaskState::Working);
+        task.status.timestamp = chrono::DateTime::from_timestamp(1_700_000_000 + seconds, 0);
+        task
+    }
+
+    fn list_request(page_size: Option<i32>, page_token: Option<String>) -> ListTasksRequest {
+        ListTasksRequest {
+            context_id: None,
+            status: None,
+            page_size,
+            page_token,
+            history_length: None,
+            status_timestamp_after: None,
+            include_artifacts: None,
+            tenant: None,
+        }
+    }
+
+    fn ids(resp: &ListTasksResponse) -> Vec<&str> {
+        resp.tasks.iter().map(|task| task.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn test_list_is_newest_status_timestamp_first() {
+        let store = InMemoryTaskStore::new();
+        for (id, seconds) in [("a", 1), ("b", 3), ("c", 2)] {
+            store.create(stamped(id, seconds)).await.unwrap();
+        }
+
+        let resp = store.list(&list_request(None, None)).await.unwrap();
+
+        assert_eq!(ids(&resp), ["b", "c", "a"]);
+    }
+
+    #[tokio::test]
+    async fn test_list_ties_break_by_id_and_missing_timestamps_sort_last() {
+        let store = InMemoryTaskStore::new();
+        store
+            .create(make_task("a-unstamped", "c1", TaskState::Working))
+            .await
+            .unwrap();
+        for id in ["c", "b"] {
+            store.create(stamped(id, 5)).await.unwrap();
+        }
+
+        let resp = store.list(&list_request(None, None)).await.unwrap();
+
+        assert_eq!(ids(&resp), ["b", "c", "a-unstamped"]);
+    }
+
+    #[tokio::test]
+    async fn test_list_pages_stay_stable_while_tasks_change() {
+        let store = InMemoryTaskStore::new();
+        for (id, seconds) in [("t-b", 4), ("t-c", 3), ("t-d", 2), ("t-e", 1)] {
+            store.create(stamped(id, seconds)).await.unwrap();
+        }
+        let first = store.list(&list_request(Some(2), None)).await.unwrap();
+        assert_eq!(ids(&first), ["t-b", "t-c"]);
+
+        // Between pages: a newer task arrives, one sorting first by id, and
+        // an already listed task is updated, which moves it to the front.
+        store.create(stamped("a-new", 10)).await.unwrap();
+        store.update(stamped("t-b", 11)).await.unwrap();
+
+        let second = store
+            .list(&list_request(Some(2), Some(first.next_page_token)))
+            .await
+            .unwrap();
+        assert_eq!(ids(&second), ["t-d", "t-e"]);
+        assert!(second.next_page_token.is_empty());
+        assert_eq!(second.total_size, 5);
+    }
+
+    #[tokio::test]
+    async fn test_list_empty_page_token_starts_over() {
+        let store = InMemoryTaskStore::new();
+        for (id, seconds) in [("a", 1), ("b", 2), ("c", 3)] {
+            store.create(stamped(id, seconds)).await.unwrap();
+        }
+
+        let first = store.list(&list_request(Some(2), None)).await.unwrap();
+        let empty = store
+            .list(&list_request(Some(2), Some(String::new())))
+            .await
+            .unwrap();
+
+        assert_eq!(ids(&empty), ["c", "b"]);
+        assert_eq!(ids(&empty), ids(&first));
+        assert_eq!(empty.next_page_token, first.next_page_token);
     }
 }

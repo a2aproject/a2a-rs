@@ -122,6 +122,7 @@ dependencies = [
  "async-trait",
  "axum",
  "axum-server",
+ "base64 0.23.1",
  "chrono",
  "futures",
  "http-body-util",
