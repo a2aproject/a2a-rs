@@ -383,7 +383,7 @@ struct ExecutionRuntime {
     executor: Arc<dyn crate::AgentExecutor>,
     task_store: Arc<dyn crate::TaskStore>,
     push_config_store: Option<Arc<dyn crate::PushConfigStore>>,
-    push_sender: Option<Arc<crate::HttpPushSender>>,
+    push_worker: Option<Arc<crate::push::PushWorker>>,
     execution_manager: Arc<ExecutionManager>,
 }
 
@@ -438,25 +438,23 @@ fn should_interrupt_non_streaming(
     }
 }
 
-async fn send_push_notifications(
+/// Hands `event` to the push worker for each of the task's webhooks, after
+/// it is persisted and published. A push problem never fails the caller.
+async fn queue_push(
     task_id: &str,
     push_config_store: Option<&dyn crate::PushConfigStore>,
-    push_sender: Option<&crate::HttpPushSender>,
+    push_worker: Option<&crate::push::PushWorker>,
     event: &StreamResponse,
-) -> Result<(), A2AError> {
-    let Some(push_config_store) = push_config_store else {
-        return Ok(());
+) {
+    let (Some(push_config_store), Some(push_worker)) = (push_config_store, push_worker) else {
+        return;
     };
-    let Some(push_sender) = push_sender else {
-        return Ok(());
-    };
-
-    let configs = push_config_store.list(task_id).await?;
-    for config in configs {
-        push_sender.send_push(&config, event.clone()).await?;
+    match push_config_store.list(task_id).await {
+        Ok(configs) => push_worker.enqueue(task_id, configs, event).await,
+        Err(error) => {
+            tracing::error!(%task_id, %error, "push configs unavailable; event not pushed")
+        }
     }
-
-    Ok(())
 }
 
 async fn save_task(task_store: &dyn crate::TaskStore, mut task: Task) -> Result<Task, A2AError> {
@@ -592,9 +590,6 @@ async fn create_task(
 /// caller polling `GetTask` or listing tasks sees it end. The status message
 /// is the sanitized error; the error itself still reaches the live
 /// subscribers. A task already terminal (canceled meanwhile) is left alone.
-///
-/// The FAILED state is pushed to the task's webhooks (§4.3.3); a failed push
-/// is dropped, as the task is already FAILED.
 async fn fail_task(
     runtime: &ExecutionRuntime,
     task: Option<Task>,
@@ -611,15 +606,7 @@ async fn fail_task(
         }),
         timestamp: Some(chrono::Utc::now()),
     };
-    let task = save_task(runtime.task_store.as_ref(), task).await.ok()?;
-    let _ = send_push_notifications(
-        &task.id,
-        runtime.push_config_store.as_deref(),
-        runtime.push_sender.as_deref(),
-        &status_update(&task),
-    )
-    .await;
-    Some(task)
+    save_task(runtime.task_store.as_ref(), task).await.ok()
 }
 
 /// The status update that delivers a task's current status: the shape a
@@ -781,18 +768,14 @@ async fn drive_execution(
                 match applied {
                     Ok(updated_task) => {
                         current_task = updated_task.clone();
-                        if let Err(error) = send_push_notifications(
+                        active.publish(Ok(&event), updated_task).await;
+                        queue_push(
                             &task_id,
                             runtime.push_config_store.as_deref(),
-                            runtime.push_sender.as_deref(),
+                            runtime.push_worker.as_deref(),
                             &event,
                         )
-                        .await
-                        {
-                            failure = Some(error);
-                            break;
-                        }
-                        active.publish(Ok(&event), updated_task).await;
+                        .await;
                         if is_terminal_event(&event) {
                             break;
                         }
@@ -816,7 +799,17 @@ async fn drive_execution(
     }
     if let Some(error) = failure {
         let failed = fail_task(&runtime, current_task, &error).await;
-        active.publish(Err(&error), failed).await;
+        active.publish(Err(&error), failed.clone()).await;
+        // §4.3.3: the webhook learns the task ended.
+        if let Some(task) = failed {
+            queue_push(
+                &task_id,
+                runtime.push_config_store.as_deref(),
+                runtime.push_worker.as_deref(),
+                &status_update(&task),
+            )
+            .await;
+        }
     }
 
     runtime.execution_manager.finish(&task_id, &active).await;
@@ -927,7 +920,7 @@ pub struct DefaultRequestHandler {
     task_store: Arc<dyn crate::TaskStore>,
     execution_manager: Arc<ExecutionManager>,
     push_config_store: Option<Arc<dyn crate::PushConfigStore>>,
-    push_sender: Option<Arc<crate::HttpPushSender>>,
+    push_worker: Option<Arc<crate::push::PushWorker>>,
     capabilities: AgentCapabilities,
     default_input_modes: Vec<String>,
     authorizer: Option<Arc<dyn RequestAuthorizer>>,
@@ -963,7 +956,7 @@ impl DefaultRequestHandler {
             task_store: Arc::new(task_store),
             execution_manager: Arc::new(ExecutionManager::default()),
             push_config_store: None,
-            push_sender: None,
+            push_worker: None,
             capabilities: AgentCapabilities::default(),
             default_input_modes: Vec::new(),
             authorizer: None,
@@ -1044,7 +1037,9 @@ impl DefaultRequestHandler {
         mut self,
         push_config_store: impl crate::PushConfigStore,
     ) -> Self {
-        self.push_sender = Some(Arc::new(crate::HttpPushSender::new(None)));
+        self.push_worker = Some(Arc::new(crate::push::PushWorker::new(
+            crate::HttpPushSender::new(None),
+        )));
         self.push_config_store = Some(Arc::new(push_config_store));
         // Only a default: an explicit `Some(false)` from `with_capabilities`
         // stands, so the result no longer depends on which builder method was
@@ -1059,9 +1054,20 @@ impl DefaultRequestHandler {
         push_sender: crate::HttpPushSender,
     ) -> Self {
         self.push_config_store = Some(Arc::new(push_config_store));
-        self.push_sender = Some(Arc::new(push_sender));
+        self.push_worker = Some(Arc::new(crate::push::PushWorker::new(push_sender)));
         self.capabilities.push_notifications.get_or_insert(true);
         self
+    }
+
+    /// Waits until every queued push notification has been attempted, or
+    /// `deadline` passes; returns whether the queues emptied in time. Call it
+    /// on graceful shutdown. Without it, queued deliveries go on in the
+    /// background for as long as the runtime runs.
+    pub async fn drain_push_notifications(&self, deadline: std::time::Duration) -> bool {
+        match &self.push_worker {
+            Some(worker) => worker.drain(deadline).await,
+            None => true,
+        }
     }
 
     pub fn with_capabilities(mut self, capabilities: AgentCapabilities) -> Self {
@@ -1138,6 +1144,23 @@ impl DefaultRequestHandler {
         self.push_config_store
             .as_deref()
             .ok_or_else(A2AError::push_notification_not_supported)
+    }
+
+    async fn queue_push(&self, task_id: &str, event: &StreamResponse) {
+        queue_push(
+            task_id,
+            self.push_config_store.as_deref(),
+            self.push_worker.as_deref(),
+            event,
+        )
+        .await;
+    }
+
+    /// A config set again, or deleted, starts with no failures counted.
+    fn reset_push_failures(&self, task_id: &str, config_id: Option<&str>) {
+        if let (Some(worker), Some(config_id)) = (&self.push_worker, config_id) {
+            worker.reset(task_id, config_id);
+        }
     }
 
     async fn load_task(&self, task_id: &str) -> Result<Task, A2AError> {
@@ -1278,7 +1301,8 @@ impl DefaultRequestHandler {
         // A continuation's task exists; a new one waits for its first event.
         let (snapshot, pending) = if stored_task.is_some() {
             if let Some(config) = push_config {
-                self.push_config_store()?.save(config).await?;
+                let saved = self.push_config_store()?.save(config).await?;
+                self.reset_push_failures(&saved.task_id, saved.id.as_deref());
             }
             (Some(task.clone()), None)
         } else {
@@ -1314,7 +1338,7 @@ impl DefaultRequestHandler {
             executor: Arc::clone(&self.executor),
             task_store: Arc::clone(&self.task_store),
             push_config_store: self.push_config_store.clone(),
-            push_sender: self.push_sender.clone(),
+            push_worker: self.push_worker.clone(),
             execution_manager: Arc::clone(&self.execution_manager),
         };
         let active_execution = active.clone();
@@ -1576,25 +1600,12 @@ impl RequestHandler for DefaultRequestHandler {
                     };
                     current_task = updated_task.clone();
 
-                    if let Err(error) = send_push_notifications(
-                        &req.id,
-                        self.push_config_store.as_deref(),
-                        self.push_sender.as_deref(),
-                        &event,
-                    )
-                    .await
-                    {
-                        // The push error belongs to this caller. Subscribers
-                        // instead receive the already-committed cancellation.
-                        finish_cancel_guard.finish(true).await;
-                        return Err(error);
-                    }
-
                     if let Some(active) = &active_execution {
                         active.publish(Ok(&event), updated_task).await;
                     } else if let Some(parked) = &mut parked {
                         parked.items.push(Ok(event.clone()));
                     }
+                    self.queue_push(&req.id, &event).await;
 
                     if is_terminal_event(&event) {
                         terminal_pushed = true;
@@ -1607,16 +1618,9 @@ impl RequestHandler for DefaultRequestHandler {
                     } else if let Some(parked) = &mut parked {
                         parked.items.push(Err(error.clone()));
                     }
-                    // CANCELED is committed: push it before the error returns,
-                    // without letting a failed push replace that error.
+                    // CANCELED is committed: push it before the error returns.
                     if let Ok(task) = self.load_task(&req.id).await {
-                        let _ = send_push_notifications(
-                            &req.id,
-                            self.push_config_store.as_deref(),
-                            self.push_sender.as_deref(),
-                            &status_update(&task),
-                        )
-                        .await;
+                        self.queue_push(&req.id, &status_update(&task)).await;
                     }
                     return Err(error);
                 }
@@ -1632,13 +1636,7 @@ impl RequestHandler for DefaultRequestHandler {
         // `begin_cancel` committed CANCELED on its own; an executor whose
         // cancel emits no terminal event leaves that update to push here.
         if !terminal_pushed {
-            send_push_notifications(
-                &req.id,
-                self.push_config_store.as_deref(),
-                self.push_sender.as_deref(),
-                &status_update(&task),
-            )
-            .await?;
+            self.queue_push(&req.id, &status_update(&task)).await;
         }
         drop(parked);
         self.execution_manager.release(&task);
@@ -1705,7 +1703,9 @@ impl RequestHandler for DefaultRequestHandler {
         req: TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         self.authorize(&ctx.service_params, Some(&req.task_id))?;
-        self.push_config_store_checked()?.save(req).await
+        let saved = self.push_config_store_checked()?.save(req).await?;
+        self.reset_push_failures(&saved.task_id, saved.id.as_deref());
+        Ok(saved)
     }
 
     async fn get_push_config(
@@ -1758,7 +1758,9 @@ impl RequestHandler for DefaultRequestHandler {
         self.authorize(&ctx.service_params, Some(&req.task_id))?;
         self.push_config_store_checked()?
             .delete(&req.task_id, &req.id)
-            .await
+            .await?;
+        self.reset_push_failures(&req.task_id, Some(&req.id));
+        Ok(())
     }
 
     async fn get_extended_agent_card(
@@ -3116,10 +3118,10 @@ mod tests {
         assert_eq!(listed.tasks[0].status.state, TaskState::Failed);
     }
 
-    /// A push the sender cannot deliver, with `fail_on_error`, fails the task
-    /// as well.
+    /// A push the sender cannot deliver leaves the task as the executor left
+    /// it: delivery is off the write path.
     #[tokio::test]
-    async fn test_failed_push_leaves_the_task_failed() {
+    async fn test_failed_push_does_not_fail_the_task() {
         let handler = DefaultRequestHandler::new(
             ScriptedExecutor(|ctx: &ExecutorContext| {
                 vec![(None, Ok(status_event(ctx, TaskState::Working, None)))]
@@ -3128,10 +3130,7 @@ mod tests {
         )
         .with_push_notifications(
             InMemoryPushConfigStore::new(),
-            crate::HttpPushSender::new(Some(crate::HttpPushSenderConfig {
-                fail_on_error: true,
-                ..Default::default()
-            })),
+            crate::HttpPushSender::new(None),
         );
         let mut request = send_request();
         request.configuration = Some(SendMessageConfiguration {
@@ -3147,7 +3146,7 @@ mod tests {
         handler
             .send_message(&CallContext::default(), request)
             .await
-            .unwrap_err();
+            .unwrap();
 
         let listed = handler
             .list_tasks(
@@ -3165,7 +3164,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(listed.tasks[0].status.state, TaskState::Failed);
+        assert_eq!(listed.tasks[0].status.state, TaskState::Working);
     }
 
     /// Cancelling a running task leaves it CANCELED: the execution the cancel
@@ -5937,13 +5936,14 @@ mod tests {
         .with_push_notifications(push_store, crate::HttpPushSender::new(None));
         let task = task_awaiting_input(&handler).await;
         let subscription = subscribe_to(&handler, &task.id).await;
-        // The artifact's push goes nowhere; CANCELED's push is refused.
+        // The artifact's push goes nowhere; CANCELED's push is refused, which
+        // the cancel does not see.
         armed.store(true, Ordering::SeqCst);
-        let error = handler
+        let canceled = handler
             .cancel_task(&CallContext::default(), cancel_request(&task.id))
             .await
-            .unwrap_err();
-        assert_eq!(error.code, error_code::INVALID_PARAMS, "{error:?}");
+            .unwrap();
+        assert_eq!(canceled.status.state, TaskState::Canceled);
         let events = collect_ended(subscription).await;
         assert!(
             matches!(
@@ -6221,6 +6221,19 @@ mod tests {
             )
             .await;
         assert!(result.is_err());
+    }
+
+    // Without a worker there is nothing to drain or reset; a config with no
+    // id has no lane to reset.
+    #[tokio::test]
+    async fn test_push_drain_and_reset_are_no_ops_without_a_lane() {
+        install_crypto_provider();
+        let handler = make_handler();
+        assert!(handler.drain_push_notifications(Duration::ZERO).await);
+        handler.reset_push_failures("t1", Some("cfg-1"));
+        let handler = make_handler_with_push_configs();
+        handler.reset_push_failures("t1", None);
+        assert!(handler.drain_push_notifications(Duration::ZERO).await);
     }
 
     #[tokio::test]
@@ -7030,6 +7043,7 @@ mod tests {
         let active = handler.execution_manager.get("t-push-race").await.unwrap();
         let mut subscriber = active.subscribe();
 
+        // The push store fails the cancel's listing; the cancel stands.
         assert!(
             handler
                 .cancel_task(
@@ -7041,7 +7055,7 @@ mod tests {
                     }
                 )
                 .await
-                .is_err()
+                .is_ok()
         );
         assert!(matches!(
             subscriber.recv().await.unwrap().result,
@@ -7153,7 +7167,7 @@ mod tests {
                 },
             )
             .await
-            .unwrap_err();
+            .unwrap();
 
         let event = timeout(Duration::from_secs(1), subscriber.recv())
             .await
@@ -7258,7 +7272,7 @@ mod tests {
                     }
                 )
                 .await
-                .is_err()
+                .is_ok()
         );
         assert!(matches!(
             timeout(Duration::from_secs(5), stream.next())
@@ -8347,7 +8361,7 @@ mod tests {
             executor: Arc::new(EchoExecutor),
             task_store: Arc::new(task_store),
             push_config_store: Some(push_config_store.clone()),
-            push_sender: None,
+            push_worker: None,
             execution_manager: Arc::new(ExecutionManager::default()),
         };
         let pending = PendingTask {

@@ -6,6 +6,8 @@
 // a sibling of this module rather than a descendant.
 pub(crate) mod sender;
 mod store;
+mod worker;
 
 pub use sender::{HttpPushSender, HttpPushSenderConfig};
 pub use store::{InMemoryPushConfigStore, PushConfigStore};
+pub(crate) use worker::PushWorker;

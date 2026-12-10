@@ -10,18 +10,20 @@ use std::time::Duration;
 /// HTTP push notification sender.
 ///
 /// Sends A2A streaming events to a push notification endpoint over HTTP POST.
+/// The handler delivers through it off the write path: a failed or slow
+/// webhook never fails or delays the task.
 pub struct HttpPushSender {
     client: reqwest::Client,
-    fail_on_error: bool,
     validate_urls: bool,
+    max_consecutive_failures: u32,
+    queue_capacity: usize,
+    max_concurrent_deliveries: usize,
 }
 
 /// Configuration for [`HttpPushSender`].
 pub struct HttpPushSenderConfig {
     /// HTTP request timeout (default: 30s).
     pub timeout: Duration,
-    /// If true, push sending errors abort execution.
-    pub fail_on_error: bool,
     /// If true (default), guard push URLs against SSRF. A string pre-check
     /// (scheme must be http/https; host must not be a loopback, private,
     /// link-local, multicast, unspecified, or cloud-metadata literal) fails
@@ -34,14 +36,24 @@ pub struct HttpPushSenderConfig {
     /// pushing to local webhooks in trusted test environments; that turns off
     /// the whole guard.
     pub validate_urls: bool,
+    /// Stop pushing to a config after this many consecutive failed
+    /// deliveries, until the config is set again or the task ends. 0 never
+    /// stops (default: 5).
+    pub max_consecutive_failures: u32,
+    /// Events queued per config before the event writer waits (default: 64).
+    pub queue_capacity: usize,
+    /// Deliveries in flight across all configs (default: 64).
+    pub max_concurrent_deliveries: usize,
 }
 
 impl Default for HttpPushSenderConfig {
     fn default() -> Self {
         HttpPushSenderConfig {
             timeout: Duration::from_secs(30),
-            fail_on_error: false,
             validate_urls: true,
+            max_consecutive_failures: 5,
+            queue_capacity: 64,
+            max_concurrent_deliveries: 64,
         }
     }
 }
@@ -73,12 +85,27 @@ impl HttpPushSender {
         let client = builder.build().expect("failed to create HTTP client");
         HttpPushSender {
             client,
-            fail_on_error: config.fail_on_error,
             validate_urls: config.validate_urls,
+            max_consecutive_failures: config.max_consecutive_failures,
+            queue_capacity: config.queue_capacity,
+            max_concurrent_deliveries: config.max_concurrent_deliveries,
         }
     }
 
-    /// Send an event to the push notification endpoint.
+    pub(crate) fn max_consecutive_failures(&self) -> u32 {
+        self.max_consecutive_failures
+    }
+
+    pub(crate) fn queue_capacity(&self) -> usize {
+        self.queue_capacity
+    }
+
+    pub(crate) fn max_concurrent_deliveries(&self) -> usize {
+        self.max_concurrent_deliveries
+    }
+
+    /// Send an event to the push notification endpoint. Any failure,
+    /// including a non-2xx answer, is an error.
     pub async fn send_push(
         &self,
         config: &TaskPushNotificationConfig,
@@ -118,10 +145,8 @@ impl HttpPushSender {
             }
         }
 
-        let body = match serde_json::to_vec(&event) {
-            Ok(b) => b,
-            Err(e) => return self.handle_error(format!("failed to serialize event: {e}")),
-        };
+        let body = serde_json::to_vec(&event)
+            .map_err(|e| A2AError::internal(format!("failed to serialize event: {e}")))?;
 
         let mut request = self
             .client
@@ -146,25 +171,17 @@ impl HttpPushSender {
             }
         }
 
-        match request.send().await {
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    return self
-                        .handle_error(format!("push endpoint returned status: {}", resp.status()));
-                }
-                Ok(())
-            }
-            Err(e) => self.handle_error(format!("failed to send push notification: {e}")),
+        let resp = request
+            .send()
+            .await
+            .map_err(|e| A2AError::internal(format!("failed to send push notification: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(A2AError::internal(format!(
+                "push endpoint returned status: {}",
+                resp.status()
+            )));
         }
-    }
-
-    fn handle_error(&self, msg: String) -> Result<(), A2AError> {
-        if self.fail_on_error {
-            Err(crate::sanitized_internal_error(&msg))
-        } else {
-            tracing::error!("{}", msg);
-            Ok(())
-        }
+        Ok(())
     }
 }
 
@@ -344,16 +361,18 @@ mod tests {
     fn test_default_config() {
         let config = HttpPushSenderConfig::default();
         assert_eq!(config.timeout, Duration::from_secs(30));
-        assert!(!config.fail_on_error);
         assert!(config.validate_urls);
+        assert_eq!(config.max_consecutive_failures, 5);
+        assert_eq!(config.queue_capacity, 64);
+        assert_eq!(config.max_concurrent_deliveries, 64);
     }
 
     #[test]
     fn test_sender_new_default() {
         install_crypto_provider();
         let sender = HttpPushSender::new(None);
-        assert!(!sender.fail_on_error);
         assert!(sender.validate_urls);
+        assert_eq!(sender.max_consecutive_failures(), 5);
     }
 
     #[test]
@@ -361,32 +380,16 @@ mod tests {
         install_crypto_provider();
         let config = HttpPushSenderConfig {
             timeout: Duration::from_secs(10),
-            fail_on_error: true,
             validate_urls: false,
+            max_consecutive_failures: 0,
+            queue_capacity: 2,
+            max_concurrent_deliveries: 3,
         };
         let sender = HttpPushSender::new(Some(config));
-        assert!(sender.fail_on_error);
         assert!(!sender.validate_urls);
-    }
-
-    #[test]
-    fn test_handle_error_fail_on_error() {
-        install_crypto_provider();
-        let sender = HttpPushSender::new(Some(HttpPushSenderConfig {
-            timeout: Duration::from_secs(5),
-            fail_on_error: true,
-            validate_urls: true,
-        }));
-        let result = sender.handle_error("test error".to_string());
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_handle_error_ignore() {
-        install_crypto_provider();
-        let sender = HttpPushSender::new(None);
-        let result = sender.handle_error("test error".to_string());
-        assert!(result.is_ok());
+        assert_eq!(sender.max_consecutive_failures(), 0);
+        assert_eq!(sender.queue_capacity(), 2);
+        assert_eq!(sender.max_concurrent_deliveries(), 3);
     }
 
     fn sample_status_update() -> StreamResponse {
@@ -403,6 +406,85 @@ mod tests {
         })
     }
 
+    /// The webhook body is the HTTP binding's JSON, which is ProtoJSON.
+    #[test]
+    fn test_push_body_is_protojson() {
+        use a2a::event::*;
+        let at = chrono::DateTime::parse_from_rfc3339("2001-02-03T04:05:06.789Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let meta: std::collections::HashMap<String, serde_json::Value> =
+            [("k".to_string(), serde_json::json!({"n": 1, "s": ["x"]}))].into();
+        let parts = vec![
+            Part::text("hi"),
+            Part::raw(vec![0, 1, 2, 255]),
+            Part {
+                filename: Some("f.txt".into()),
+                media_type: Some("text/plain".into()),
+                metadata: Some(meta.clone()),
+                ..Part::url("https://example.com/f.txt")
+            },
+            Part::data(serde_json::json!({"a": [1, 2.5, null, true]})),
+        ];
+        let message = Message {
+            task_id: Some("t1".into()),
+            context_id: Some("c1".into()),
+            metadata: Some(meta.clone()),
+            ..Message::new(Role::Agent, parts.clone())
+        };
+        let status = TaskStatus {
+            state: TaskState::InputRequired,
+            message: Some(message.clone()),
+            timestamp: Some(at),
+        };
+        let artifact = Artifact {
+            artifact_id: "a1".into(),
+            name: Some("n".into()),
+            description: Some("d".into()),
+            parts,
+            metadata: Some(meta.clone()),
+            extensions: Some(vec!["urn:x".into()]),
+        };
+        let events = [
+            StreamResponse::Task(Task {
+                id: "t1".into(),
+                context_id: "c1".into(),
+                status: status.clone(),
+                artifacts: Some(vec![artifact.clone()]),
+                history: Some(vec![message.clone()]),
+                metadata: Some(meta.clone()),
+            }),
+            StreamResponse::Message(message),
+            StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+                task_id: "t1".into(),
+                context_id: "c1".into(),
+                status,
+                metadata: Some(meta.clone()),
+            }),
+            StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
+                task_id: "t1".into(),
+                context_id: "c1".into(),
+                artifact,
+                append: Some(true),
+                last_chunk: Some(false),
+                metadata: Some(meta),
+            }),
+        ];
+        // The text differs only where ProtoJSON allows it: integral Struct
+        // numbers (1, not 1.0) and explicit false flags. A receiver decoding
+        // the body as ProtoJSON reads the same message.
+        use a2a_pb::protojson_conv::{from_value, to_value};
+        for event in events {
+            let body = serde_json::to_value(&event).unwrap();
+            let decoded: StreamResponse = from_value(body).unwrap();
+            assert_eq!(
+                to_value(&decoded).unwrap(),
+                to_value(&event).unwrap(),
+                "{event:?}"
+            );
+        }
+    }
+
     fn sample_config(url: &str) -> TaskPushNotificationConfig {
         TaskPushNotificationConfig {
             task_id: String::new(),
@@ -415,37 +497,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_push_connection_refused_no_fail() {
+    async fn test_send_push_connection_refused_fails() {
         install_crypto_provider();
         let sender = HttpPushSender::new(Some(HttpPushSenderConfig {
+            timeout: std::time::Duration::from_millis(100),
             validate_urls: false,
             ..Default::default()
         }));
         let config = TaskPushNotificationConfig {
-            task_id: String::new(),
-            url: "http://127.0.0.1:1/callback".to_string(),
-            id: None,
             token: Some("tok".to_string()),
             authentication: Some(AuthenticationInfo {
                 scheme: "bearer".to_string(),
                 credentials: Some("secret".to_string()),
             }),
-            tenant: None,
+            ..sample_config("http://127.0.0.1:1/callback")
         };
-        let result = sender.send_push(&config, sample_status_update()).await;
-        // Should be Ok because fail_on_error is false
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_send_push_connection_refused_fail() {
-        install_crypto_provider();
-        let sender = HttpPushSender::new(Some(HttpPushSenderConfig {
-            timeout: std::time::Duration::from_millis(100),
-            fail_on_error: true,
-            validate_urls: false,
-        }));
-        let config = sample_config("http://127.0.0.1:1/callback");
         let result = sender.send_push(&config, sample_status_update()).await;
         assert!(result.is_err());
     }
@@ -470,7 +536,7 @@ mod tests {
         };
         let result = sender.send_push(&config, sample_status_update()).await;
         // Will fail to connect but exercises basic auth header path
-        assert!(result.is_ok()); // fail_on_error=false
+        assert!(result.is_err());
     }
 
     /// Runs a webhook that records the Authorization header of each request.
@@ -500,7 +566,6 @@ mod tests {
     async fn test_send_push_sends_credentials_of_any_scheme() {
         install_crypto_provider();
         let sender = HttpPushSender::new(Some(HttpPushSenderConfig {
-            fail_on_error: true,
             validate_urls: false,
             ..Default::default()
         }));
@@ -690,12 +755,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_push_rejects_blocked_url_even_without_fail_on_error() {
+    async fn test_send_push_rejects_blocked_url() {
         install_crypto_provider();
         let sender = HttpPushSender::new(None); // validate_urls = true
         let config = sample_config("http://127.0.0.1:1/callback");
         let result = sender.send_push(&config, sample_status_update()).await;
-        // Validation errors are always returned, regardless of fail_on_error.
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().code, error_code::INVALID_PARAMS);
     }

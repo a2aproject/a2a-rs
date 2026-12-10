@@ -57,3 +57,4 @@ fuzzing = []
 [dev-dependencies]
 http-body-util = "0.1"
 rustls = { workspace = true }
+tracing-subscriber = { workspace = true }
