@@ -124,12 +124,11 @@ fn handler(
 }
 
 fn status(ctx: &ExecutorContext, state: TaskState) -> StreamResponse {
-    StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-        task_id: ctx.task_id.clone(),
-        context_id: ctx.context_id.clone(),
-        status: TaskStatus::new(state),
-        metadata: None,
-    })
+    StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+        ctx.task_id.clone(),
+        ctx.context_id.clone(),
+        TaskStatus::new(state),
+    ))
 }
 
 fn task(ctx: &ExecutorContext, state: TaskState) -> StreamResponse {
@@ -145,14 +144,14 @@ fn task(ctx: &ExecutorContext, state: TaskState) -> StreamResponse {
 }
 
 fn artifact(ctx: &ExecutorContext, id: &str, append: bool) -> StreamResponse {
-    StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-        task_id: ctx.task_id.clone(),
-        context_id: ctx.context_id.clone(),
-        artifact: Artifact::new(id, vec![Part::text("part")]),
-        append: Some(append),
-        last_chunk: None,
-        metadata: None,
-    })
+    StreamResponse::ArtifactUpdate(
+        TaskArtifactUpdateEvent::new(
+            ctx.task_id.clone(),
+            ctx.context_id.clone(),
+            Artifact::new(id, vec![Part::text("part")]),
+        )
+        .with_append(append),
+    )
 }
 
 fn answer() -> StreamResponse {

@@ -108,28 +108,28 @@ fn status(
     state: TaskState,
     message: Option<&str>,
 ) -> StreamResponse {
-    StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-        task_id: task_id.to_string(),
-        context_id: context_id.to_string(),
-        status: {
+    StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+        task_id.to_string(),
+        context_id.to_string(),
+        {
             let mut status = TaskStatus::new(state);
             status.message = message.map(|text| Message::new(Role::Agent, vec![Part::text(text)]));
             status
         },
-        metadata: None,
-    })
+    ))
 }
 
 /// One piece of the `greeting` artifact. `append` adds it to the pieces sent
 /// before; `last` marks the end of the artifact.
 fn chunk(task_id: &str, context_id: &str, text: &str, append: bool, last: bool) -> StreamResponse {
-    StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-        task_id: task_id.to_string(),
-        context_id: context_id.to_string(),
-        artifact: Artifact::new("greeting", vec![Part::text(text)]),
-        append: Some(append),
-        last_chunk: Some(last),
-        metadata: None,
-    })
+    StreamResponse::ArtifactUpdate(
+        TaskArtifactUpdateEvent::new(
+            task_id.to_string(),
+            context_id.to_string(),
+            Artifact::new("greeting", vec![Part::text(text)]),
+        )
+        .with_append(append)
+        .with_last_chunk(last),
+    )
 }
 // --8<-- [end:executor]

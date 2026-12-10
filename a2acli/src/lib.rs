@@ -1165,7 +1165,7 @@ impl TaskOutcome for StreamResponse {
             StreamResponse::StatusUpdate(event) => {
                 warn_task_outcome(&event.task_id, &event.status.state);
             }
-            StreamResponse::Message(_) | StreamResponse::ArtifactUpdate(_) => {}
+            _ => {}
         }
     }
 }
@@ -3101,6 +3101,7 @@ impl TextRender for StreamResponse {
                 }
                 out.finish()
             }
+            _ => "(an event this a2acli does not know)".to_string(),
         }
     }
 }
@@ -3269,7 +3270,7 @@ fn stream_response_state(value: &StreamResponse) -> Option<TaskState> {
     match value {
         StreamResponse::Task(task) => Some(task.status.state.clone()),
         StreamResponse::StatusUpdate(event) => Some(event.status.state.clone()),
-        StreamResponse::Message(_) | StreamResponse::ArtifactUpdate(_) => None,
+        _ => None,
     }
 }
 
@@ -3681,12 +3682,11 @@ mod tests {
                 .insert(task_id.clone(), task.clone());
 
             Ok(Box::pin(stream::iter(vec![
-                Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+                Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
                     task_id,
                     context_id,
-                    status: TaskStatus::new(TaskState::Working),
-                    metadata: None,
-                })),
+                    TaskStatus::new(TaskState::Working),
+                ))),
                 Ok(StreamResponse::Task(task)),
             ])))
         }
@@ -3780,12 +3780,11 @@ mod tests {
                 .ok_or_else(|| A2AError::task_not_found(&req.id))?;
 
             Ok(Box::pin(stream::iter(vec![
-                Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                    task_id: req.id.clone(),
-                    context_id: task.context_id.clone(),
-                    status: TaskStatus::new(TaskState::Working),
-                    metadata: None,
-                })),
+                Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                    req.id.clone(),
+                    task.context_id.clone(),
+                    TaskStatus::new(TaskState::Working),
+                ))),
                 Ok(StreamResponse::Task(task)),
             ])))
         }
@@ -4457,14 +4456,9 @@ mod tests {
     }
 
     fn artifact_chunk() -> Result<StreamResponse, A2AError> {
-        Ok(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-            task_id: "t".to_string(),
-            context_id: "c".to_string(),
-            artifact: Artifact::new("a", vec![Part::text("chunk")]),
-            append: None,
-            last_chunk: None,
-            metadata: None,
-        }))
+        Ok(StreamResponse::ArtifactUpdate(
+            TaskArtifactUpdateEvent::new("t", "c", Artifact::new("a", vec![Part::text("chunk")])),
+        ))
     }
 
     /// An error as a client raises it for a failed connection: locally, so
@@ -5434,12 +5428,11 @@ mod tests {
     /// update still has to show the artifact's parts (§10.3).
     #[test]
     fn test_stream_response_render_text_covers_update_events() {
-        let status = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "task-s".to_string(),
-            context_id: "ctx-s".to_string(),
-            status: TaskStatus::new(TaskState::AuthRequired),
-            metadata: None,
-        });
+        let status = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "task-s",
+            "ctx-s",
+            TaskStatus::new(TaskState::AuthRequired),
+        ));
 
         let text = status.render_text();
         assert!(text.contains("Task ID: task-s"), "{text}");
@@ -5451,22 +5444,18 @@ mod tests {
         );
 
         // A state that isn't interrupted gets no resume line to act on.
-        let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "task-s".to_string(),
-            context_id: "ctx-s".to_string(),
-            status: TaskStatus::new(TaskState::Working),
-            metadata: None,
-        });
+        let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "task-s",
+            "ctx-s",
+            TaskStatus::new(TaskState::Working),
+        ));
         assert!(!working.render_text().contains("Resume with"));
 
-        let artifact = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-            task_id: "task-s".to_string(),
-            context_id: "ctx-s".to_string(),
-            artifact: Artifact::new("art-9", vec![Part::text("chunk one")]),
-            append: None,
-            last_chunk: None,
-            metadata: None,
-        });
+        let artifact = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent::new(
+            "task-s",
+            "ctx-s",
+            Artifact::new("art-9", vec![Part::text("chunk one")]),
+        ));
 
         let text = artifact.render_text();
         assert!(text.contains("Task ID: task-s"), "{text}");
@@ -6094,12 +6083,11 @@ mod tests {
         StreamResponse::Task(task).warn_outcome();
 
         // A streamed status update reads the event's state.
-        StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "t-2".to_string(),
-            context_id: "c-2".to_string(),
-            status: TaskStatus::new(TaskState::AuthRequired),
-            metadata: None,
-        })
+        StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "t-2",
+            "c-2",
+            TaskStatus::new(TaskState::AuthRequired),
+        ))
         .warn_outcome();
     }
 

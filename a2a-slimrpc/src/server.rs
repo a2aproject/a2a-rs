@@ -398,12 +398,11 @@ mod tests {
             &self,
             ctx: a2a_server::executor::ExecutorContext,
         ) -> futures::stream::BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let working = StreamResponse::StatusUpdate(a2a::TaskStatusUpdateEvent {
-                task_id: ctx.task_id,
-                context_id: ctx.context_id,
-                status: a2a::TaskStatus::new(a2a::TaskState::Working),
-                metadata: None,
-            });
+            let working = StreamResponse::StatusUpdate(a2a::TaskStatusUpdateEvent::new(
+                ctx.task_id,
+                ctx.context_id,
+                a2a::TaskStatus::new(a2a::TaskState::Working),
+            ));
             Box::pin(futures::stream::once(async move { Ok(working) }))
         }
 

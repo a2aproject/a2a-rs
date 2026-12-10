@@ -47,22 +47,26 @@ impl AgentExecutor for ArtifactAgent {
                 .iter()
                 .enumerate()
                 .map(|(index, (artifact, append))| {
-                    Ok(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-                        task_id: ctx.task_id.clone(),
-                        context_id: ctx.context_id.clone(),
-                        artifact: artifact.clone(),
-                        append: *append,
-                        last_chunk: Some(index + 1 == self.updates.len()),
-                        metadata: Some([("sequence".into(), json!(index))].into()),
+                    Ok(StreamResponse::ArtifactUpdate({
+                        let mut event = TaskArtifactUpdateEvent::new(
+                            ctx.task_id.clone(),
+                            ctx.context_id.clone(),
+                            artifact.clone(),
+                        )
+                        .with_last_chunk(index + 1 == self.updates.len())
+                        .with_metadata([("sequence".into(), json!(index))].into());
+                        event.append = *append;
+                        event
                     }))
                 }),
         );
-        events.push(Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: ctx.task_id,
-            context_id: ctx.context_id,
-            status: TaskStatus::new(TaskState::Completed).with_timestamp(chrono::Utc::now()),
-            metadata: None,
-        })));
+        events.push(Ok(StreamResponse::StatusUpdate(
+            TaskStatusUpdateEvent::new(
+                ctx.task_id,
+                ctx.context_id,
+                TaskStatus::new(TaskState::Completed).with_timestamp(chrono::Utc::now()),
+            ),
+        )));
         Box::pin(stream::iter(events))
     }
 
@@ -105,13 +109,16 @@ async fn snapshot(updates: Vec<Update>, streaming: bool) -> Result<Task, A2AErro
         let expected_updates: Vec<_> = updates
             .iter()
             .enumerate()
-            .map(|(index, (artifact, append))| TaskArtifactUpdateEvent {
-                task_id: initial_task.id.clone(),
-                context_id: initial_task.context_id.clone(),
-                artifact: artifact.clone(),
-                append: *append,
-                last_chunk: Some(index + 1 == updates.len()),
-                metadata: Some([("sequence".into(), json!(index))].into()),
+            .map(|(index, (artifact, append))| {
+                let mut event = TaskArtifactUpdateEvent::new(
+                    initial_task.id.clone(),
+                    initial_task.context_id.clone(),
+                    artifact.clone(),
+                )
+                .with_last_chunk(index + 1 == updates.len())
+                .with_metadata([("sequence".into(), json!(index))].into());
+                event.append = *append;
+                event
             })
             .collect();
         assert_eq!(

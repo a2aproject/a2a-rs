@@ -2211,12 +2211,11 @@ mod tests {
         ctx: ExecutorContext,
         state: TaskState,
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-        let update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: ctx.task_id,
-            context_id: ctx.context_id,
-            status: TaskStatus::new(state),
-            metadata: None,
-        });
+        let update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            ctx.task_id,
+            ctx.context_id,
+            TaskStatus::new(state),
+        ));
         Box::pin(futures::stream::once(async move { Ok(update) }))
     }
 

@@ -114,27 +114,26 @@ pub fn behavior_for(ctx: &ExecutorContext) -> Option<String> {
 }
 
 fn status(ctx: &ExecutorContext, state: TaskState, text: Option<&str>) -> StreamResponse {
-    StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-        task_id: ctx.task_id.clone(),
-        context_id: ctx.context_id.clone(),
-        status: {
+    StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+        ctx.task_id.clone(),
+        ctx.context_id.clone(),
+        {
             let mut status = TaskStatus::new(state);
             status.message = text.map(|t| Message::new(Role::Agent, vec![Part::text(t)]));
             status
         },
-        metadata: None,
-    })
+    ))
 }
 
 fn artifact(ctx: &ExecutorContext, name: &str, parts: Vec<Part>) -> StreamResponse {
-    StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-        task_id: ctx.task_id.clone(),
-        context_id: ctx.context_id.clone(),
-        artifact: Artifact::new(new_artifact_id(), parts).with_name(name.to_string()),
-        append: None,
-        last_chunk: Some(true),
-        metadata: None,
-    })
+    StreamResponse::ArtifactUpdate(
+        TaskArtifactUpdateEvent::new(
+            ctx.task_id.clone(),
+            ctx.context_id.clone(),
+            Artifact::new(new_artifact_id(), parts).with_name(name.to_string()),
+        )
+        .with_last_chunk(true),
+    )
 }
 
 /// The artifact shape a `tck-artifact-*` behaviour names, or `None` if the
@@ -239,14 +238,7 @@ pub fn run(
                 let chunks = ["chunk one ", "chunk two ", "chunk three"];
                 for (index, chunk) in chunks.iter().enumerate() {
                     let first = index == 0;
-                    yield StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-                        task_id: ctx.task_id.clone(),
-                        context_id: ctx.context_id.clone(),
-                        artifact: { let mut artifact = Artifact::new(artifact_id.clone(), vec![Part::text(*chunk)]); artifact.name = first.then(|| "chunked".to_string()); artifact },
-                        append: (!first).then_some(true),
-                        last_chunk: (index == chunks.len() - 1).then_some(true),
-                        metadata: None,
-                    });
+                    yield StreamResponse::ArtifactUpdate({ let mut event = TaskArtifactUpdateEvent::new(ctx.task_id.clone(), ctx.context_id.clone(), { let mut artifact = Artifact::new(artifact_id.clone(), vec![Part::text(*chunk)]); artifact.name = first.then(|| "chunked".to_string()); artifact }); event.append = (!first).then_some(true); event.last_chunk = (index == chunks.len() - 1).then_some(true); event });
                 }
                 yield status(&ctx, TaskState::Completed, Some("tck-stream-chunked ok"));
             }

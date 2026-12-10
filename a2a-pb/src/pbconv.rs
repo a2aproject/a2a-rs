@@ -844,17 +844,19 @@ pub fn to_proto_task_status_update_event(
 pub fn from_proto_task_status_update_event(
     e: &proto::TaskStatusUpdateEvent,
 ) -> Result<TaskStatusUpdateEvent, FieldViolation> {
-    Ok(TaskStatusUpdateEvent {
-        task_id: e.task_id.clone(),
-        context_id: e.context_id.clone(),
-        status: e
-            .status
-            .as_ref()
-            .map(from_proto_task_status)
-            .transpose()
-            .map_err(|v| within("status", v))?
-            .unwrap_or(TaskStatus::new(TaskState::Unspecified)),
-        metadata: opt_metadata_from_proto(&e.metadata),
+    Ok({
+        let mut event = TaskStatusUpdateEvent::new(
+            e.task_id.clone(),
+            e.context_id.clone(),
+            e.status
+                .as_ref()
+                .map(from_proto_task_status)
+                .transpose()
+                .map_err(|v| within("status", v))?
+                .unwrap_or(TaskStatus::new(TaskState::Unspecified)),
+        );
+        event.metadata = opt_metadata_from_proto(&e.metadata);
+        event
     })
 }
 
@@ -874,19 +876,21 @@ pub fn to_proto_task_artifact_update_event(
 pub fn from_proto_task_artifact_update_event(
     e: &proto::TaskArtifactUpdateEvent,
 ) -> Result<TaskArtifactUpdateEvent, FieldViolation> {
-    Ok(TaskArtifactUpdateEvent {
-        task_id: e.task_id.clone(),
-        context_id: e.context_id.clone(),
-        artifact: e
-            .artifact
-            .as_ref()
-            .map(from_proto_artifact)
-            .transpose()
-            .map_err(|v| within("artifact", v))?
-            .unwrap_or(Artifact::new(String::new(), vec![])),
-        append: if e.append { Some(true) } else { None },
-        last_chunk: if e.last_chunk { Some(true) } else { None },
-        metadata: opt_metadata_from_proto(&e.metadata),
+    Ok({
+        let mut event = TaskArtifactUpdateEvent::new(
+            e.task_id.clone(),
+            e.context_id.clone(),
+            e.artifact
+                .as_ref()
+                .map(from_proto_artifact)
+                .transpose()
+                .map_err(|v| within("artifact", v))?
+                .unwrap_or(Artifact::new(String::new(), vec![])),
+        );
+        event.append = if e.append { Some(true) } else { None };
+        event.last_chunk = if e.last_chunk { Some(true) } else { None };
+        event.metadata = opt_metadata_from_proto(&e.metadata);
+        event
     })
 }
 
@@ -902,6 +906,8 @@ pub fn to_proto_stream_response(r: &StreamResponse) -> proto::StreamResponse {
         StreamResponse::ArtifactUpdate(a) => Some(proto::stream_response::Payload::ArtifactUpdate(
             to_proto_task_artifact_update_event(a),
         )),
+        // An event added after this conversion has no proto form yet.
+        _ => None,
     };
     proto::StreamResponse { payload }
 }
@@ -1498,12 +1504,11 @@ mod tests {
 
     #[test]
     fn test_stream_response_roundtrip() {
-        let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "t1".to_string(),
-            context_id: "c1".to_string(),
-            status: TaskStatus::new(TaskState::Completed),
-            metadata: None,
-        });
+        let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "t1",
+            "c1",
+            TaskStatus::new(TaskState::Completed),
+        ));
         let proto_sr = to_proto_stream_response(&sr);
         let back = from_proto_stream_response(&proto_sr).unwrap().unwrap();
         assert!(matches!(back, StreamResponse::StatusUpdate(_)));
@@ -1844,16 +1849,17 @@ mod tests {
 
     #[test]
     fn test_stream_response_artifact_update_roundtrip() {
-        let sr = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-            task_id: "t1".to_string(),
-            context_id: "c1".to_string(),
-            artifact: Artifact::new("a1", vec![Part::text("data")])
-                .with_name("file")
-                .with_extensions(vec!["ext-1".to_string()]),
-            append: Some(true),
-            last_chunk: Some(true),
-            metadata: None,
-        });
+        let sr = StreamResponse::ArtifactUpdate(
+            TaskArtifactUpdateEvent::new(
+                "t1",
+                "c1",
+                Artifact::new("a1", vec![Part::text("data")])
+                    .with_name("file")
+                    .with_extensions(vec!["ext-1".to_string()]),
+            )
+            .with_append(true)
+            .with_last_chunk(true),
+        );
         let proto = to_proto_stream_response(&sr);
         let back = from_proto_stream_response(&proto).unwrap().unwrap();
         assert!(matches!(back, StreamResponse::ArtifactUpdate(_)));

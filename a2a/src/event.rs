@@ -12,6 +12,7 @@ use crate::types::*;
 // ---------------------------------------------------------------------------
 
 /// A streaming event. Uses field-presence serialization for wire compatibility.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub enum StreamResponse {
@@ -65,6 +66,7 @@ impl<'de> Deserialize<'de> for StreamResponse {
 // ---------------------------------------------------------------------------
 
 /// Event: a task's status has changed.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -78,11 +80,34 @@ pub struct TaskStatusUpdateEvent {
     pub metadata: Option<HashMap<String, Value>>,
 }
 
+impl TaskStatusUpdateEvent {
+    /// A status change of the task, without metadata.
+    pub fn new(
+        task_id: impl Into<String>,
+        context_id: impl Into<String>,
+        status: TaskStatus,
+    ) -> Self {
+        TaskStatusUpdateEvent {
+            task_id: task_id.into(),
+            context_id: context_id.into(),
+            status,
+            metadata: None,
+        }
+    }
+
+    /// Sets [`metadata`](Self::metadata).
+    pub fn with_metadata(mut self, metadata: HashMap<String, Value>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TaskArtifactUpdateEvent
 // ---------------------------------------------------------------------------
 
 /// Event: an artifact has been generated or updated.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -100,6 +125,42 @@ pub struct TaskArtifactUpdateEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "fuzzing", arbitrary(default))]
     pub metadata: Option<HashMap<String, Value>>,
+}
+
+impl TaskArtifactUpdateEvent {
+    /// A new or changed artifact of the task, as one whole chunk.
+    pub fn new(
+        task_id: impl Into<String>,
+        context_id: impl Into<String>,
+        artifact: Artifact,
+    ) -> Self {
+        TaskArtifactUpdateEvent {
+            task_id: task_id.into(),
+            context_id: context_id.into(),
+            artifact,
+            append: None,
+            last_chunk: None,
+            metadata: None,
+        }
+    }
+
+    /// Sets [`append`](Self::append).
+    pub fn with_append(mut self, append: bool) -> Self {
+        self.append = Some(append);
+        self
+    }
+
+    /// Sets [`last_chunk`](Self::last_chunk).
+    pub fn with_last_chunk(mut self, last_chunk: bool) -> Self {
+        self.last_chunk = Some(last_chunk);
+        self
+    }
+
+    /// Sets [`metadata`](Self::metadata).
+    pub fn with_metadata(mut self, metadata: HashMap<String, Value>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
 }
 
 #[cfg(test)]

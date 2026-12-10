@@ -601,12 +601,11 @@ mod tests {
                 "unexpected second request: {second_request}"
             );
 
-            let status_update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: "task-1".into(),
-                context_id: "ctx-1".into(),
-                status: TaskStatus::new(TaskState::Working),
-                metadata: None,
-            });
+            let status_update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                "task-1",
+                "ctx-1",
+                TaskStatus::new(TaskState::Working),
+            ));
             let sse_payload =
                 serde_json::to_string(&protojson_conv::to_value(&status_update).unwrap()).unwrap();
             let second_body = format!("data: {sse_payload}\n\n");

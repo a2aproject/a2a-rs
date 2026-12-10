@@ -172,6 +172,7 @@ impl FilePartSource for StreamResponse {
             StreamResponse::ArtifactUpdate(event) => {
                 saver.save_artifact(&event.artifact, event.append.unwrap_or(false))
             }
+            _ => Ok(()),
         }
     }
 }
@@ -595,16 +596,11 @@ mod tests {
         let mut saver = scratch.saver();
         let part = |body: &[u8], name: &str| vec![raw(body, Some(name), None)];
         let status_update = |message: Option<Message>| {
-            StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: "t1".to_string(),
-                context_id: "c1".to_string(),
-                status: {
-                    let mut status = a2a::TaskStatus::new(a2a::TaskState::Working);
-                    status.message = message;
-                    status
-                },
-                metadata: None,
-            })
+            StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new("t1", "c1", {
+                let mut status = a2a::TaskStatus::new(a2a::TaskState::Working);
+                status.message = message;
+                status
+            }))
         };
 
         message("m1", part(b"1", "message.txt"))
@@ -620,14 +616,11 @@ mod tests {
             .save_to(&mut saver)
             .unwrap();
         status_update(None).save_to(&mut saver).unwrap();
-        StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-            task_id: "t1".to_string(),
-            context_id: "c1".to_string(),
-            artifact: artifact("a1", Some("chunk.txt"), vec![raw(b"5", None, None)]),
-            append: None,
-            last_chunk: None,
-            metadata: None,
-        })
+        StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent::new(
+            "t1",
+            "c1",
+            artifact("a1", Some("chunk.txt"), vec![raw(b"5", None, None)]),
+        ))
         .save_to(&mut saver)
         .unwrap();
 

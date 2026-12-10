@@ -317,12 +317,11 @@ mod tests {
             self.record(methods::SEND_STREAMING_MESSAGE, params);
             Ok(Box::pin(stream::once(async {
                 Ok(StreamResponse::StatusUpdate(
-                    a2a::event::TaskStatusUpdateEvent {
-                        task_id: "t1".into(),
-                        context_id: "c1".into(),
-                        status: TaskStatus::new(TaskState::Working),
-                        metadata: None,
-                    },
+                    a2a::event::TaskStatusUpdateEvent::new(
+                        "t1",
+                        "c1",
+                        TaskStatus::new(TaskState::Working),
+                    ),
                 ))
             })))
         }

@@ -941,12 +941,8 @@ mod tests {
     #[tokio::test]
     async fn test_parse_sse_stream_jsonrpc_envelope() {
         // Build a JSON-RPC response wrapping a StreamResponse (StatusUpdate)
-        let status_update = TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(TaskState::Working),
-            metadata: None,
-        };
+        let status_update =
+            TaskStatusUpdateEvent::new("t1", "c1", TaskStatus::new(TaskState::Working));
         let sr = StreamResponse::StatusUpdate(status_update);
         let result_val = protojson_conv::to_value(&sr).unwrap();
         let rpc_resp = JsonRpcResponse::success(JsonRpcId::Number(1), result_val);
@@ -997,12 +993,11 @@ mod tests {
 
     #[tokio::test]
     async fn multiline_rest_sse_event_preserves_status_update() {
-        let event = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "task-1".into(),
-            context_id: "context-1".into(),
-            status: TaskStatus::new(TaskState::Working),
-            metadata: None,
-        });
+        let event = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "task-1",
+            "context-1",
+            TaskStatus::new(TaskState::Working),
+        ));
         let data =
             serde_json::to_string_pretty(&protojson_conv::to_value(&event).unwrap()).unwrap();
         let sse = data
@@ -1025,12 +1020,8 @@ mod tests {
     #[tokio::test]
     async fn test_parse_sse_stream_direct_stream_response() {
         // When the data is not a valid JSON-RPC envelope, try parsing directly as StreamResponse
-        let status_update = TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(TaskState::Completed),
-            metadata: None,
-        };
+        let status_update =
+            TaskStatusUpdateEvent::new("t1", "c1", TaskStatus::new(TaskState::Completed));
         let sr = StreamResponse::StatusUpdate(status_update);
         let data = serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap();
         let sse_text = format!("data: {}\n\n", data);
@@ -1043,12 +1034,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_sse_stream_rest_ok() {
-        let status_update = TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(TaskState::Working),
-            metadata: None,
-        };
+        let status_update =
+            TaskStatusUpdateEvent::new("t1", "c1", TaskStatus::new(TaskState::Working));
         let sr = StreamResponse::StatusUpdate(status_update);
         let data = serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap();
         let sse_text = format!("data: {}\n\n", data);
@@ -1090,12 +1077,11 @@ mod tests {
     #[tokio::test]
     async fn test_parse_sse_stream_empty_data_lines_skipped() {
         // Event with no data: lines should be skipped
-        let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(TaskState::Completed),
-            metadata: None,
-        });
+        let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "t1",
+            "c1",
+            TaskStatus::new(TaskState::Completed),
+        ));
         let data = serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap();
         // First event has no data, second has data
         let sse_text = format!("event: ping\n\ndata: {}\n\n", data);
@@ -1109,12 +1095,11 @@ mod tests {
     #[tokio::test]
     async fn test_parse_sse_stream_chunked_delivery() {
         // Data arrives split across multiple chunks
-        let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(TaskState::Completed),
-            metadata: None,
-        });
+        let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "t1",
+            "c1",
+            TaskStatus::new(TaskState::Completed),
+        ));
         let data = serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap();
         let full = format!("data: {}\n\n", data);
         let mid = full.len() / 2;
@@ -1130,12 +1115,11 @@ mod tests {
     #[tokio::test]
     async fn test_parse_sse_stream_data_no_space() {
         // data:VALUE (no space after colon) is valid SSE
-        let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(TaskState::Completed),
-            metadata: None,
-        });
+        let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "t1",
+            "c1",
+            TaskStatus::new(TaskState::Completed),
+        ));
         let data = serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap();
         let sse_text = format!("data:{}\n\n", data);
 
@@ -1148,12 +1132,11 @@ mod tests {
     #[tokio::test]
     async fn test_parse_sse_stream_multiple_events_separate_chunks() {
         let make_sr = |state| {
-            StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: "t1".into(),
-                context_id: "c1".into(),
-                status: TaskStatus::new(state),
-                metadata: None,
-            })
+            StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                "t1",
+                "c1",
+                TaskStatus::new(state),
+            ))
         };
         let sr1 =
             serde_json::to_string(&protojson_conv::to_value(&make_sr(TaskState::Working)).unwrap())
@@ -1178,12 +1161,11 @@ mod tests {
     #[tokio::test]
     async fn test_parse_sse_stream_multiple_events_single_chunk() {
         let make_status = |state| {
-            StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: "t1".into(),
-                context_id: "c1".into(),
-                status: TaskStatus::new(state),
-                metadata: None,
-            })
+            StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                "t1",
+                "c1",
+                TaskStatus::new(state),
+            ))
         };
         let rpc_payload = |sr: StreamResponse, id: i64| -> String {
             let result = protojson_conv::to_value(&sr).unwrap();
@@ -1214,12 +1196,11 @@ mod tests {
     #[tokio::test]
     async fn test_parse_sse_stream_rest_multiple_events_single_chunk() {
         let make_status = |state| {
-            StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: "t1".into(),
-                context_id: "c1".into(),
-                status: TaskStatus::new(state),
-                metadata: None,
-            })
+            StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                "t1",
+                "c1",
+                TaskStatus::new(state),
+            ))
         };
         let encode = |sr: StreamResponse| -> String {
             serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap()
@@ -1252,12 +1233,11 @@ mod tests {
         let message = Message::new(Role::Agent, vec![Part::text("中")])
             .with_message_id("m-1")
             .with_task_id("t1");
-        let status_update = TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(TaskState::Working).with_message(message),
-            metadata: None,
-        };
+        let status_update = TaskStatusUpdateEvent::new(
+            "t1",
+            "c1",
+            TaskStatus::new(TaskState::Working).with_message(message),
+        );
         let sr = StreamResponse::StatusUpdate(status_update);
         let result = protojson_conv::to_value(&sr).unwrap();
         let rpc_resp = JsonRpcResponse::success(JsonRpcId::Number(1), result);
@@ -1415,12 +1395,11 @@ mod tests {
     /// This test exercises the `\r\n\r\n` variant.
     #[tokio::test]
     async fn test_parse_sse_stream_crlf_line_endings() {
-        let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(TaskState::Working),
-            metadata: None,
-        });
+        let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "t1",
+            "c1",
+            TaskStatus::new(TaskState::Working),
+        ));
         let data = serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap();
         // Use \r\n\r\n instead of \n\n
         let sse_text = format!("data: {}\r\n\r\n", data);
@@ -1435,12 +1414,11 @@ mod tests {
     /// `\r\r` is also a valid SSE event separator per the spec.
     #[tokio::test]
     async fn test_parse_sse_stream_cr_line_endings() {
-        let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(TaskState::Completed),
-            metadata: None,
-        });
+        let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "t1",
+            "c1",
+            TaskStatus::new(TaskState::Completed),
+        ));
         let data = serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap();
         let sse_text = format!("data: {}\r\r", data);
 
@@ -1583,12 +1561,11 @@ mod tests {
         // A `text/event-stream` response is still handed to the SSE parser,
         // end to end through the real HTTP call, not just via the parser's
         // own unit tests.
-        let status_update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "task-1".into(),
-            context_id: "ctx-1".into(),
-            status: TaskStatus::new(TaskState::Working),
-            metadata: None,
-        });
+        let status_update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "task-1",
+            "ctx-1",
+            TaskStatus::new(TaskState::Working),
+        ));
         let rpc_resp = JsonRpcResponse::success(
             JsonRpcId::Number(1),
             protojson_conv::to_value(&status_update).unwrap(),
@@ -2168,12 +2145,11 @@ mod tests {
 
     /// A status update and a completed task as ProtoJSON, for the skip tests.
     fn known_stream_events() -> (Value, Value) {
-        let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(TaskState::Working),
-            metadata: None,
-        });
+        let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "t1",
+            "c1",
+            TaskStatus::new(TaskState::Working),
+        ));
         let completed =
             StreamResponse::Task(Task::new("t1", "c1", TaskStatus::new(TaskState::Completed)));
         (

@@ -312,12 +312,10 @@ mod tests {
     }
 
     fn event(seq: u64, state: TaskState) -> StreamResponse {
-        StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(state),
-            metadata: Some([("seq".to_string(), serde_json::json!(seq))].into()),
-        })
+        StreamResponse::StatusUpdate(
+            TaskStatusUpdateEvent::new("t1", "c1", TaskStatus::new(state))
+                .with_metadata([("seq".to_string(), serde_json::json!(seq))].into()),
+        )
     }
 
     fn seq(event: &StreamResponse) -> u64 {

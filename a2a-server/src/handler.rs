@@ -407,7 +407,7 @@ fn task_id_for_event(event: &StreamResponse) -> Option<&str> {
         StreamResponse::Task(task) => Some(&task.id),
         StreamResponse::StatusUpdate(update) => Some(&update.task_id),
         StreamResponse::ArtifactUpdate(update) => Some(&update.task_id),
-        StreamResponse::Message(_) => None,
+        _ => None,
     }
 }
 
@@ -486,15 +486,15 @@ fn backfill_status_timestamp(event: &mut StreamResponse) {
     let status = match event {
         StreamResponse::Task(task) => &mut task.status,
         StreamResponse::StatusUpdate(update) => &mut update.status,
-        StreamResponse::ArtifactUpdate(_) | StreamResponse::Message(_) => return,
+        _ => return,
     };
     if status.timestamp.is_none() {
         status.timestamp = Some(chrono::Utc::now());
     }
 }
 
-/// Applies a status or artifact update to `task` in memory. A Task or a
-/// Message leaves it as it is.
+/// Applies a status or artifact update to `task` in memory. Any other event
+/// leaves it as it is.
 fn merge_event(task: &mut Task, event: &StreamResponse) -> Result<(), A2AError> {
     match event {
         StreamResponse::StatusUpdate(update) => task.status = update.status.clone(),
@@ -518,7 +518,7 @@ fn merge_event(task: &mut Task, event: &StreamResponse) -> Result<(), A2AError> 
                 artifacts.push(update.artifact.clone());
             }
         }
-        StreamResponse::Task(_) | StreamResponse::Message(_) => {}
+        _ => {}
     }
     Ok(())
 }
@@ -530,9 +530,10 @@ async fn apply_event_to_task(
 ) -> Result<Option<Task>, A2AError> {
     let task_id = match event {
         StreamResponse::Task(task) => return save_task(task_store, task.clone()).await.map(Some),
-        StreamResponse::Message(_) => return Ok(current_task),
         StreamResponse::StatusUpdate(update) => &update.task_id,
         StreamResponse::ArtifactUpdate(update) => &update.task_id,
+        // A Message, or an event the handler does not know, leaves the task as it is.
+        _ => return Ok(current_task),
     };
     let mut task = match current_task {
         Some(task) => task,
@@ -612,12 +613,11 @@ async fn fail_task(
 /// transition the handler commits itself (FAILED on an execution error,
 /// CANCELED on `begin_cancel`) is pushed in, like one the executor emits.
 fn status_update(task: &Task) -> StreamResponse {
-    StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-        task_id: task.id.clone(),
-        context_id: task.context_id.clone(),
-        status: task.status.clone(),
-        metadata: None,
-    })
+    StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+        task.id.clone(),
+        task.context_id.clone(),
+        task.status.clone(),
+    ))
 }
 
 /// A subscription released by a cancel between turns before its stream began:
@@ -1405,7 +1405,8 @@ impl RequestHandler for DefaultRequestHandler {
                 Ok(SendMessageResponse::Task(task))
             }
             Some(StreamResponse::Message(message)) => Ok(SendMessageResponse::Message(message)),
-            None => {
+            // No event, or one the handler does not know: answer with the stored task.
+            _ => {
                 let mut task = self.load_task(&task_id).await?;
                 apply_history_length(&mut task, history_length);
                 Ok(SendMessageResponse::Task(task))
@@ -1874,12 +1875,11 @@ mod tests {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus::new(TaskState::Working),
-                metadata: None,
-            });
+            let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                TaskStatus::new(TaskState::Working),
+            ));
             let completed = StreamResponse::Task({
                 let mut task = Task::new(ctx.task_id.clone(), ctx.context_id.clone(), {
                     let mut status = TaskStatus::new(TaskState::Completed);
@@ -2002,16 +2002,15 @@ mod tests {
         state: TaskState,
         message: Option<Message>,
     ) -> StreamResponse {
-        StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: ctx.task_id.clone(),
-            context_id: ctx.context_id.clone(),
-            status: {
+        StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            ctx.task_id.clone(),
+            ctx.context_id.clone(),
+            {
                 let mut status = TaskStatus::new(state);
                 status.message = message;
                 status
             },
-            metadata: None,
-        })
+        ))
     }
 
     /// Mirrors itk's own `tck-multi-turn` ACTS behavior: only ever emits a
@@ -2035,12 +2034,11 @@ mod tests {
             } else {
                 TaskState::InputRequired
             };
-            let update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus::new(state),
-                metadata: None,
-            });
+            let update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                TaskStatus::new(state),
+            ));
             Box::pin(stream::once(async move { Ok(update) }))
         }
 
@@ -2225,12 +2223,11 @@ mod tests {
                 Some(TaskState::InputRequired) => TaskState::Completed,
                 _ => TaskState::InputRequired,
             };
-            let update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: ctx.task_id,
-                context_id: ctx.context_id,
-                status: TaskStatus::new(state),
-                metadata: None,
-            });
+            let update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                ctx.task_id,
+                ctx.context_id,
+                TaskStatus::new(state),
+            ));
             Box::pin(stream::once(async move { Ok(update) }))
         }
 
@@ -2240,22 +2237,19 @@ mod tests {
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
             let event = match self.cancel {
                 Cancel::Fails => Err(A2AError::internal("cancel failed")),
-                Cancel::SendsAnInapplicableEvent => {
-                    Ok(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-                        task_id: ctx.task_id,
-                        context_id: ctx.context_id,
-                        artifact: Artifact::new("missing", vec![Part::text("tail")]),
-                        append: Some(true),
-                        last_chunk: None,
-                        metadata: None,
-                    }))
-                }
-                Cancel::Cancels => Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                    task_id: ctx.task_id,
-                    context_id: ctx.context_id,
-                    status: TaskStatus::new(TaskState::Canceled),
-                    metadata: None,
-                })),
+                Cancel::SendsAnInapplicableEvent => Ok(StreamResponse::ArtifactUpdate(
+                    TaskArtifactUpdateEvent::new(
+                        ctx.task_id,
+                        ctx.context_id,
+                        Artifact::new("missing", vec![Part::text("tail")]),
+                    )
+                    .with_append(true),
+                )),
+                Cancel::Cancels => Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                    ctx.task_id,
+                    ctx.context_id,
+                    TaskStatus::new(TaskState::Canceled),
+                ))),
             };
             Box::pin(stream::once(async move { event }))
         }
@@ -2630,14 +2624,11 @@ mod tests {
     /// backfill must leave them alone rather than panic on the missing arm.
     #[test]
     fn test_backfill_status_timestamp_ignores_events_without_a_status() {
-        let mut artifact_update = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            artifact: Artifact::new("a1", vec![Part::text("payload")]),
-            append: None,
-            last_chunk: None,
-            metadata: None,
-        });
+        let mut artifact_update = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent::new(
+            "t1",
+            "c1",
+            Artifact::new("a1", vec![Part::text("payload")]),
+        ));
         let before = artifact_update.clone();
         backfill_status_timestamp(&mut artifact_update);
         assert_eq!(artifact_update, before);
@@ -2666,12 +2657,11 @@ mod tests {
         let updated = apply_event_to_task(
             &store,
             None,
-            &StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: "t-backfill".into(),
-                context_id: "ctx".into(),
-                status: TaskStatus::new(TaskState::Working),
-                metadata: None,
-            }),
+            &StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                "t-backfill",
+                "ctx",
+                TaskStatus::new(TaskState::Working),
+            )),
         )
         .await
         .unwrap()
@@ -2705,12 +2695,11 @@ mod tests {
         let updated = apply_event_to_task(
             &store,
             None,
-            &StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: "t-preserve".into(),
-                context_id: "ctx".into(),
-                status: TaskStatus::new(TaskState::Working).with_timestamp(supplied),
-                metadata: None,
-            }),
+            &StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                "t-preserve",
+                "ctx",
+                TaskStatus::new(TaskState::Working).with_timestamp(supplied),
+            )),
         )
         .await
         .unwrap()
@@ -2923,14 +2912,14 @@ mod tests {
         let handler = DefaultRequestHandler::new(
             ScriptedExecutor(|ctx: &ExecutorContext| {
                 let working = status_event(ctx, TaskState::Working, None);
-                let append = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-                    task_id: ctx.task_id.clone(),
-                    context_id: ctx.context_id.clone(),
-                    artifact: Artifact::new("unknown", vec![Part::text("more")]),
-                    append: Some(true),
-                    last_chunk: None,
-                    metadata: None,
-                });
+                let append = StreamResponse::ArtifactUpdate(
+                    TaskArtifactUpdateEvent::new(
+                        ctx.task_id.clone(),
+                        ctx.context_id.clone(),
+                        Artifact::new("unknown", vec![Part::text("more")]),
+                    )
+                    .with_append(true),
+                );
                 vec![(None, Ok(working)), (None, Ok(append))]
             }),
             InMemoryTaskStore::new(),
@@ -3710,13 +3699,14 @@ mod tests {
     }
 
     fn artifact_event(ctx: &ExecutorContext, text: &str, append: Option<bool>) -> StreamResponse {
-        StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-            task_id: ctx.task_id.clone(),
-            context_id: ctx.context_id.clone(),
-            artifact: Artifact::new("a-1", vec![Part::text(text)]),
-            append,
-            last_chunk: None,
-            metadata: None,
+        StreamResponse::ArtifactUpdate({
+            let mut event = TaskArtifactUpdateEvent::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                Artifact::new("a-1", vec![Part::text(text)]),
+            );
+            event.append = append;
+            event
         })
     }
 
@@ -4965,20 +4955,19 @@ mod tests {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let artifact = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-                task_id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                artifact: Artifact::new("cancel-note", vec![Part::text("canceling")]),
-                append: None,
-                last_chunk: Some(true),
-                metadata: None,
-            });
-            let canceled = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: ctx.task_id,
-                context_id: ctx.context_id,
-                status: TaskStatus::new(TaskState::Canceled),
-                metadata: None,
-            });
+            let artifact = StreamResponse::ArtifactUpdate(
+                TaskArtifactUpdateEvent::new(
+                    ctx.task_id.clone(),
+                    ctx.context_id.clone(),
+                    Artifact::new("cancel-note", vec![Part::text("canceling")]),
+                )
+                .with_last_chunk(true),
+            );
+            let canceled = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                ctx.task_id,
+                ctx.context_id,
+                TaskStatus::new(TaskState::Canceled),
+            ));
             Box::pin(stream::iter([Ok(artifact), Ok(canceled)]))
         }
     }
@@ -5228,12 +5217,11 @@ mod tests {
             Box::pin(stream::once(async move {
                 started.notify_one();
                 release.notified().await;
-                Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                    task_id: ctx.task_id,
-                    context_id: ctx.context_id,
-                    status: TaskStatus::new(TaskState::Canceled),
-                    metadata: None,
-                }))
+                Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                    ctx.task_id,
+                    ctx.context_id,
+                    TaskStatus::new(TaskState::Canceled),
+                )))
             }))
         }
     }
@@ -5377,12 +5365,11 @@ mod tests {
     }
 
     fn prefix_status(ctx: &ExecutorContext, state: TaskState) -> StreamResponse {
-        StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: ctx.task_id.clone(),
-            context_id: ctx.context_id.clone(),
-            status: TaskStatus::new(state),
-            metadata: None,
-        })
+        StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            ctx.task_id.clone(),
+            ctx.context_id.clone(),
+            TaskStatus::new(state),
+        ))
     }
 
     /// Signals `started` when first polled, then never yields.
@@ -5413,14 +5400,14 @@ mod tests {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let artifact = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-                task_id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                artifact: Artifact::new("cancel-note", vec![Part::text("canceling")]),
-                append: None,
-                last_chunk: Some(true),
-                metadata: None,
-            });
+            let artifact = StreamResponse::ArtifactUpdate(
+                TaskArtifactUpdateEvent::new(
+                    ctx.task_id.clone(),
+                    ctx.context_id.clone(),
+                    Artifact::new("cancel-note", vec![Part::text("canceling")]),
+                )
+                .with_last_chunk(true),
+            );
             let tail = match &self.tail {
                 CancelTail::PendsAtOnce(started) => return notify_then_pend(started.clone()),
                 CancelTail::Cancels => {
@@ -7821,14 +7808,11 @@ mod tests {
             apply_event_to_task(
                 handler.task_store.as_ref(),
                 None,
-                &StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-                    task_id: task_id.into(),
-                    context_id: context_id.into(),
-                    artifact: Artifact::new(artifact_id, vec![Part::text("payload")]),
-                    append: None,
-                    last_chunk: None,
-                    metadata: None,
-                }),
+                &StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent::new(
+                    task_id,
+                    context_id,
+                    Artifact::new(artifact_id, vec![Part::text("payload")]),
+                )),
             )
             .await
             .unwrap();
@@ -8108,5 +8092,11 @@ mod lag_coverage_tests {
 
         // `done` is set on lag, so the stream ends rather than repeating.
         assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn test_a_message_event_names_no_task() {
+        let event = StreamResponse::Message(a2a::Message::new(a2a::Role::Agent, Vec::new()));
+        assert_eq!(task_id_for_event(&event), None);
     }
 }

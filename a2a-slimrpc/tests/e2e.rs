@@ -345,23 +345,21 @@ impl RequestHandler for TestHandler {
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         if req.message.task_id.as_deref() == Some("stream-error") {
             return Ok(Box::pin(stream::iter(vec![
-                Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                    task_id: "task-1".to_string(),
-                    context_id: "ctx-1".to_string(),
-                    status: TaskStatus::new(TaskState::Working),
-                    metadata: None,
-                })),
+                Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                    "task-1",
+                    "ctx-1",
+                    TaskStatus::new(TaskState::Working),
+                ))),
                 Err(A2AError::task_not_found("stream-error")),
             ])));
         }
 
         Ok(Box::pin(stream::iter(vec![
-            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: "task-1".to_string(),
-                context_id: "ctx-1".to_string(),
-                status: TaskStatus::new(TaskState::Working),
-                metadata: None,
-            })),
+            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                "task-1",
+                "ctx-1",
+                TaskStatus::new(TaskState::Working),
+            ))),
             Ok(StreamResponse::Task(sample_task(
                 "task-1",
                 TaskState::Completed,
@@ -409,12 +407,11 @@ impl RequestHandler for TestHandler {
             return Err(A2AError::task_not_found(&req.id));
         }
         Ok(Box::pin(stream::once(async move {
-            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: req.id,
-                context_id: "ctx-1".to_string(),
-                status: TaskStatus::new(TaskState::Working),
-                metadata: None,
-            }))
+            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                req.id,
+                "ctx-1",
+                TaskStatus::new(TaskState::Working),
+            )))
         })))
     }
 
