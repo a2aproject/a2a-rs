@@ -548,10 +548,10 @@ async fn handle_get_push_config<H: RequestHandler>(
     }): Path<PushConfigPath>,
     Extension(mut ctx): Extension<CallContext>,
 ) -> impl IntoResponse {
-    let req = GetTaskPushNotificationConfigRequest {
-        task_id: id,
-        id: config_id,
-        tenant,
+    let req = {
+        let mut request = GetTaskPushNotificationConfigRequest::new(id, config_id);
+        request.tenant = tenant;
+        request
     };
     ctx.method = methods::GET_PUSH_CONFIG.to_owned();
     match state.handler.get_push_config(&ctx, req).await {
@@ -570,11 +570,12 @@ async fn handle_list_push_configs<H: RequestHandler>(
         Ok(query) => query,
         Err(rejection) => return rest_payload_error_response(rejection.body_text()),
     };
-    let req = ListTaskPushNotificationConfigsRequest {
-        task_id: id,
-        page_size: query.page_size,
-        page_token: query.page_token,
-        tenant,
+    let req = {
+        let mut request = ListTaskPushNotificationConfigsRequest::new(id);
+        request.page_size = query.page_size;
+        request.page_token = query.page_token;
+        request.tenant = tenant;
+        request
     };
     ctx.method = methods::LIST_PUSH_CONFIGS.to_owned();
     match state.handler.list_push_configs(&ctx, req).await {
@@ -592,10 +593,10 @@ async fn handle_delete_push_config<H: RequestHandler>(
     }): Path<PushConfigPath>,
     Extension(mut ctx): Extension<CallContext>,
 ) -> impl IntoResponse {
-    let req = DeleteTaskPushNotificationConfigRequest {
-        task_id: id,
-        id: config_id,
-        tenant,
+    let req = {
+        let mut request = DeleteTaskPushNotificationConfigRequest::new(id, config_id);
+        request.tenant = tenant;
+        request
     };
     ctx.method = methods::DELETE_PUSH_CONFIG.to_owned();
     match state.handler.delete_push_config(&ctx, req).await {

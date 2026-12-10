@@ -47,17 +47,10 @@ fn sample_task(id: &str, state: TaskState) -> Task {
 }
 
 fn sample_push_config(id: &str) -> TaskPushNotificationConfig {
-    TaskPushNotificationConfig {
-        task_id: "task-1".to_string(),
-        tenant: None,
-        url: "https://example.com/callback".to_string(),
-        id: Some(id.to_string()),
-        token: Some("tok-1".to_string()),
-        authentication: Some(AuthenticationInfo {
-            scheme: "Bearer".to_string(),
-            credentials: Some("secret".to_string()),
-        }),
-    }
+    TaskPushNotificationConfig::new("task-1", "https://example.com/callback")
+        .with_id(id.to_string())
+        .with_token("tok-1")
+        .with_authentication(AuthenticationInfo::new("Bearer").with_credentials("secret"))
 }
 
 fn sample_agent_card() -> AgentCard {
@@ -180,13 +173,13 @@ impl RequestHandler for TestHandler {
         if req.id == "missing" {
             return Err(A2AError::task_not_found(&req.id));
         }
-        Ok(TaskPushNotificationConfig {
-            task_id: req.task_id,
-            tenant: req.tenant,
-            url: "https://example.com/callback".to_string(),
-            id: Some(req.id),
-            token: Some("tok-1".to_string()),
-            authentication: None,
+        Ok({
+            let mut config =
+                TaskPushNotificationConfig::new(req.task_id, "https://example.com/callback")
+                    .with_id(req.id)
+                    .with_token("tok-1");
+            config.tenant = req.tenant;
+            config
         })
     }
 
@@ -195,14 +188,13 @@ impl RequestHandler for TestHandler {
         _ctx: &CallContext,
         req: ListTaskPushNotificationConfigsRequest,
     ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
-        Ok(ListTaskPushNotificationConfigsResponse {
-            configs: vec![TaskPushNotificationConfig {
-                task_id: req.task_id,
-                tenant: req.tenant,
-                ..sample_push_config("cfg-1")
-            }],
-            next_page_token: Some("next".to_string()),
-        })
+        Ok(ListTaskPushNotificationConfigsResponse::new(vec![{
+            let mut config = sample_push_config("cfg-1");
+            config.task_id = req.task_id;
+            config.tenant = req.tenant;
+            config
+        }])
+        .with_next_page_token("next"))
     }
 
     async fn delete_push_config(
@@ -455,13 +447,11 @@ async fn rest_transport_end_to_end() {
     assert_eq!(created.task_id, "task-1");
 
     let created_missing = transport
-        .create_push_config(
-            &versioned_params(),
-            &TaskPushNotificationConfig {
-                task_id: "missing".to_string(),
-                ..sample_push_config("cfg-1")
-            },
-        )
+        .create_push_config(&versioned_params(), &{
+            let mut config = sample_push_config("cfg-1");
+            config.task_id = "missing".to_string();
+            config
+        })
         .await
         .unwrap_err();
     assert_eq!(created_missing.code, error_code::TASK_NOT_FOUND);
@@ -469,11 +459,7 @@ async fn rest_transport_end_to_end() {
     let fetched = transport
         .get_push_config(
             &versioned_params(),
-            &GetTaskPushNotificationConfigRequest {
-                task_id: "task-1".to_string(),
-                id: "cfg-1".to_string(),
-                tenant: None,
-            },
+            &GetTaskPushNotificationConfigRequest::new("task-1", "cfg-1"),
         )
         .await
         .unwrap();
@@ -482,11 +468,7 @@ async fn rest_transport_end_to_end() {
     let fetched_missing = transport
         .get_push_config(
             &versioned_params(),
-            &GetTaskPushNotificationConfigRequest {
-                task_id: "task-1".to_string(),
-                id: "missing".to_string(),
-                tenant: None,
-            },
+            &GetTaskPushNotificationConfigRequest::new("task-1", "missing"),
         )
         .await
         .unwrap_err();
@@ -495,12 +477,9 @@ async fn rest_transport_end_to_end() {
     let configs = transport
         .list_push_configs(
             &versioned_params(),
-            &ListTaskPushNotificationConfigsRequest {
-                task_id: "task-1".to_string(),
-                page_size: Some(5),
-                page_token: Some("page-1".to_string()),
-                tenant: None,
-            },
+            &ListTaskPushNotificationConfigsRequest::new("task-1")
+                .with_page_size(5)
+                .with_page_token("page-1"),
         )
         .await
         .unwrap();
@@ -509,11 +488,7 @@ async fn rest_transport_end_to_end() {
     transport
         .delete_push_config(
             &versioned_params(),
-            &DeleteTaskPushNotificationConfigRequest {
-                task_id: "task-1".to_string(),
-                id: "cfg-1".to_string(),
-                tenant: None,
-            },
+            &DeleteTaskPushNotificationConfigRequest::new("task-1", "cfg-1"),
         )
         .await
         .unwrap();
@@ -521,11 +496,7 @@ async fn rest_transport_end_to_end() {
     let delete_missing = transport
         .delete_push_config(
             &versioned_params(),
-            &DeleteTaskPushNotificationConfigRequest {
-                task_id: "task-1".to_string(),
-                id: "missing".to_string(),
-                tenant: None,
-            },
+            &DeleteTaskPushNotificationConfigRequest::new("task-1", "missing"),
         )
         .await
         .unwrap_err();
@@ -619,13 +590,11 @@ async fn jsonrpc_transport_end_to_end() {
     assert_eq!(created.task_id, "task-1");
 
     let created_missing = transport
-        .create_push_config(
-            &versioned_params(),
-            &TaskPushNotificationConfig {
-                task_id: "missing".to_string(),
-                ..sample_push_config("cfg-1")
-            },
-        )
+        .create_push_config(&versioned_params(), &{
+            let mut config = sample_push_config("cfg-1");
+            config.task_id = "missing".to_string();
+            config
+        })
         .await
         .unwrap_err();
     assert_eq!(created_missing.code, error_code::TASK_NOT_FOUND);
@@ -633,11 +602,7 @@ async fn jsonrpc_transport_end_to_end() {
     let fetched = transport
         .get_push_config(
             &versioned_params(),
-            &GetTaskPushNotificationConfigRequest {
-                task_id: "task-1".to_string(),
-                id: "cfg-1".to_string(),
-                tenant: None,
-            },
+            &GetTaskPushNotificationConfigRequest::new("task-1", "cfg-1"),
         )
         .await
         .unwrap();
@@ -646,11 +611,7 @@ async fn jsonrpc_transport_end_to_end() {
     let fetched_missing = transport
         .get_push_config(
             &versioned_params(),
-            &GetTaskPushNotificationConfigRequest {
-                task_id: "task-1".to_string(),
-                id: "missing".to_string(),
-                tenant: None,
-            },
+            &GetTaskPushNotificationConfigRequest::new("task-1", "missing"),
         )
         .await
         .unwrap_err();
@@ -659,12 +620,9 @@ async fn jsonrpc_transport_end_to_end() {
     let listed = transport
         .list_push_configs(
             &versioned_params(),
-            &ListTaskPushNotificationConfigsRequest {
-                task_id: "task-1".to_string(),
-                page_size: Some(5),
-                page_token: Some("page-1".to_string()),
-                tenant: None,
-            },
+            &ListTaskPushNotificationConfigsRequest::new("task-1")
+                .with_page_size(5)
+                .with_page_token("page-1"),
         )
         .await
         .unwrap();
@@ -673,11 +631,7 @@ async fn jsonrpc_transport_end_to_end() {
     transport
         .delete_push_config(
             &versioned_params(),
-            &DeleteTaskPushNotificationConfigRequest {
-                task_id: "task-1".to_string(),
-                id: "cfg-1".to_string(),
-                tenant: None,
-            },
+            &DeleteTaskPushNotificationConfigRequest::new("task-1", "cfg-1"),
         )
         .await
         .unwrap();
@@ -685,11 +639,7 @@ async fn jsonrpc_transport_end_to_end() {
     let delete_missing = transport
         .delete_push_config(
             &versioned_params(),
-            &DeleteTaskPushNotificationConfigRequest {
-                task_id: "task-1".to_string(),
-                id: "missing".to_string(),
-                tenant: None,
-            },
+            &DeleteTaskPushNotificationConfigRequest::new("task-1", "missing"),
         )
         .await
         .unwrap_err();
@@ -713,17 +663,12 @@ async fn rest_transport_push_delivery_end_to_end() {
     transport
         .create_push_config(
             &versioned_params(),
-            &TaskPushNotificationConfig {
-                task_id: "task-rest-push".to_string(),
-                url: webhook_url,
-                id: Some("cfg-rest".to_string()),
-                token: Some("rest-token".to_string()),
-                authentication: Some(AuthenticationInfo {
-                    scheme: "Basic".to_string(),
-                    credentials: Some("dGVzdDpzZWNyZXQ=".to_string()),
-                }),
-                tenant: None,
-            },
+            &TaskPushNotificationConfig::new("task-rest-push", webhook_url)
+                .with_id("cfg-rest")
+                .with_token("rest-token")
+                .with_authentication(
+                    AuthenticationInfo::new("Basic").with_credentials("dGVzdDpzZWNyZXQ="),
+                ),
         )
         .await
         .unwrap();
@@ -781,17 +726,12 @@ async fn jsonrpc_transport_push_delivery_end_to_end() {
     request.message.context_id = Some("ctx-rpc-push".to_string());
     request.configuration = Some(
         SendMessageConfiguration::default().with_task_push_notification_config(
-            TaskPushNotificationConfig {
-                task_id: String::new(),
-                url: webhook_url.clone(),
-                id: Some("cfg-rpc".to_string()),
-                token: Some("rpc-token".to_string()),
-                authentication: Some(AuthenticationInfo {
-                    scheme: "Bearer".to_string(),
-                    credentials: Some("rpc-secret".to_string()),
-                }),
-                tenant: None,
-            },
+            TaskPushNotificationConfig::new(String::new(), webhook_url.clone())
+                .with_id("cfg-rpc")
+                .with_token("rpc-token")
+                .with_authentication(
+                    AuthenticationInfo::new("Bearer").with_credentials("rpc-secret"),
+                ),
         ),
     );
 
@@ -804,11 +744,7 @@ async fn jsonrpc_transport_push_delivery_end_to_end() {
     let saved = transport
         .get_push_config(
             &versioned_params(),
-            &GetTaskPushNotificationConfigRequest {
-                task_id: "task-rpc-push".to_string(),
-                id: "cfg-rpc".to_string(),
-                tenant: None,
-            },
+            &GetTaskPushNotificationConfigRequest::new("task-rpc-push", "cfg-rpc"),
         )
         .await
         .unwrap();

@@ -301,14 +301,7 @@ mod tests {
     }
 
     fn config(base: &str, name: &str) -> TaskPushNotificationConfig {
-        TaskPushNotificationConfig {
-            task_id: "t1".into(),
-            url: format!("{base}/{name}"),
-            id: Some(name.into()),
-            token: None,
-            authentication: None,
-            tenant: None,
-        }
+        TaskPushNotificationConfig::new("t1", format!("{base}/{name}")).with_id(name)
     }
 
     fn event(seq: u64, state: TaskState) -> StreamResponse {

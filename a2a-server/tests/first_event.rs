@@ -196,14 +196,7 @@ fn hook_url() -> &'static str {
 }
 
 fn push_config(id: &str) -> TaskPushNotificationConfig {
-    TaskPushNotificationConfig {
-        task_id: String::new(),
-        url: hook_url().into(),
-        id: Some(id.into()),
-        token: None,
-        authentication: None,
-        tenant: None,
-    }
+    TaskPushNotificationConfig::new(String::new(), hook_url()).with_id(id)
 }
 
 fn request(mode: Mode, text: &str, task_id: Option<&str>, config: &str) -> SendMessageRequest {
@@ -252,12 +245,7 @@ async fn get_task(handler: &DefaultRequestHandler, id: &str) -> Result<Task, A2A
 }
 
 async fn push_config_ids(handler: &DefaultRequestHandler, task_id: &str) -> Vec<String> {
-    let request = ListTaskPushNotificationConfigsRequest {
-        task_id: task_id.into(),
-        page_size: None,
-        page_token: None,
-        tenant: None,
-    };
+    let request = ListTaskPushNotificationConfigsRequest::new(task_id);
     let listed = handler
         .list_push_configs(&CallContext::default(), request)
         .await

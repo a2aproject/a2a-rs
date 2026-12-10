@@ -409,14 +409,7 @@ mod tests {
     }
 
     fn fake_push_config() -> TaskPushNotificationConfig {
-        TaskPushNotificationConfig {
-            url: "https://example.test/callback".into(),
-            id: Some("cfg-1".into()),
-            task_id: "task-1".into(),
-            token: None,
-            authentication: None,
-            tenant: None,
-        }
+        TaskPushNotificationConfig::new("task-1", "https://example.test/callback").with_id("cfg-1")
     }
 
     #[async_trait]
@@ -504,10 +497,9 @@ mod tests {
             _req: &ListTaskPushNotificationConfigsRequest,
         ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
             self.record(params);
-            Ok(ListTaskPushNotificationConfigsResponse {
-                configs: vec![fake_push_config()],
-                next_page_token: None,
-            })
+            Ok(ListTaskPushNotificationConfigsResponse::new(vec![
+                fake_push_config(),
+            ]))
         }
 
         async fn delete_push_config(
@@ -637,11 +629,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_push_config_forwards_and_returns_the_transport_response() {
         let h = handler();
-        let req = GetTaskPushNotificationConfigRequest {
-            task_id: "task-1".into(),
-            id: "cfg-1".into(),
-            tenant: None,
-        };
+        let req = GetTaskPushNotificationConfigRequest::new("task-1", "cfg-1");
         let cfg = h.get_push_config(&sample_ctx(), req).await.unwrap();
         assert_eq!(cfg.id, Some("cfg-1".to_string()));
     }
@@ -649,12 +637,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_push_configs_forwards_and_returns_the_transport_response() {
         let h = handler();
-        let req = ListTaskPushNotificationConfigsRequest {
-            task_id: "task-1".into(),
-            page_size: None,
-            page_token: None,
-            tenant: None,
-        };
+        let req = ListTaskPushNotificationConfigsRequest::new("task-1");
         let resp = h.list_push_configs(&sample_ctx(), req).await.unwrap();
         assert_eq!(resp.configs.len(), 1);
     }
@@ -662,11 +645,7 @@ mod tests {
     #[tokio::test]
     async fn test_delete_push_config_forwards_and_returns_the_transport_response() {
         let h = handler();
-        let req = DeleteTaskPushNotificationConfigRequest {
-            task_id: "task-1".into(),
-            id: "cfg-1".into(),
-            tenant: None,
-        };
+        let req = DeleteTaskPushNotificationConfigRequest::new("task-1", "cfg-1");
         assert!(h.delete_push_config(&sample_ctx(), req).await.is_ok());
     }
 

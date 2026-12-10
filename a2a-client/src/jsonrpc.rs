@@ -925,17 +925,11 @@ mod tests {
     }
 
     fn sample_create_push_config_request() -> TaskPushNotificationConfig {
-        TaskPushNotificationConfig {
-            task_id: "task-1".into(),
-            url: "https://example.invalid/webhook".into(),
-            id: Some("cfg-1".into()),
-            token: Some("secret-token".into()),
-            authentication: Some(AuthenticationInfo {
-                scheme: "Bearer".into(),
-                credentials: Some("credential".into()),
-            }),
-            tenant: Some("tenant-1".into()),
-        }
+        TaskPushNotificationConfig::new("task-1", "https://example.invalid/webhook")
+            .with_id("cfg-1")
+            .with_token("secret-token")
+            .with_authentication(AuthenticationInfo::new("Bearer").with_credentials("credential"))
+            .with_tenant("tenant-1")
     }
 
     #[tokio::test]
@@ -1748,11 +1742,8 @@ mod tests {
         let result = transport
             .get_push_config(
                 &ServiceParams::new(),
-                &GetTaskPushNotificationConfigRequest {
-                    task_id: "task-1".into(),
-                    id: "cfg-1".into(),
-                    tenant: Some("tenant-1".into()),
-                },
+                &GetTaskPushNotificationConfigRequest::new("task-1", "cfg-1")
+                    .with_tenant("tenant-1"),
             )
             .await
             .unwrap();
@@ -2303,11 +2294,7 @@ mod tests {
         let (endpoint, _request_rx) = spawn_jsonrpc_server(response, ResponseId::AsProvided).await;
         let transport =
             JsonRpcTransport::new(crate::default_reqwest_client(None).unwrap(), endpoint);
-        let request = DeleteTaskPushNotificationConfigRequest {
-            task_id: "t".into(),
-            id: "cfg".into(),
-            tenant: None,
-        };
+        let request = DeleteTaskPushNotificationConfigRequest::new("t", "cfg");
         let error = transport
             .delete_push_config(&ServiceParams::new(), &request)
             .await

@@ -1015,6 +1015,7 @@ impl GetExtendedAgentCardRequest {
 // ---------------------------------------------------------------------------
 
 /// Authentication details for a push notification endpoint.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -1027,7 +1028,24 @@ pub struct AuthenticationInfo {
     pub credentials: Option<String>,
 }
 
+impl AuthenticationInfo {
+    /// Credentials for `scheme`, such as `Bearer`; set them with `with_credentials`.
+    pub fn new(scheme: impl Into<String>) -> Self {
+        AuthenticationInfo {
+            scheme: scheme.into(),
+            credentials: None,
+        }
+    }
+
+    /// Sets [`credentials`](Self::credentials).
+    pub fn with_credentials(mut self, credentials: impl Into<String>) -> Self {
+        self.credentials = Some(credentials.into());
+        self
+    }
+}
+
 /// Push notification configuration for a task.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -1055,7 +1073,46 @@ pub struct TaskPushNotificationConfig {
     pub tenant: Option<String>,
 }
 
+impl TaskPushNotificationConfig {
+    /// A webhook at `url` for the task `task_id`, with no id, token or authentication.
+    pub fn new(task_id: impl Into<String>, url: impl Into<String>) -> Self {
+        TaskPushNotificationConfig {
+            url: url.into(),
+            id: None,
+            task_id: task_id.into(),
+            token: None,
+            authentication: None,
+            tenant: None,
+        }
+    }
+
+    /// Sets [`id`](Self::id).
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Sets [`token`](Self::token).
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+
+    /// Sets [`authentication`](Self::authentication).
+    pub fn with_authentication(mut self, authentication: AuthenticationInfo) -> Self {
+        self.authentication = Some(authentication);
+        self
+    }
+
+    /// Sets [`tenant`](Self::tenant).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+}
+
 /// Request to get a specific push config.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -1067,7 +1124,25 @@ pub struct GetTaskPushNotificationConfigRequest {
     pub tenant: Option<String>,
 }
 
+impl GetTaskPushNotificationConfigRequest {
+    /// A request for the config `id` of the task `task_id`.
+    pub fn new(task_id: impl Into<String>, id: impl Into<String>) -> Self {
+        GetTaskPushNotificationConfigRequest {
+            task_id: task_id.into(),
+            id: id.into(),
+            tenant: None,
+        }
+    }
+
+    /// Sets [`tenant`](Self::tenant).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+}
+
 /// Request to list push configs for a task.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -1084,7 +1159,38 @@ pub struct ListTaskPushNotificationConfigsRequest {
     pub tenant: Option<String>,
 }
 
+impl ListTaskPushNotificationConfigsRequest {
+    /// A request for the configs of the task `task_id`.
+    pub fn new(task_id: impl Into<String>) -> Self {
+        ListTaskPushNotificationConfigsRequest {
+            task_id: task_id.into(),
+            page_size: None,
+            page_token: None,
+            tenant: None,
+        }
+    }
+
+    /// Sets [`page_size`](Self::page_size).
+    pub fn with_page_size(mut self, page_size: i32) -> Self {
+        self.page_size = Some(page_size);
+        self
+    }
+
+    /// Sets [`page_token`](Self::page_token).
+    pub fn with_page_token(mut self, page_token: impl Into<String>) -> Self {
+        self.page_token = Some(page_token.into());
+        self
+    }
+
+    /// Sets [`tenant`](Self::tenant).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+}
+
 /// Response for listing push configs.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -1096,7 +1202,24 @@ pub struct ListTaskPushNotificationConfigsResponse {
     pub next_page_token: Option<String>,
 }
 
+impl ListTaskPushNotificationConfigsResponse {
+    /// One page of configs, the last one.
+    pub fn new(configs: Vec<TaskPushNotificationConfig>) -> Self {
+        ListTaskPushNotificationConfigsResponse {
+            configs,
+            next_page_token: None,
+        }
+    }
+
+    /// Sets [`next_page_token`](Self::next_page_token).
+    pub fn with_next_page_token(mut self, next_page_token: impl Into<String>) -> Self {
+        self.next_page_token = Some(next_page_token.into());
+        self
+    }
+}
+
 /// Request to delete a push config.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -1106,6 +1229,23 @@ pub struct DeleteTaskPushNotificationConfigRequest {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+}
+
+impl DeleteTaskPushNotificationConfigRequest {
+    /// A request to delete the config `id` of the task `task_id`.
+    pub fn new(task_id: impl Into<String>, id: impl Into<String>) -> Self {
+        DeleteTaskPushNotificationConfigRequest {
+            task_id: task_id.into(),
+            id: id.into(),
+            tenant: None,
+        }
+    }
+
+    /// Sets [`tenant`](Self::tenant).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------

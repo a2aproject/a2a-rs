@@ -142,14 +142,7 @@ mod tests {
     use super::*;
 
     fn make_config(task_id: &str, url: &str) -> TaskPushNotificationConfig {
-        TaskPushNotificationConfig {
-            url: url.to_string(),
-            id: None,
-            task_id: task_id.to_string(),
-            token: None,
-            authentication: None,
-            tenant: None,
-        }
+        TaskPushNotificationConfig::new(task_id.to_string(), url.to_string())
     }
 
     #[tokio::test]

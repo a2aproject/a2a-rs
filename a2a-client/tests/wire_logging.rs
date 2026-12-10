@@ -184,11 +184,7 @@ async fn a_malformed_response_is_logged_and_reported_as_a_parse_failure() {
     let error = transport(endpoint)
         .delete_push_config(
             &ServiceParams::new(),
-            &DeleteTaskPushNotificationConfigRequest {
-                task_id: "t1".to_string(),
-                id: "c1".to_string(),
-                tenant: None,
-            },
+            &DeleteTaskPushNotificationConfigRequest::new("t1", "c1"),
         )
         .await
         .expect_err("a non-JSON body cannot deserialize");
@@ -296,11 +292,7 @@ async fn a_truncated_delete_body_is_reported_as_a_read_failure() {
     let error = transport(endpoint)
         .delete_push_config(
             &ServiceParams::new(),
-            &DeleteTaskPushNotificationConfigRequest {
-                task_id: "t1".to_string(),
-                id: "c1".to_string(),
-                tenant: None,
-            },
+            &DeleteTaskPushNotificationConfigRequest::new("t1", "c1"),
         )
         .await
         .expect_err("the body ends before Content-Length");
