@@ -207,21 +207,16 @@ fn push_config(id: &str) -> TaskPushNotificationConfig {
 }
 
 fn request(mode: Mode, text: &str, task_id: Option<&str>, config: &str) -> SendMessageRequest {
-    SendMessageRequest {
-        message: {
-            let mut message = Message::new(Role::User, vec![Part::text(text)]);
-            message.task_id = task_id.map(Into::into);
-            message
-        },
-        configuration: Some(SendMessageConfiguration {
-            accepted_output_modes: None,
-            task_push_notification_config: Some(push_config(config)),
-            history_length: None,
-            return_immediately: Some(matches!(mode, Mode::ReturnImmediately)),
-        }),
-        metadata: None,
-        tenant: None,
-    }
+    SendMessageRequest::new({
+        let mut message = Message::new(Role::User, vec![Part::text(text)]);
+        message.task_id = task_id.map(Into::into);
+        message
+    })
+    .with_configuration(
+        SendMessageConfiguration::default()
+            .with_task_push_notification_config(push_config(config))
+            .with_return_immediately(matches!(mode, Mode::ReturnImmediately)),
+    )
 }
 
 /// What a send answers, as stream items: a unary response is one item.
@@ -241,6 +236,7 @@ async fn send(
     vec![response.map(|response| match response {
         SendMessageResponse::Task(task) => StreamResponse::Task(task),
         SendMessageResponse::Message(message) => StreamResponse::Message(message),
+        other => panic!("unexpected response {other:?}"),
     })]
 }
 
@@ -251,11 +247,7 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 }
 
 async fn get_task(handler: &DefaultRequestHandler, id: &str) -> Result<Task, A2AError> {
-    let request = GetTaskRequest {
-        id: id.into(),
-        history_length: None,
-        tenant: None,
-    };
+    let request = GetTaskRequest::new(id);
     handler.get_task(&CallContext::default(), request).await
 }
 
@@ -279,16 +271,7 @@ async fn push_config_ids(handler: &DefaultRequestHandler, task_id: &str) -> Vec<
 
 /// No task, and no push config for the execution's task id.
 async fn assert_nothing_stored(handler: &DefaultRequestHandler, id: &str, case: &str) {
-    let request = ListTasksRequest {
-        context_id: None,
-        status: None,
-        page_size: None,
-        page_token: None,
-        history_length: None,
-        status_timestamp_after: None,
-        include_artifacts: None,
-        tenant: None,
-    };
+    let request = ListTasksRequest::default();
     let listed = handler
         .list_tasks(&CallContext::default(), request)
         .await
@@ -393,19 +376,12 @@ async fn a_task_not_created_yet_is_not_found() {
         assert_eq!(error.code, error_code::TASK_NOT_FOUND, "{call}");
     };
     not_found(get_task(&handler, &id).await.map(drop), "GetTask");
-    let cancel = CancelTaskRequest {
-        id: id.clone(),
-        metadata: None,
-        tenant: None,
-    };
+    let cancel = CancelTaskRequest::new(id.clone());
     not_found(
         handler.cancel_task(&ctx, cancel).await.map(drop),
         "CancelTask",
     );
-    let subscribe = SubscribeToTaskRequest {
-        id: id.clone(),
-        tenant: None,
-    };
+    let subscribe = SubscribeToTaskRequest::new(id.clone());
     let subscribed = handler.subscribe_to_task(&ctx, subscribe).await;
     not_found(subscribed.map(drop), "SubscribeToTask");
     let continued = request(Mode::Blocking, "more", Some(&id), "cfg-2");

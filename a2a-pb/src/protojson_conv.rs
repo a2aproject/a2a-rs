@@ -288,12 +288,7 @@ mod tests {
     /// proto3 default, which the generated serializer would otherwise omit.
     #[test]
     fn test_list_tasks_response_always_includes_next_page_token() {
-        let response = ListTasksResponse {
-            tasks: vec![],
-            next_page_token: String::new(),
-            page_size: 0,
-            total_size: 0,
-        };
+        let response = ListTasksResponse::new(vec![], String::new(), 0, 0);
         let json = to_value(&response).unwrap();
         assert_eq!(
             json.get("nextPageToken"),
@@ -304,12 +299,7 @@ mod tests {
     /// §5.7: every REQUIRED field of an empty page is present.
     #[test]
     fn test_empty_list_tasks_response_keeps_every_required_field() {
-        let response = ListTasksResponse {
-            tasks: vec![],
-            next_page_token: String::new(),
-            page_size: 0,
-            total_size: 0,
-        };
+        let response = ListTasksResponse::new(vec![], String::new(), 0, 0);
         assert_eq!(
             to_value(&response).unwrap(),
             serde_json::json!({"tasks": [], "nextPageToken": "", "pageSize": 0, "totalSize": 0})
@@ -348,12 +338,7 @@ mod tests {
 
     #[test]
     fn test_list_tasks_response_keeps_a_non_empty_next_page_token() {
-        let response = ListTasksResponse {
-            tasks: vec![],
-            next_page_token: "page-2".to_string(),
-            page_size: 0,
-            total_size: 0,
-        };
+        let response = ListTasksResponse::new(vec![], "page-2", 0, 0);
         let json = to_value(&response).unwrap();
         assert_eq!(
             json.get("nextPageToken"),
@@ -413,12 +398,12 @@ mod tests {
         let timestamp = "2026-09-23T02:07:57Z"
             .parse::<chrono::DateTime<chrono::Utc>>()
             .unwrap();
-        let response = ListTasksResponse {
-            tasks: vec![sample_task_with_timestamp(timestamp)],
-            next_page_token: String::new(),
-            page_size: 1,
-            total_size: 1,
-        };
+        let response = ListTasksResponse::new(
+            vec![sample_task_with_timestamp(timestamp)],
+            String::new(),
+            1,
+            1,
+        );
         let json = to_value(&response).unwrap();
         let rendered = json["tasks"][0]["status"]["timestamp"].as_str().unwrap();
         assert_eq!(rendered, "2026-09-23T02:07:57Z");
@@ -428,16 +413,8 @@ mod tests {
     /// in the proto.
     #[test]
     fn test_status_timestamp_after_uses_z_suffix() {
-        let request = ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size: None,
-            page_token: None,
-            history_length: None,
-            status_timestamp_after: Some("2026-09-23T02:07:57.5Z".parse().unwrap()),
-            include_artifacts: None,
-            tenant: None,
-        };
+        let request = ListTasksRequest::default()
+            .with_status_timestamp_after("2026-09-23T02:07:57.5Z".parse().unwrap());
         let json = to_value(&request).unwrap();
         assert_eq!(json["statusTimestampAfter"], "2026-09-23T02:07:57.500Z");
     }

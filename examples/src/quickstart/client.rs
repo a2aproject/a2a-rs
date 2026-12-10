@@ -43,6 +43,8 @@ async fn main() -> Result<(), A2AError> {
         SendMessageResponse::Message(message) => {
             println!("{}", message.text().unwrap_or_default());
         }
+        // Later protocol versions may add other kinds of answer.
+        _ => {}
     }
 
     // Send another one and print the answer as it arrives.
@@ -64,12 +66,7 @@ async fn main() -> Result<(), A2AError> {
 // --8<-- [start:helpers]
 /// A request with one text part.
 fn request(text: &str) -> SendMessageRequest {
-    SendMessageRequest {
-        message: Message::new(Role::User, vec![Part::text(text)]),
-        configuration: None,
-        metadata: None,
-        tenant: None,
-    }
+    SendMessageRequest::new(Message::new(Role::User, vec![Part::text(text)]))
 }
 
 /// The text of the task's first artifact, the pieces joined.

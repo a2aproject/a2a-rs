@@ -235,12 +235,7 @@ impl<T: Transport> SendMessageExt for A2AClient<T> {
         text: impl Into<String> + Send,
     ) -> Result<SendMessageResponse, A2AError> {
         let msg = Message::new(Role::User, vec![Part::text(text)]);
-        let req = SendMessageRequest {
-            message: msg,
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(msg);
         self.send_message(&req).await
     }
 }
@@ -350,12 +345,7 @@ mod tests {
             _req: &ListTasksRequest,
         ) -> Result<ListTasksResponse, A2AError> {
             self.record(methods::LIST_TASKS, params);
-            Ok(ListTasksResponse {
-                tasks: vec![],
-                next_page_token: String::new(),
-                page_size: 0,
-                total_size: 0,
-            })
+            Ok(ListTasksResponse::new(vec![], String::new(), 0, 0))
         }
 
         async fn cancel_task(
@@ -496,12 +486,7 @@ mod tests {
     #[tokio::test]
     async fn test_send_message() {
         let client = make_client();
-        let req = SendMessageRequest {
-            message: Message::new(Role::User, vec![Part::text("hi")]),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(Message::new(Role::User, vec![Part::text("hi")]));
         let resp = client.send_message(&req).await.unwrap();
         assert!(matches!(resp, SendMessageResponse::Task(_)));
     }
@@ -521,12 +506,7 @@ mod tests {
             }),
         ]);
 
-        let req = SendMessageRequest {
-            message: Message::new(Role::User, vec![Part::text("hi")]),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(Message::new(Role::User, vec![Part::text("hi")]));
 
         client.send_message(&req).await.unwrap();
 
@@ -560,12 +540,7 @@ mod tests {
                 events: events.clone(),
             })]);
 
-        let req = SendMessageRequest {
-            message: Message::new(Role::User, vec![Part::text("hi")]),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(Message::new(Role::User, vec![Part::text("hi")]));
 
         let err = client.send_message(&req).await.unwrap_err();
         assert_eq!(err.message, "boom");
@@ -581,12 +556,7 @@ mod tests {
     async fn test_send_streaming_message() {
         use futures::StreamExt;
         let client = make_client();
-        let req = SendMessageRequest {
-            message: Message::new(Role::User, vec![Part::text("hi")]),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(Message::new(Role::User, vec![Part::text("hi")]));
         let mut stream = client.send_streaming_message(&req).await.unwrap();
         let item = stream.next().await.unwrap().unwrap();
         assert!(matches!(item, StreamResponse::StatusUpdate(_)));
@@ -595,11 +565,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_task() {
         let client = make_client();
-        let req = GetTaskRequest {
-            id: "t1".into(),
-            history_length: None,
-            tenant: None,
-        };
+        let req = GetTaskRequest::new("t1");
         let task = client.get_task(&req).await.unwrap();
         assert_eq!(task.id, "t1");
     }
@@ -607,16 +573,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_tasks() {
         let client = make_client();
-        let req = ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size: None,
-            page_token: None,
-            history_length: None,
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        };
+        let req = ListTasksRequest::default();
         let resp = client.list_tasks(&req).await.unwrap();
         assert!(resp.tasks.is_empty());
     }
@@ -624,11 +581,7 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_task() {
         let client = make_client();
-        let req = CancelTaskRequest {
-            id: "t1".into(),
-            metadata: None,
-            tenant: None,
-        };
+        let req = CancelTaskRequest::new("t1");
         let task = client.cancel_task(&req).await.unwrap();
         assert_eq!(task.status.state, TaskState::Canceled);
     }
@@ -636,10 +589,7 @@ mod tests {
     #[tokio::test]
     async fn test_subscribe_to_task() {
         let client = make_client();
-        let req = SubscribeToTaskRequest {
-            id: "t1".into(),
-            tenant: None,
-        };
+        let req = SubscribeToTaskRequest::new("t1");
         let _stream = client.subscribe_to_task(&req).await.unwrap();
     }
 
@@ -697,7 +647,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_extended_agent_card() {
         let client = make_client();
-        let req = GetExtendedAgentCardRequest { tenant: None };
+        let req = GetExtendedAgentCardRequest::default();
         let card = client.get_extended_agent_card(&req).await.unwrap();
         assert_eq!(card.name, "Test");
     }
@@ -709,12 +659,7 @@ mod tests {
     }
 
     fn send_request() -> SendMessageRequest {
-        SendMessageRequest {
-            message: Message::new(Role::User, vec![Part::text("hi")]),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        }
+        SendMessageRequest::new(Message::new(Role::User, vec![Part::text("hi")]))
     }
 
     /// A2A §8.3.2 rule 4: the declared tenant is echoed on every request.
@@ -724,14 +669,7 @@ mod tests {
         let client = A2AClient::new(transport).with_tenant("acme");
 
         client.send_message(&send_request()).await.unwrap();
-        client
-            .get_task(&GetTaskRequest {
-                id: "t1".into(),
-                history_length: None,
-                tenant: None,
-            })
-            .await
-            .unwrap();
+        client.get_task(&GetTaskRequest::new("t1")).await.unwrap();
 
         let tenants = state.request_tenants.lock().unwrap().clone();
         assert_eq!(

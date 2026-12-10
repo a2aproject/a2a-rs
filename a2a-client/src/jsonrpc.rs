@@ -1575,10 +1575,7 @@ mod tests {
         let transport =
             JsonRpcTransport::new(crate::default_reqwest_client(None).unwrap(), endpoint);
 
-        let req = SubscribeToTaskRequest {
-            id: "task-1".into(),
-            tenant: None,
-        };
+        let req = SubscribeToTaskRequest::new("task-1");
 
         let mut stream = transport
             .subscribe_to_task(&ServiceParams::new(), &req)
@@ -1608,10 +1605,7 @@ mod tests {
         let transport =
             JsonRpcTransport::new(crate::default_reqwest_client(None).unwrap(), endpoint);
 
-        let req = SubscribeToTaskRequest {
-            id: "task-1".into(),
-            tenant: None,
-        };
+        let req = SubscribeToTaskRequest::new("task-1");
 
         let error = match transport
             .subscribe_to_task(&ServiceParams::new(), &req)
@@ -1641,10 +1635,7 @@ mod tests {
         let transport =
             JsonRpcTransport::new(crate::default_reqwest_client(None).unwrap(), endpoint);
 
-        let req = SubscribeToTaskRequest {
-            id: "task-1".into(),
-            tenant: None,
-        };
+        let req = SubscribeToTaskRequest::new("task-1");
 
         let error = match transport
             .subscribe_to_task(&ServiceParams::new(), &req)
@@ -1670,10 +1661,7 @@ mod tests {
         let transport =
             JsonRpcTransport::new(crate::default_reqwest_client(None).unwrap(), endpoint);
 
-        let req = SubscribeToTaskRequest {
-            id: "task-1".into(),
-            tenant: None,
-        };
+        let req = SubscribeToTaskRequest::new("task-1");
 
         let error = match transport
             .subscribe_to_task(&ServiceParams::new(), &req)
@@ -1694,14 +1682,7 @@ mod tests {
             JsonRpcTransport::new(crate::default_reqwest_client(None).unwrap(), endpoint);
 
         let error = transport
-            .get_task(
-                &ServiceParams::new(),
-                &GetTaskRequest {
-                    id: "task-1".into(),
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&ServiceParams::new(), &GetTaskRequest::new("task-1"))
             .await
             .unwrap_err();
 
@@ -1716,10 +1697,7 @@ mod tests {
         let transport =
             JsonRpcTransport::new(crate::default_reqwest_client(None).unwrap(), endpoint);
 
-        let req = SubscribeToTaskRequest {
-            id: "task-1".into(),
-            tenant: None,
-        };
+        let req = SubscribeToTaskRequest::new("task-1");
         let error = transport
             .subscribe_to_task(&ServiceParams::new(), &req)
             .await
@@ -2312,10 +2290,7 @@ mod tests {
             spawn_jsonrpc_server(response.clone(), ResponseId::AsProvided).await;
         let transport =
             JsonRpcTransport::new(crate::default_reqwest_client(None).unwrap(), endpoint);
-        let request = SubscribeToTaskRequest {
-            id: "t".into(),
-            tenant: None,
-        };
+        let request = SubscribeToTaskRequest::new("t");
         let error = match transport
             .subscribe_to_task(&ServiceParams::new(), &request)
             .await
@@ -2347,10 +2322,7 @@ mod tests {
             spawn_jsonrpc_sse_server(format!("data: {event}\n\n"), ResponseId::AsProvided).await;
         let transport =
             JsonRpcTransport::new(crate::default_reqwest_client(None).unwrap(), endpoint);
-        let request = SubscribeToTaskRequest {
-            id: "t".into(),
-            tenant: None,
-        };
+        let request = SubscribeToTaskRequest::new("t");
         let mut stream = transport
             .subscribe_to_task(&ServiceParams::new(), &request)
             .await

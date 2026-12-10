@@ -523,23 +523,23 @@ pub fn to_proto_send_message_configuration(
 pub fn from_proto_send_message_configuration(
     c: &proto::SendMessageConfiguration,
 ) -> SendMessageConfiguration {
-    SendMessageConfiguration {
-        accepted_output_modes: if c.accepted_output_modes.is_empty() {
-            None
-        } else {
-            Some(c.accepted_output_modes.clone())
-        },
-        task_push_notification_config: c
-            .task_push_notification_config
-            .as_ref()
-            .map(from_proto_task_push_notification_config),
-        history_length: c.history_length,
-        return_immediately: if c.return_immediately {
-            Some(true)
-        } else {
-            None
-        },
-    }
+    let mut configuration = SendMessageConfiguration::default();
+    configuration.accepted_output_modes = if c.accepted_output_modes.is_empty() {
+        None
+    } else {
+        Some(c.accepted_output_modes.clone())
+    };
+    configuration.task_push_notification_config = c
+        .task_push_notification_config
+        .as_ref()
+        .map(from_proto_task_push_notification_config);
+    configuration.history_length = c.history_length;
+    configuration.return_immediately = if c.return_immediately {
+        Some(true)
+    } else {
+        None
+    };
+    configuration
 }
 
 // ---------------------------------------------------------------------------
@@ -563,18 +563,22 @@ pub fn to_proto_send_message_request(r: &SendMessageRequest) -> proto::SendMessa
 pub fn from_proto_send_message_request(
     r: &proto::SendMessageRequest,
 ) -> Result<SendMessageRequest, FieldViolation> {
-    Ok(SendMessageRequest {
-        tenant: empty_to_none(&r.tenant),
-        message: r
-            .message
-            .as_ref()
-            .ok_or_else(|| required("message"))
-            .and_then(|message| from_proto_message(message).map_err(|v| within("message", v)))?,
-        configuration: r
+    Ok({
+        let mut request = SendMessageRequest::new(
+            r.message
+                .as_ref()
+                .ok_or_else(|| required("message"))
+                .and_then(|message| {
+                    from_proto_message(message).map_err(|v| within("message", v))
+                })?,
+        );
+        request.tenant = empty_to_none(&r.tenant);
+        request.configuration = r
             .configuration
             .as_ref()
-            .map(from_proto_send_message_configuration),
-        metadata: opt_metadata_from_proto(&r.metadata),
+            .map(from_proto_send_message_configuration);
+        request.metadata = opt_metadata_from_proto(&r.metadata);
+        request
     })
 }
 
@@ -587,11 +591,10 @@ pub fn to_proto_get_task_request(r: &GetTaskRequest) -> proto::GetTaskRequest {
 }
 
 pub fn from_proto_get_task_request(r: &proto::GetTaskRequest) -> GetTaskRequest {
-    GetTaskRequest {
-        tenant: empty_to_none(&r.tenant),
-        id: r.id.clone(),
-        history_length: r.history_length,
-    }
+    let mut request = GetTaskRequest::new(r.id.clone());
+    request.tenant = empty_to_none(&r.tenant);
+    request.history_length = r.history_length;
+    request
 }
 
 pub fn to_proto_list_tasks_request(r: &ListTasksRequest) -> proto::ListTasksRequest {
@@ -611,23 +614,23 @@ pub fn to_proto_list_tasks_request(r: &ListTasksRequest) -> proto::ListTasksRequ
 }
 
 pub fn from_proto_list_tasks_request(r: &proto::ListTasksRequest) -> ListTasksRequest {
-    ListTasksRequest {
-        tenant: empty_to_none(&r.tenant),
-        context_id: empty_to_none(&r.context_id),
-        status: if r.status == 0 {
-            None
-        } else {
-            Some(from_proto_task_state(r.status))
-        },
-        page_size: non_positive_to_none(r.page_size),
-        page_token: empty_to_none(&r.page_token),
-        history_length: r.history_length,
-        status_timestamp_after: r
-            .status_timestamp_after
-            .as_ref()
-            .and_then(from_proto_timestamp),
-        include_artifacts: r.include_artifacts,
-    }
+    let mut request = ListTasksRequest::default();
+    request.tenant = empty_to_none(&r.tenant);
+    request.context_id = empty_to_none(&r.context_id);
+    request.status = if r.status == 0 {
+        None
+    } else {
+        Some(from_proto_task_state(r.status))
+    };
+    request.page_size = non_positive_to_none(r.page_size);
+    request.page_token = empty_to_none(&r.page_token);
+    request.history_length = r.history_length;
+    request.status_timestamp_after = r
+        .status_timestamp_after
+        .as_ref()
+        .and_then(from_proto_timestamp);
+    request.include_artifacts = r.include_artifacts;
+    request
 }
 
 pub fn to_proto_list_tasks_response(r: &ListTasksResponse) -> proto::ListTasksResponse {
@@ -642,12 +645,12 @@ pub fn to_proto_list_tasks_response(r: &ListTasksResponse) -> proto::ListTasksRe
 pub fn from_proto_list_tasks_response(
     r: &proto::ListTasksResponse,
 ) -> Result<ListTasksResponse, FieldViolation> {
-    Ok(ListTasksResponse {
-        tasks: each("tasks", &r.tasks, from_proto_task)?,
-        next_page_token: r.next_page_token.clone(),
-        page_size: r.page_size,
-        total_size: r.total_size,
-    })
+    Ok(ListTasksResponse::new(
+        each("tasks", &r.tasks, from_proto_task)?,
+        r.next_page_token.clone(),
+        r.page_size,
+        r.total_size,
+    ))
 }
 
 pub fn to_proto_cancel_task_request(r: &CancelTaskRequest) -> proto::CancelTaskRequest {
@@ -659,11 +662,10 @@ pub fn to_proto_cancel_task_request(r: &CancelTaskRequest) -> proto::CancelTaskR
 }
 
 pub fn from_proto_cancel_task_request(r: &proto::CancelTaskRequest) -> CancelTaskRequest {
-    CancelTaskRequest {
-        tenant: empty_to_none(&r.tenant),
-        id: r.id.clone(),
-        metadata: opt_metadata_from_proto(&r.metadata),
-    }
+    let mut request = CancelTaskRequest::new(r.id.clone());
+    request.tenant = empty_to_none(&r.tenant);
+    request.metadata = opt_metadata_from_proto(&r.metadata);
+    request
 }
 
 pub fn to_proto_subscribe_to_task_request(
@@ -678,10 +680,9 @@ pub fn to_proto_subscribe_to_task_request(
 pub fn from_proto_subscribe_to_task_request(
     r: &proto::SubscribeToTaskRequest,
 ) -> SubscribeToTaskRequest {
-    SubscribeToTaskRequest {
-        tenant: empty_to_none(&r.tenant),
-        id: r.id.clone(),
-    }
+    let mut request = SubscribeToTaskRequest::new(r.id.clone());
+    request.tenant = empty_to_none(&r.tenant);
+    request
 }
 
 pub fn to_proto_get_extended_agent_card_request(
@@ -695,9 +696,9 @@ pub fn to_proto_get_extended_agent_card_request(
 pub fn from_proto_get_extended_agent_card_request(
     r: &proto::GetExtendedAgentCardRequest,
 ) -> GetExtendedAgentCardRequest {
-    GetExtendedAgentCardRequest {
-        tenant: empty_to_none(&r.tenant),
-    }
+    let mut request = GetExtendedAgentCardRequest::default();
+    request.tenant = empty_to_none(&r.tenant);
+    request
 }
 
 // ---------------------------------------------------------------------------
@@ -808,6 +809,8 @@ pub fn to_proto_send_message_response(r: &SendMessageResponse) -> proto::SendMes
         SendMessageResponse::Message(m) => Some(proto::send_message_response::Payload::Message(
             to_proto_message(m),
         )),
+        // A response added after this conversion has no proto form yet.
+        _ => None,
     };
     proto::SendMessageResponse { payload }
 }
@@ -844,20 +847,18 @@ pub fn to_proto_task_status_update_event(
 pub fn from_proto_task_status_update_event(
     e: &proto::TaskStatusUpdateEvent,
 ) -> Result<TaskStatusUpdateEvent, FieldViolation> {
-    Ok({
-        let mut event = TaskStatusUpdateEvent::new(
-            e.task_id.clone(),
-            e.context_id.clone(),
-            e.status
-                .as_ref()
-                .map(from_proto_task_status)
-                .transpose()
-                .map_err(|v| within("status", v))?
-                .unwrap_or(TaskStatus::new(TaskState::Unspecified)),
-        );
-        event.metadata = opt_metadata_from_proto(&e.metadata);
-        event
-    })
+    let mut event = TaskStatusUpdateEvent::new(
+        e.task_id.clone(),
+        e.context_id.clone(),
+        e.status
+            .as_ref()
+            .map(from_proto_task_status)
+            .transpose()
+            .map_err(|v| within("status", v))?
+            .unwrap_or(TaskStatus::new(TaskState::Unspecified)),
+    );
+    event.metadata = opt_metadata_from_proto(&e.metadata);
+    Ok(event)
 }
 
 pub fn to_proto_task_artifact_update_event(
@@ -876,22 +877,20 @@ pub fn to_proto_task_artifact_update_event(
 pub fn from_proto_task_artifact_update_event(
     e: &proto::TaskArtifactUpdateEvent,
 ) -> Result<TaskArtifactUpdateEvent, FieldViolation> {
-    Ok({
-        let mut event = TaskArtifactUpdateEvent::new(
-            e.task_id.clone(),
-            e.context_id.clone(),
-            e.artifact
-                .as_ref()
-                .map(from_proto_artifact)
-                .transpose()
-                .map_err(|v| within("artifact", v))?
-                .unwrap_or(Artifact::new(String::new(), vec![])),
-        );
-        event.append = if e.append { Some(true) } else { None };
-        event.last_chunk = if e.last_chunk { Some(true) } else { None };
-        event.metadata = opt_metadata_from_proto(&e.metadata);
-        event
-    })
+    let mut event = TaskArtifactUpdateEvent::new(
+        e.task_id.clone(),
+        e.context_id.clone(),
+        e.artifact
+            .as_ref()
+            .map(from_proto_artifact)
+            .transpose()
+            .map_err(|v| within("artifact", v))?
+            .unwrap_or(Artifact::new(String::new(), vec![])),
+    );
+    event.append = if e.append { Some(true) } else { None };
+    event.last_chunk = if e.last_chunk { Some(true) } else { None };
+    event.metadata = opt_metadata_from_proto(&e.metadata);
+    Ok(event)
 }
 
 pub fn to_proto_stream_response(r: &StreamResponse) -> proto::StreamResponse {
@@ -1589,15 +1588,17 @@ mod tests {
 
     #[test]
     fn test_send_message_request_roundtrip() {
-        let req = SendMessageRequest {
-            message: Message::new(Role::User, vec![Part::text("hello")])
+        let req = SendMessageRequest::new(
+            Message::new(Role::User, vec![Part::text("hello")])
                 .with_message_id("m1")
                 .with_context_id("ctx")
                 .with_task_id("t1")
                 .with_reference_task_ids(vec!["ref1".to_string()]),
-            configuration: Some(SendMessageConfiguration {
-                accepted_output_modes: Some(vec!["text/plain".to_string()]),
-                task_push_notification_config: Some(TaskPushNotificationConfig {
+        )
+        .with_configuration(
+            SendMessageConfiguration::default()
+                .with_accepted_output_modes(vec!["text/plain".to_string()])
+                .with_task_push_notification_config(TaskPushNotificationConfig {
                     url: "http://push.example.com".to_string(),
                     id: Some("pnc-1".to_string()),
                     task_id: String::new(),
@@ -1607,13 +1608,11 @@ mod tests {
                         credentials: Some("secret".to_string()),
                     }),
                     tenant: None,
-                }),
-                history_length: Some(5),
-                return_immediately: Some(true),
-            }),
-            metadata: None,
-            tenant: Some("my-tenant".to_string()),
-        };
+                })
+                .with_history_length(5)
+                .with_return_immediately(true),
+        )
+        .with_tenant("my-tenant");
         let proto = to_proto_send_message_request(&req);
         let back = from_proto_send_message_request(&proto).unwrap();
         assert_eq!(req.tenant, back.tenant);
@@ -1656,11 +1655,9 @@ mod tests {
 
     #[test]
     fn test_get_task_request_roundtrip() {
-        let req = GetTaskRequest {
-            id: "t1".to_string(),
-            history_length: Some(10),
-            tenant: Some("ten".to_string()),
-        };
+        let req = GetTaskRequest::new("t1")
+            .with_history_length(10)
+            .with_tenant("ten");
         let proto = to_proto_get_task_request(&req);
         let back = from_proto_get_task_request(&proto);
         assert_eq!(req, back);
@@ -1668,16 +1665,14 @@ mod tests {
 
     #[test]
     fn test_list_tasks_request_roundtrip() {
-        let req = ListTasksRequest {
-            context_id: Some("ctx-1".to_string()),
-            status: Some(TaskState::Working),
-            page_size: Some(10),
-            page_token: Some("token".to_string()),
-            history_length: Some(5),
-            status_timestamp_after: None,
-            include_artifacts: Some(true),
-            tenant: Some("my-tenant".to_string()),
-        };
+        let req = ListTasksRequest::default()
+            .with_context_id("ctx-1")
+            .with_status(TaskState::Working)
+            .with_page_size(10)
+            .with_page_token("token")
+            .with_history_length(5)
+            .with_include_artifacts(true)
+            .with_tenant("my-tenant");
         let proto = to_proto_list_tasks_request(&req);
         let back = from_proto_list_tasks_request(&proto);
         assert_eq!(req.context_id, back.context_id);
@@ -1709,12 +1704,12 @@ mod tests {
 
     #[test]
     fn test_list_tasks_response_roundtrip() {
-        let resp = ListTasksResponse {
-            tasks: vec![Task::new("t1", "c1", TaskStatus::new(TaskState::Completed))],
-            next_page_token: "next".to_string(),
-            page_size: 10,
-            total_size: 1,
-        };
+        let resp = ListTasksResponse::new(
+            vec![Task::new("t1", "c1", TaskStatus::new(TaskState::Completed))],
+            "next",
+            10,
+            1,
+        );
         let proto = to_proto_list_tasks_response(&resp);
         let back = from_proto_list_tasks_response(&proto).unwrap();
         assert_eq!(resp.tasks.len(), back.tasks.len());
@@ -1727,11 +1722,9 @@ mod tests {
     fn test_cancel_task_request_roundtrip() {
         let mut meta = HashMap::new();
         meta.insert("reason".to_string(), Value::String("user".to_string()));
-        let req = CancelTaskRequest {
-            id: "t1".to_string(),
-            metadata: Some(meta),
-            tenant: Some("ten".to_string()),
-        };
+        let req = CancelTaskRequest::new("t1")
+            .with_metadata(meta)
+            .with_tenant("ten");
         let proto = to_proto_cancel_task_request(&req);
         let back = from_proto_cancel_task_request(&proto);
         assert_eq!(req, back);
@@ -1739,10 +1732,7 @@ mod tests {
 
     #[test]
     fn test_subscribe_to_task_request_roundtrip() {
-        let req = SubscribeToTaskRequest {
-            id: "t1".to_string(),
-            tenant: Some("ten".to_string()),
-        };
+        let req = SubscribeToTaskRequest::new("t1").with_tenant("ten");
         let proto = to_proto_subscribe_to_task_request(&req);
         let back = from_proto_subscribe_to_task_request(&proto);
         assert_eq!(req, back);
@@ -1750,9 +1740,7 @@ mod tests {
 
     #[test]
     fn test_get_extended_agent_card_request_roundtrip() {
-        let req = GetExtendedAgentCardRequest {
-            tenant: Some("ten".to_string()),
-        };
+        let req = GetExtendedAgentCardRequest::default().with_tenant("ten");
         let proto = to_proto_get_extended_agent_card_request(&req);
         let back = from_proto_get_extended_agent_card_request(&proto);
         assert_eq!(req, back);
@@ -2428,12 +2416,7 @@ mod tests {
 
     #[test]
     fn test_send_message_configuration_defaults() {
-        let config = SendMessageConfiguration {
-            accepted_output_modes: None,
-            task_push_notification_config: None,
-            history_length: None,
-            return_immediately: None,
-        };
+        let config = SendMessageConfiguration::default();
         let proto = to_proto_send_message_configuration(&config);
         let back = from_proto_send_message_configuration(&proto);
         assert_eq!(config, back);

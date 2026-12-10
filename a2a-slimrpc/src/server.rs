@@ -463,21 +463,15 @@ mod tests {
         let v1_0 = handler(&[A2AVersion::V1_0]);
         let metadata = context(&[("a2a-version", "1.0")]);
         let ctx = call_context(&v1_0, &metadata, METHOD_SEND_MESSAGE).unwrap();
-        let request = a2a::SendMessageRequest {
-            message: Message::new(a2a::Role::User, vec![a2a::Part::text("hi")]),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let request = a2a::SendMessageRequest::new(Message::new(
+            a2a::Role::User,
+            vec![a2a::Part::text("hi")],
+        ));
         let a2a::SendMessageResponse::Task(task) = v1_0.send_message(&ctx, request).await.unwrap()
         else {
             panic!("expected a task");
         };
-        let cancel = a2a::CancelTaskRequest {
-            id: task.id,
-            metadata: None,
-            tenant: None,
-        };
+        let cancel = a2a::CancelTaskRequest::new(task.id);
         let canceled = v1_0.cancel_task(&ctx, cancel).await.unwrap();
         assert_eq!(canceled.status.state, a2a::TaskState::Canceled);
     }

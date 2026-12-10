@@ -86,12 +86,7 @@ async fn snapshot(updates: Vec<Update>, streaming: bool) -> Result<Task, A2AErro
         },
         InMemoryTaskStore::new(),
     );
-    let request = SendMessageRequest {
-        message: Message::new(Role::User, vec![Part::text("hi")]),
-        configuration: None,
-        metadata: None,
-        tenant: None,
-    };
+    let request = SendMessageRequest::new(Message::new(Role::User, vec![Part::text("hi")]));
     let task = if streaming {
         let mut stream = handler
             .send_streaming_message(&Default::default(), request)
@@ -126,14 +121,7 @@ async fn snapshot(updates: Vec<Update>, streaming: bool) -> Result<Task, A2AErro
             "Live deltas must stay unchanged"
         );
         handler
-            .get_task(
-                &Default::default(),
-                GetTaskRequest {
-                    id: initial_task.id,
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&Default::default(), GetTaskRequest::new(initial_task.id))
             .await?
     } else {
         let SendMessageResponse::Task(task) =
@@ -143,14 +131,7 @@ async fn snapshot(updates: Vec<Update>, streaming: bool) -> Result<Task, A2AErro
         };
         // Blocking responses and the persisted task must agree too.
         let stored = handler
-            .get_task(
-                &Default::default(),
-                GetTaskRequest {
-                    id: task.id.clone(),
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&Default::default(), GetTaskRequest::new(task.id.clone()))
             .await?;
         assert_eq!(task, stored);
         task
@@ -344,12 +325,7 @@ async fn applying_events_to_a_known_task_does_not_read_the_store() {
             gets: Arc::clone(&gets),
         },
     );
-    let request = SendMessageRequest {
-        message: Message::new(Role::User, vec![Part::text("hi")]),
-        configuration: None,
-        metadata: None,
-        tenant: None,
-    };
+    let request = SendMessageRequest::new(Message::new(Role::User, vec![Part::text("hi")]));
 
     let mut stream = handler
         .send_streaming_message(&Default::default(), request)
@@ -372,14 +348,7 @@ async fn applying_events_to_a_known_task_does_not_read_the_store() {
 
     // The events were all applied: the fix must not change the result.
     let task = handler
-        .get_task(
-            &Default::default(),
-            GetTaskRequest {
-                id: task_id.unwrap(),
-                history_length: None,
-                tenant: None,
-            },
-        )
+        .get_task(&Default::default(), GetTaskRequest::new(task_id.unwrap()))
         .await
         .unwrap();
     assert_eq!(task.status.state, TaskState::Completed);

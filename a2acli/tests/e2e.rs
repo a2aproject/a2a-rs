@@ -821,12 +821,13 @@ impl RequestHandler for TestHandler {
             .cloned()
             .collect();
 
-        Ok(ListTasksResponse {
-            total_size: tasks.len() as i32,
-            page_size: req.page_size.unwrap_or(tasks.len() as i32),
-            next_page_token: String::new(),
+        let total_size = tasks.len() as i32;
+        Ok(ListTasksResponse::new(
             tasks,
-        })
+            String::new(),
+            req.page_size.unwrap_or(total_size),
+            total_size,
+        ))
     }
 
     async fn cancel_task(

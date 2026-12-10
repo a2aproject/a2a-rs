@@ -213,12 +213,12 @@ impl TaskStore for InMemoryTaskStore {
             })
             .collect();
 
-        Ok(ListTasksResponse {
-            tasks: page,
-            next_page_token: next_page_token.unwrap_or_default(),
-            page_size: page_size as i32,
-            total_size: total_size as i32,
-        })
+        Ok(ListTasksResponse::new(
+            page,
+            next_page_token.unwrap_or_default(),
+            page_size as i32,
+            total_size as i32,
+        ))
     }
 }
 
@@ -428,16 +428,7 @@ mod tests {
             .await
             .unwrap();
 
-        let req = ListTasksRequest {
-            context_id: Some("c1".to_string()),
-            status: None,
-            page_size: None,
-            page_token: None,
-            history_length: None,
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        };
+        let req = ListTasksRequest::default().with_context_id("c1");
         let resp = store.list(&req).await.unwrap();
         assert_eq!(resp.tasks.len(), 2);
         assert_eq!(resp.total_size, 2);
@@ -455,16 +446,7 @@ mod tests {
             .await
             .unwrap();
 
-        let req = ListTasksRequest {
-            context_id: None,
-            status: Some(TaskState::Working),
-            page_size: None,
-            page_token: None,
-            history_length: None,
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        };
+        let req = ListTasksRequest::default().with_status(TaskState::Working);
         let resp = store.list(&req).await.unwrap();
         assert_eq!(resp.tasks.len(), 1);
         assert_eq!(resp.tasks[0].id, "t2");
@@ -497,16 +479,7 @@ mod tests {
             .unwrap();
 
         let resp = store
-            .list(&ListTasksRequest {
-                context_id: None,
-                status: None,
-                page_size: None,
-                page_token: None,
-                history_length: None,
-                status_timestamp_after: Some(cutoff),
-                include_artifacts: None,
-                tenant: None,
-            })
+            .list(&ListTasksRequest::default().with_status_timestamp_after(cutoff))
             .await
             .unwrap();
 
@@ -530,26 +503,18 @@ mod tests {
                 .unwrap();
         }
 
-        let req = ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size: Some(2),
-            page_token: None,
-            history_length: None,
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        };
+        let req = ListTasksRequest::default().with_page_size(2);
         let resp = store.list(&req).await.unwrap();
         assert_eq!(resp.tasks.len(), 2);
         assert_eq!(resp.total_size, 5);
         assert!(!resp.next_page_token.is_empty());
 
         // Get second page
-        let req2 = ListTasksRequest {
-            page_token: Some(resp.next_page_token),
-            page_size: Some(2),
-            ..req
+        let req2 = {
+            let mut request = req;
+            request.page_token = Some(resp.next_page_token);
+            request.page_size = Some(2);
+            request
         };
         let resp2 = store.list(&req2).await.unwrap();
         assert_eq!(resp2.tasks.len(), 2);
@@ -565,16 +530,7 @@ mod tests {
                 .unwrap();
         }
 
-        let req = ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size: Some(0),
-            page_token: None,
-            history_length: None,
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        };
+        let req = ListTasksRequest::default().with_page_size(0);
         let resp = store.list(&req).await.unwrap();
         assert_eq!(resp.tasks.len(), 3);
         assert_eq!(resp.page_size, 50);
@@ -591,23 +547,15 @@ mod tests {
         ]);
         store.create(task).await.unwrap();
 
-        let req = ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size: None,
-            page_token: None,
-            history_length: Some(1),
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        };
+        let req = ListTasksRequest::default().with_history_length(1);
         let resp = store.list(&req).await.unwrap();
         assert_eq!(resp.tasks[0].history.as_ref().unwrap().len(), 1);
 
         let empty = store
-            .list(&ListTasksRequest {
-                history_length: Some(-1),
-                ..req
+            .list(&{
+                let mut request = req;
+                request.history_length = Some(-1);
+                request
             })
             .await
             .unwrap();
@@ -633,16 +581,7 @@ mod tests {
             .await
             .unwrap();
 
-        let req = ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size: None,
-            page_token: None,
-            history_length: Some(-1),
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        };
+        let req = ListTasksRequest::default().with_history_length(-1);
         let resp = store.list(&req).await.unwrap();
         assert_eq!(resp.tasks.len(), 1);
         assert_eq!(resp.tasks[0].history.as_ref().unwrap().len(), 0);
@@ -658,16 +597,7 @@ mod tests {
                 .unwrap();
         }
 
-        let req = ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size: Some(1000),
-            page_token: None,
-            history_length: None,
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        };
+        let req = ListTasksRequest::default().with_page_size(1000);
         let resp = store.list(&req).await.unwrap();
         assert_eq!(resp.tasks.len(), 100);
         assert_eq!(resp.page_size, 100);
@@ -682,25 +612,17 @@ mod tests {
             .await
             .unwrap();
 
-        let req = ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size: None,
-            page_token: Some("not-a-number".into()),
-            history_length: None,
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        };
+        let req = ListTasksRequest::default().with_page_token("not-a-number");
         let result = store.list(&req).await;
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().code, error_code::INVALID_PARAMS);
 
         // An offset token from before keyset paging is not a cursor.
         let result = store
-            .list(&ListTasksRequest {
-                page_token: Some("1".into()),
-                ..req
+            .list(&{
+                let mut request = req;
+                request.page_token = Some("1".into());
+                request
             })
             .await;
         assert_eq!(result.unwrap_err().code, error_code::INVALID_PARAMS);
@@ -716,17 +638,9 @@ mod tests {
                 .unwrap();
         }
 
-        let req = ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size: None,
-            // Past every task: no timestamp sorts last, and "zz" after "t2".
-            page_token: Some(ListKey::of(&make_task("zz", "c1", TaskState::Submitted)).to_token()),
-            history_length: None,
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        };
+        // Past every task: no timestamp sorts last, and "zz" after "t2".
+        let req = ListTasksRequest::default()
+            .with_page_token(ListKey::of(&make_task("zz", "c1", TaskState::Submitted)).to_token());
         let resp = store.list(&req).await.unwrap();
 
         assert!(resp.tasks.is_empty());
@@ -744,16 +658,10 @@ mod tests {
     }
 
     fn list_request(page_size: Option<i32>, page_token: Option<String>) -> ListTasksRequest {
-        ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size,
-            page_token,
-            history_length: None,
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        }
+        let mut request = ListTasksRequest::default();
+        request.page_size = page_size;
+        request.page_token = page_token;
+        request
     }
 
     fn ids(resp: &ListTasksResponse) -> Vec<&str> {

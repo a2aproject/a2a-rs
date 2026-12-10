@@ -135,26 +135,15 @@ pub fn build_agent_card(interfaces: Vec<AgentInterface>) -> AgentCard {
 // ---------------------------------------------------------------------------
 
 pub fn req(text: &str) -> SendMessageRequest {
-    SendMessageRequest {
-        message: Message::new(Role::User, vec![Part::text(text)]),
-        configuration: None,
-        metadata: None,
-        tenant: None,
-    }
+    SendMessageRequest::new(Message::new(Role::User, vec![Part::text(text)]))
 }
 
 pub fn wait_req(text: &str) -> SendMessageRequest {
-    SendMessageRequest {
-        message: Message::new(Role::User, vec![Part::text(format!("wait:{text}"))]),
-        configuration: Some(SendMessageConfiguration {
-            return_immediately: Some(true),
-            accepted_output_modes: None,
-            task_push_notification_config: None,
-            history_length: None,
-        }),
-        metadata: None,
-        tenant: None,
-    }
+    SendMessageRequest::new(Message::new(
+        Role::User,
+        vec![Part::text(format!("wait:{text}"))],
+    ))
+    .with_configuration(SendMessageConfiguration::default().with_return_immediately(true))
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +227,10 @@ pub async fn exercise_client<T: Transport>(protocol: &str, client: &A2AClient<T>
             row!("send_message", &m.message_id, &TaskState::Unspecified);
             return;
         }
+        Ok(_) => {
+            println!("send_message               a reply this example does not know");
+            return;
+        }
         Err(e) => {
             eprintln!("send_message               ✗  {e}");
             return;
@@ -246,11 +239,7 @@ pub async fn exercise_client<T: Transport>(protocol: &str, client: &A2AClient<T>
 
     // ---- get_task --------------------------------------------------------
     match client
-        .get_task(&GetTaskRequest {
-            id: task_id.clone(),
-            history_length: Some(10),
-            tenant: None,
-        })
+        .get_task(&GetTaskRequest::new(task_id.clone()).with_history_length(10))
         .await
     {
         Ok(t) => row!("get_task", &t.id, &t.status.state),
@@ -259,16 +248,7 @@ pub async fn exercise_client<T: Transport>(protocol: &str, client: &A2AClient<T>
 
     // ---- list_tasks ------------------------------------------------------
     match client
-        .list_tasks(&ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size: Some(10),
-            page_token: None,
-            history_length: None,
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        })
+        .list_tasks(&ListTasksRequest::default().with_page_size(10))
         .await
     {
         Ok(l) => println!("{:<26}  {} task(s)", "list_tasks", l.tasks.len()),
@@ -278,14 +258,7 @@ pub async fn exercise_client<T: Transport>(protocol: &str, client: &A2AClient<T>
     // ---- cancel_task -----------------------------------------------------
     match client.send_message(&wait_req("cancel demo")).await {
         Ok(SendMessageResponse::Task(t)) => {
-            match client
-                .cancel_task(&CancelTaskRequest {
-                    id: t.id,
-                    metadata: None,
-                    tenant: None,
-                })
-                .await
-            {
+            match client.cancel_task(&CancelTaskRequest::new(t.id)).await {
                 Ok(t) => row!("cancel_task", &t.id, &t.status.state),
                 Err(e) => eprintln!("cancel_task                ✗  {e}"),
             }
@@ -295,12 +268,8 @@ pub async fn exercise_client<T: Transport>(protocol: &str, client: &A2AClient<T>
     }
 
     // ---- send_streaming_message ------------------------------------------
-    let stream_req = SendMessageRequest {
-        message: Message::new(Role::User, vec![Part::text("Stream me!")]),
-        configuration: None,
-        metadata: None,
-        tenant: None,
-    };
+    let stream_req =
+        SendMessageRequest::new(Message::new(Role::User, vec![Part::text("Stream me!")]));
     match client.send_streaming_message(&stream_req).await {
         Ok(mut stream) => {
             println!("send_streaming_message");
@@ -329,19 +298,12 @@ pub async fn exercise_client<T: Transport>(protocol: &str, client: &A2AClient<T>
         Ok(SendMessageResponse::Task(t)) => {
             let sub_id = t.id;
             match client
-                .subscribe_to_task(&SubscribeToTaskRequest {
-                    id: sub_id.clone(),
-                    tenant: None,
-                })
+                .subscribe_to_task(&SubscribeToTaskRequest::new(sub_id.clone()))
                 .await
             {
                 Ok(mut sub) => {
                     match client
-                        .cancel_task(&CancelTaskRequest {
-                            id: sub_id.clone(),
-                            metadata: None,
-                            tenant: None,
-                        })
+                        .cancel_task(&CancelTaskRequest::new(sub_id.clone()))
                         .await
                     {
                         Ok(t) => row!("subscribe_to_task (cancel)", &t.id, &t.status.state),

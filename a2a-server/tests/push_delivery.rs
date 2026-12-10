@@ -91,24 +91,18 @@ fn handler() -> DefaultRequestHandler {
 }
 
 fn request(url: String) -> SendMessageRequest {
-    SendMessageRequest {
-        message: Message::new(Role::User, vec![Part::text("hi")]),
-        configuration: Some(SendMessageConfiguration {
-            accepted_output_modes: None,
-            task_push_notification_config: Some(TaskPushNotificationConfig {
+    SendMessageRequest::new(Message::new(Role::User, vec![Part::text("hi")])).with_configuration(
+        SendMessageConfiguration::default().with_task_push_notification_config(
+            TaskPushNotificationConfig {
                 task_id: String::new(),
                 url,
                 id: None,
                 token: None,
                 authentication: None,
                 tenant: None,
-            }),
-            history_length: None,
-            return_immediately: None,
-        }),
-        metadata: None,
-        tenant: None,
-    }
+            },
+        ),
+    )
 }
 
 fn state(event: &StreamResponse) -> TaskState {

@@ -322,10 +322,11 @@ async fn handle_get_task_inner<H: RequestHandler>(
     TaskPath { tenant, id }: TaskPath,
     query: GetTaskQuery,
 ) -> axum::response::Response {
-    let req = GetTaskRequest {
-        id,
-        history_length: query.history_length,
-        tenant,
+    let req = {
+        let mut request = GetTaskRequest::new(id);
+        request.history_length = query.history_length;
+        request.tenant = tenant;
+        request
     };
     ctx.method = methods::GET_TASK.to_owned();
     match state.handler.get_task(&ctx, req).await {
@@ -398,15 +399,17 @@ async fn handle_list_tasks<H: RequestHandler>(
         },
         None => None,
     };
-    let req = ListTasksRequest {
-        context_id: query.context_id,
-        status,
-        page_size: query.page_size,
-        page_token: query.page_token,
-        history_length: query.history_length,
-        status_timestamp_after: query.status_timestamp_after,
-        include_artifacts: query.include_artifacts,
-        tenant,
+    let req = {
+        let mut request = ListTasksRequest::default();
+        request.context_id = query.context_id;
+        request.status = status;
+        request.page_size = query.page_size;
+        request.page_token = query.page_token;
+        request.history_length = query.history_length;
+        request.status_timestamp_after = query.status_timestamp_after;
+        request.include_artifacts = query.include_artifacts;
+        request.tenant = tenant;
+        request
     };
     ctx.method = methods::LIST_TASKS.to_owned();
     match state.handler.list_tasks(&ctx, req).await {
@@ -426,11 +429,7 @@ async fn handle_cancel_task_inner<H: RequestHandler>(
     // `metadata` arrives there; the path names the task. An empty body is
     // a cancel without metadata.
     let mut req = if body.is_empty() {
-        CancelTaskRequest {
-            id: String::new(),
-            metadata: None,
-            tenant: None,
-        }
+        CancelTaskRequest::new(String::new())
     } else {
         match serde_json::from_slice::<Value>(&body)
             .map_err(|e| e.to_string())
@@ -486,7 +485,11 @@ async fn handle_subscribe_to_task_inner<H: RequestHandler>(
     id: String,
     tenant: Option<String>,
 ) -> axum::response::Response {
-    let req = SubscribeToTaskRequest { id, tenant };
+    let req = {
+        let mut request = SubscribeToTaskRequest::new(id);
+        request.tenant = tenant;
+        request
+    };
     ctx.method = methods::SUBSCRIBE_TO_TASK.to_owned();
     match state.handler.subscribe_to_task(&ctx, req).await {
         Ok(stream) => rest_sse(protojson_stream(stream)),
@@ -612,7 +615,11 @@ async fn handle_get_extended_agent_card<H: RequestHandler>(
     Extension(mut ctx): Extension<CallContext>,
 ) -> impl IntoResponse {
     let tenant = tenant.map(|Path(tenant)| tenant);
-    let req = GetExtendedAgentCardRequest { tenant };
+    let req = {
+        let mut request = GetExtendedAgentCardRequest::default();
+        request.tenant = tenant;
+        request
+    };
     ctx.method = methods::GET_EXTENDED_AGENT_CARD.to_owned();
     match state.handler.get_extended_agent_card(&ctx, req).await {
         Ok(card) => protojson_json_response(&card),

@@ -1032,9 +1032,10 @@ async fn send_and_maybe_wait<T: a2a_client::Transport>(
                 settle_task(client, task, !async_mode, tenant, poll_interval, timeout).await?;
             Ok(SendMessageResponse::Task(task))
         }
-        SendMessageResponse::Message(message) => {
+        // A Message, or a reply this a2acli does not know, has nothing to settle.
+        other => {
             client.destroy().await?;
-            Ok(SendMessageResponse::Message(message))
+            Ok(other)
         }
     }
 }
@@ -1082,10 +1083,10 @@ async fn wait_for_task_settled<T: a2a_client::Transport>(
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let task = client
-            .get_task(&GetTaskRequest {
-                id: task_id.to_string(),
-                history_length: None,
-                tenant: tenant.clone(),
+            .get_task(&{
+                let mut request = GetTaskRequest::new(task_id.to_string());
+                request.tenant = tenant.clone();
+                request
             })
             .await?;
 
@@ -1149,11 +1150,10 @@ impl TaskOutcome for Task {
 
 impl TaskOutcome for SendMessageResponse {
     fn warn_outcome(&self) {
-        match self {
-            SendMessageResponse::Task(task) => task.warn_outcome(),
-            // A `Message`-only reply created no task, so there is no task
-            // outcome to report (SEND_003).
-            SendMessageResponse::Message(_) => {}
+        // A `Message`-only reply created no task, so there is no task
+        // outcome to report (SEND_003).
+        if let SendMessageResponse::Task(task) = self {
+            task.warn_outcome();
         }
     }
 }
@@ -1193,7 +1193,11 @@ async fn run_card_command(
                 // fails with the reason instead of asking anyway.
                 capabilities.require(Capability::ExtendedCard)?;
                 let result = client
-                    .get_extended_agent_card(&GetExtendedAgentCardRequest { tenant })
+                    .get_extended_agent_card(&{
+                        let mut request = GetExtendedAgentCardRequest::default();
+                        request.tenant = tenant;
+                        request
+                    })
                     .await;
                 let card = finish_client_call(client, result).await?;
                 if command.validate {
@@ -1243,10 +1247,11 @@ async fn run_task_command(
             let mut saver = file_part_saver(command.save_fileparts.as_deref())?;
             let ResolvedClient { client, tenant, .. } = resolve_client(cli, matches).await?;
             let result = client
-                .get_task(&GetTaskRequest {
-                    id: command.id.clone(),
-                    history_length: command.history_length,
-                    tenant: tenant.clone(),
+                .get_task(&{
+                    let mut request = GetTaskRequest::new(command.id.clone());
+                    request.history_length = command.history_length;
+                    request.tenant = tenant.clone();
+                    request
                 })
                 .await;
             let task = match result {
@@ -1270,15 +1275,16 @@ async fn run_task_command(
         TaskCommand::List(command) => {
             let ResolvedClient { client, tenant, .. } = resolve_client(cli, matches).await?;
             let result = client
-                .list_tasks(&ListTasksRequest {
-                    context_id: command.context_id.clone(),
-                    status: command.status.map(TaskState::from),
-                    page_size: command.page_size,
-                    page_token: command.page_token.clone(),
-                    history_length: command.history_length,
-                    status_timestamp_after: None,
-                    include_artifacts: command.include_artifacts.then_some(true),
-                    tenant,
+                .list_tasks(&{
+                    let mut request = ListTasksRequest::default();
+                    request.context_id = command.context_id.clone();
+                    request.status = command.status.map(TaskState::from);
+                    request.page_size = command.page_size;
+                    request.page_token = command.page_token.clone();
+                    request.history_length = command.history_length;
+                    request.include_artifacts = command.include_artifacts.then_some(true);
+                    request.tenant = tenant;
+                    request
                 })
                 .await;
             let response = finish_client_call(client, result).await?;
@@ -1287,10 +1293,10 @@ async fn run_task_command(
         TaskCommand::Cancel(command) => {
             let ResolvedClient { client, tenant, .. } = resolve_client(cli, matches).await?;
             let result = client
-                .cancel_task(&CancelTaskRequest {
-                    id: command.id.clone(),
-                    metadata: None,
-                    tenant,
+                .cancel_task(&{
+                    let mut request = CancelTaskRequest::new(command.id.clone());
+                    request.tenant = tenant;
+                    request
                 })
                 .await;
             let task = finish_client_call(client, result).await?;
@@ -1309,9 +1315,10 @@ async fn run_task_command(
             // capability is a failure rather than a fallback.
             capabilities.require(Capability::Streaming)?;
             let stream = client
-                .subscribe_to_task(&SubscribeToTaskRequest {
-                    id: command.id.clone(),
-                    tenant: tenant.clone(),
+                .subscribe_to_task(&{
+                    let mut request = SubscribeToTaskRequest::new(command.id.clone());
+                    request.tenant = tenant.clone();
+                    request
                 })
                 .await?;
             subscribe_with_resumption(client, stream, command.id.clone(), tenant, cli, &mut saver)
@@ -1564,22 +1571,23 @@ fn build_send_message_request(
         || !command.accepted_output_modes.is_empty()
         || command.return_immediately
     {
-        Some(SendMessageConfiguration {
-            accepted_output_modes: (!command.accepted_output_modes.is_empty())
-                .then_some(command.accepted_output_modes.clone()),
-            task_push_notification_config: None,
-            history_length: command.history_length,
-            return_immediately: command.return_immediately.then_some(true),
+        Some({
+            let mut configuration = SendMessageConfiguration::default();
+            configuration.accepted_output_modes = (!command.accepted_output_modes.is_empty())
+                .then_some(command.accepted_output_modes.clone());
+            configuration.history_length = command.history_length;
+            configuration.return_immediately = command.return_immediately.then_some(true);
+            configuration
         })
     } else {
         None
     };
 
-    SendMessageRequest {
-        message,
-        configuration,
-        metadata: None,
-        tenant,
+    {
+        let mut request = SendMessageRequest::new(message);
+        request.configuration = configuration;
+        request.tenant = tenant;
+        request
     }
 }
 
@@ -2987,6 +2995,7 @@ impl TextRender for SendMessageResponse {
         match self {
             SendMessageResponse::Task(task) => task.render_text(),
             SendMessageResponse::Message(message) => message.render_text(),
+            _ => "(a reply this a2acli does not know)".to_string(),
         }
     }
 }
@@ -3373,9 +3382,10 @@ async fn subscribe_with_resumption<T: a2a_client::Transport>(
             .await;
 
             match client
-                .subscribe_to_task(&SubscribeToTaskRequest {
-                    id: task_id.clone(),
-                    tenant: tenant.clone(),
+                .subscribe_to_task(&{
+                    let mut request = SubscribeToTaskRequest::new(task_id.clone());
+                    request.tenant = tenant.clone();
+                    request
                 })
                 .await
             {
@@ -3735,12 +3745,7 @@ mod tests {
                 .cloned()
                 .collect();
 
-            Ok(ListTasksResponse {
-                tasks,
-                next_page_token: String::new(),
-                page_size: 0,
-                total_size: 0,
-            })
+            Ok(ListTasksResponse::new(tasks, String::new(), 0, 0))
         }
 
         async fn cancel_task(
@@ -4619,12 +4624,7 @@ mod tests {
             transport
                 .send_message(
                     &params,
-                    &SendMessageRequest {
-                        message: Message::new(Role::User, vec![Part::text("hello")]),
-                        configuration: None,
-                        metadata: None,
-                        tenant: None,
-                    },
+                    &SendMessageRequest::new(Message::new(Role::User, vec![Part::text("hello")])),
                 )
                 .await,
         );
@@ -4632,65 +4632,28 @@ mod tests {
             transport
                 .send_streaming_message(
                     &params,
-                    &SendMessageRequest {
-                        message: Message::new(Role::User, vec![Part::text("hello")]),
-                        configuration: None,
-                        metadata: None,
-                        tenant: None,
-                    },
+                    &SendMessageRequest::new(Message::new(Role::User, vec![Part::text("hello")])),
                 )
                 .await,
         );
         assert_unsupported_operation(
             transport
-                .get_task(
-                    &params,
-                    &GetTaskRequest {
-                        id: "task-1".to_string(),
-                        history_length: None,
-                        tenant: None,
-                    },
-                )
+                .get_task(&params, &GetTaskRequest::new("task-1"))
                 .await,
         );
         assert_unsupported_operation(
             transport
-                .list_tasks(
-                    &params,
-                    &ListTasksRequest {
-                        context_id: None,
-                        status: None,
-                        page_size: None,
-                        page_token: None,
-                        history_length: None,
-                        status_timestamp_after: None,
-                        include_artifacts: None,
-                        tenant: None,
-                    },
-                )
+                .list_tasks(&params, &ListTasksRequest::default())
                 .await,
         );
         assert_unsupported_operation(
             transport
-                .cancel_task(
-                    &params,
-                    &CancelTaskRequest {
-                        id: "task-1".to_string(),
-                        metadata: None,
-                        tenant: None,
-                    },
-                )
+                .cancel_task(&params, &CancelTaskRequest::new("task-1"))
                 .await,
         );
         assert_unsupported_operation(
             transport
-                .subscribe_to_task(
-                    &params,
-                    &SubscribeToTaskRequest {
-                        id: "task-1".to_string(),
-                        tenant: None,
-                    },
-                )
+                .subscribe_to_task(&params, &SubscribeToTaskRequest::new("task-1"))
                 .await,
         );
         assert_unsupported_operation(
@@ -4747,7 +4710,7 @@ mod tests {
         );
         assert_unsupported_operation(
             transport
-                .get_extended_agent_card(&params, &GetExtendedAgentCardRequest { tenant: None })
+                .get_extended_agent_card(&params, &GetExtendedAgentCardRequest::default())
                 .await,
         );
     }
@@ -5322,12 +5285,7 @@ mod tests {
 
     #[test]
     fn test_list_tasks_render_text_empty_and_paged() {
-        let empty = ListTasksResponse {
-            tasks: vec![],
-            next_page_token: "next-token".to_string(),
-            page_size: 10,
-            total_size: 0,
-        };
+        let empty = ListTasksResponse::new(vec![], "next-token", 10, 0);
 
         let text = empty.render_text();
         assert!(text.contains("Total: 0"), "{text}");
@@ -5335,17 +5293,17 @@ mod tests {
         assert!(text.contains("Next Page Token: next-token"), "{text}");
         assert!(text.contains("Tasks: (none)"), "{text}");
 
-        let populated = ListTasksResponse {
-            tasks: vec![make_fixture_task(
+        let populated = ListTasksResponse::new(
+            vec![make_fixture_task(
                 "task-1",
                 "ctx-1",
                 TaskState::Completed,
                 "done",
             )],
-            next_page_token: String::new(),
-            page_size: 10,
-            total_size: 1,
-        };
+            String::new(),
+            10,
+            1,
+        );
 
         let text = populated.render_text();
         // An empty page token is omitted rather than rendered as a blank

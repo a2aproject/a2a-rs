@@ -354,12 +354,7 @@ fn send_message_request_rejects_part_without_content() {
 #[test]
 fn a_null_data_part_round_trips() {
     let message = a2a::Message::new(a2a::Role::Agent, vec![a2a::Part::data(JsonValue::Null)]);
-    let request = a2a::SendMessageRequest {
-        message: message.clone(),
-        configuration: None,
-        metadata: None,
-        tenant: None,
-    };
+    let request = a2a::SendMessageRequest::new(message.clone());
 
     let wire = a2a_pb::protojson_conv::to_value(&request).unwrap();
     assert_eq!(wire["message"]["parts"][0], json!({"data": null}));

@@ -151,12 +151,10 @@ async fn run(operation: &str, endpoint: &str) -> Result<Value, A2AError> {
         "send_message" => {
             let client = client_for(endpoint.to_string()).map_err(A2AError::internal)?;
             let response = client
-                .send_message(&SendMessageRequest {
-                    message: Message::new(Role::User, vec![Part::text("acts")]),
-                    configuration: None,
-                    metadata: None,
-                    tenant: None,
-                })
+                .send_message(&SendMessageRequest::new(Message::new(
+                    Role::User,
+                    vec![Part::text("acts")],
+                )))
                 .await?;
             // `SendMessageResponse` serializes with its own discriminator,
             // which is exactly what `expect_parsed: {task: ...}` addresses.
@@ -165,13 +163,7 @@ async fn run(operation: &str, endpoint: &str) -> Result<Value, A2AError> {
 
         "get_task" => {
             let client = client_for(endpoint.to_string()).map_err(A2AError::internal)?;
-            let task = client
-                .get_task(&GetTaskRequest {
-                    id: "acts".to_string(),
-                    history_length: None,
-                    tenant: None,
-                })
-                .await?;
+            let task = client.get_task(&GetTaskRequest::new("acts")).await?;
             rendered(serde_json::to_value(&task))
         }
 

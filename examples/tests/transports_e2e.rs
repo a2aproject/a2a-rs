@@ -125,12 +125,12 @@ impl RequestHandler for TestHandler {
         _ctx: &CallContext,
         _req: ListTasksRequest,
     ) -> Result<ListTasksResponse, A2AError> {
-        Ok(ListTasksResponse {
-            tasks: vec![sample_task("task-1", TaskState::Completed)],
-            next_page_token: "next-page".to_string(),
-            page_size: 1,
-            total_size: 1,
-        })
+        Ok(ListTasksResponse::new(
+            vec![sample_task("task-1", TaskState::Completed)],
+            "next-page",
+            1,
+            1,
+        ))
     }
 
     async fn cancel_task(
@@ -386,12 +386,7 @@ fn versioned_params() -> ServiceParams {
 }
 
 fn send_message_request() -> SendMessageRequest {
-    SendMessageRequest {
-        message: sample_message(Role::User, "hello"),
-        configuration: None,
-        metadata: None,
-        tenant: None,
-    }
+    SendMessageRequest::new(sample_message(Role::User, "hello"))
 }
 
 #[tokio::test]
@@ -407,25 +402,14 @@ async fn rest_transport_end_to_end() {
     let task = transport
         .get_task(
             &versioned_params(),
-            &GetTaskRequest {
-                id: "task-1".to_string(),
-                history_length: Some(2),
-                tenant: None,
-            },
+            &GetTaskRequest::new("task-1").with_history_length(2),
         )
         .await
         .unwrap();
     assert_eq!(task.id, "task-1");
 
     let not_found = transport
-        .get_task(
-            &versioned_params(),
-            &GetTaskRequest {
-                id: "missing".to_string(),
-                history_length: None,
-                tenant: None,
-            },
-        )
+        .get_task(&versioned_params(), &GetTaskRequest::new("missing"))
         .await
         .unwrap_err();
     assert_eq!(not_found.code, error_code::TASK_NOT_FOUND);
@@ -433,55 +417,32 @@ async fn rest_transport_end_to_end() {
     let list = transport
         .list_tasks(
             &versioned_params(),
-            &ListTasksRequest {
-                context_id: Some("ctx-1".to_string()),
-                status: Some(TaskState::Completed),
-                page_size: Some(10),
-                page_token: Some("page-1".to_string()),
-                history_length: Some(1),
-                status_timestamp_after: None,
-                include_artifacts: Some(true),
-                tenant: None,
-            },
+            &ListTasksRequest::default()
+                .with_context_id("ctx-1")
+                .with_status(TaskState::Completed)
+                .with_page_size(10)
+                .with_page_token("page-1")
+                .with_history_length(1)
+                .with_include_artifacts(true),
         )
         .await
         .unwrap();
     assert_eq!(list.tasks.len(), 1);
 
     let canceled = transport
-        .cancel_task(
-            &versioned_params(),
-            &CancelTaskRequest {
-                id: "task-1".to_string(),
-                metadata: None,
-                tenant: None,
-            },
-        )
+        .cancel_task(&versioned_params(), &CancelTaskRequest::new("task-1"))
         .await
         .unwrap();
     assert_eq!(canceled.status.state, TaskState::Canceled);
 
     let cancel_missing = transport
-        .cancel_task(
-            &versioned_params(),
-            &CancelTaskRequest {
-                id: "missing".to_string(),
-                metadata: None,
-                tenant: None,
-            },
-        )
+        .cancel_task(&versioned_params(), &CancelTaskRequest::new("missing"))
         .await
         .unwrap_err();
     assert_eq!(cancel_missing.code, error_code::TASK_NOT_FOUND);
 
     let subscribed = transport
-        .subscribe_to_task(
-            &versioned_params(),
-            &SubscribeToTaskRequest {
-                id: "task-1".to_string(),
-                tenant: None,
-            },
-        )
+        .subscribe_to_task(&versioned_params(), &SubscribeToTaskRequest::new("task-1"))
         .await
         .unwrap();
     let events: Vec<_> = subscribed.collect().await;
@@ -605,25 +566,14 @@ async fn jsonrpc_transport_end_to_end() {
     let task = transport
         .get_task(
             &versioned_params(),
-            &GetTaskRequest {
-                id: "task-1".to_string(),
-                history_length: Some(2),
-                tenant: None,
-            },
+            &GetTaskRequest::new("task-1").with_history_length(2),
         )
         .await
         .unwrap();
     assert_eq!(task.id, "task-1");
 
     let not_found = transport
-        .get_task(
-            &versioned_params(),
-            &GetTaskRequest {
-                id: "missing".to_string(),
-                history_length: None,
-                tenant: None,
-            },
-        )
+        .get_task(&versioned_params(), &GetTaskRequest::new("missing"))
         .await
         .unwrap_err();
     assert_eq!(not_found.code, error_code::TASK_NOT_FOUND);
@@ -631,55 +581,32 @@ async fn jsonrpc_transport_end_to_end() {
     let list = transport
         .list_tasks(
             &versioned_params(),
-            &ListTasksRequest {
-                context_id: Some("ctx-1".to_string()),
-                status: Some(TaskState::Completed),
-                page_size: Some(10),
-                page_token: Some("page-1".to_string()),
-                history_length: Some(1),
-                status_timestamp_after: None,
-                include_artifacts: Some(true),
-                tenant: None,
-            },
+            &ListTasksRequest::default()
+                .with_context_id("ctx-1")
+                .with_status(TaskState::Completed)
+                .with_page_size(10)
+                .with_page_token("page-1")
+                .with_history_length(1)
+                .with_include_artifacts(true),
         )
         .await
         .unwrap();
     assert_eq!(list.tasks.len(), 1);
 
     let canceled = transport
-        .cancel_task(
-            &versioned_params(),
-            &CancelTaskRequest {
-                id: "task-1".to_string(),
-                metadata: None,
-                tenant: None,
-            },
-        )
+        .cancel_task(&versioned_params(), &CancelTaskRequest::new("task-1"))
         .await
         .unwrap();
     assert_eq!(canceled.status.state, TaskState::Canceled);
 
     let cancel_missing = transport
-        .cancel_task(
-            &versioned_params(),
-            &CancelTaskRequest {
-                id: "missing".to_string(),
-                metadata: None,
-                tenant: None,
-            },
-        )
+        .cancel_task(&versioned_params(), &CancelTaskRequest::new("missing"))
         .await
         .unwrap_err();
     assert_eq!(cancel_missing.code, error_code::TASK_NOT_FOUND);
 
     let subscribed = transport
-        .subscribe_to_task(
-            &versioned_params(),
-            &SubscribeToTaskRequest {
-                id: "task-1".to_string(),
-                tenant: None,
-            },
-        )
+        .subscribe_to_task(&versioned_params(), &SubscribeToTaskRequest::new("task-1"))
         .await
         .unwrap();
     let events: Vec<_> = subscribed.collect().await;
@@ -769,10 +696,7 @@ async fn jsonrpc_transport_end_to_end() {
     assert_eq!(delete_missing.code, error_code::TASK_NOT_FOUND);
 
     let card = transport
-        .get_extended_agent_card(
-            &versioned_params(),
-            &GetExtendedAgentCardRequest { tenant: None },
-        )
+        .get_extended_agent_card(&versioned_params(), &GetExtendedAgentCardRequest::default())
         .await
         .unwrap();
     assert_eq!(card.name, "Test Agent");
@@ -855,22 +779,21 @@ async fn jsonrpc_transport_push_delivery_end_to_end() {
     let mut request = send_message_request();
     request.message.task_id = Some("task-rpc-push".to_string());
     request.message.context_id = Some("ctx-rpc-push".to_string());
-    request.configuration = Some(SendMessageConfiguration {
-        accepted_output_modes: None,
-        task_push_notification_config: Some(TaskPushNotificationConfig {
-            task_id: String::new(),
-            url: webhook_url.clone(),
-            id: Some("cfg-rpc".to_string()),
-            token: Some("rpc-token".to_string()),
-            authentication: Some(AuthenticationInfo {
-                scheme: "Bearer".to_string(),
-                credentials: Some("rpc-secret".to_string()),
-            }),
-            tenant: None,
-        }),
-        history_length: None,
-        return_immediately: None,
-    });
+    request.configuration = Some(
+        SendMessageConfiguration::default().with_task_push_notification_config(
+            TaskPushNotificationConfig {
+                task_id: String::new(),
+                url: webhook_url.clone(),
+                id: Some("cfg-rpc".to_string()),
+                token: Some("rpc-token".to_string()),
+                authentication: Some(AuthenticationInfo {
+                    scheme: "Bearer".to_string(),
+                    credentials: Some("rpc-secret".to_string()),
+                }),
+                tenant: None,
+            },
+        ),
+    );
 
     let response = transport
         .send_message(&versioned_params(), &request)

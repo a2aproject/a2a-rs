@@ -652,14 +652,7 @@ mod tests {
         let (url, line) = spawn_request_line_server().await;
         let transport = RestTransport::new(crate::default_reqwest_client(None).unwrap(), url);
         let _ = transport
-            .get_task(
-                &ServiceParams::new(),
-                &GetTaskRequest {
-                    id: "../admin?x=1".into(),
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&ServiceParams::new(), &GetTaskRequest::new("../admin?x=1"))
             .await;
         assert_eq!(
             line.await.unwrap(),
@@ -669,14 +662,7 @@ mod tests {
         let (url, line) = spawn_request_line_server().await;
         let transport = RestTransport::new(crate::default_reqwest_client(None).unwrap(), url);
         let _ = transport
-            .cancel_task(
-                &ServiceParams::new(),
-                &CancelTaskRequest {
-                    id: "t#1 %".into(),
-                    metadata: None,
-                    tenant: None,
-                },
-            )
+            .cancel_task(&ServiceParams::new(), &CancelTaskRequest::new("t#1 %"))
             .await;
         assert_eq!(
             line.await.unwrap(),
@@ -693,10 +679,10 @@ mod tests {
 
         let (url, line) = spawn_request_line_server().await;
         let transport = RestTransport::new(crate::default_reqwest_client(None).unwrap(), url);
-        let req = GetTaskRequest {
-            id: "t1".into(),
-            history_length: None,
-            tenant: tenant.clone(),
+        let req = {
+            let mut request = GetTaskRequest::new("t1");
+            request.tenant = tenant.clone();
+            request
         };
         let _ = transport.get_task(&params, &req).await;
         assert_eq!(line.await.unwrap(), "GET /a2a/acme%20eu/tasks/t1 HTTP/1.1");
@@ -716,7 +702,11 @@ mod tests {
 
         let (url, line) = spawn_request_line_server().await;
         let transport = RestTransport::new(crate::default_reqwest_client(None).unwrap(), url);
-        let req = GetExtendedAgentCardRequest { tenant };
+        let req = {
+            let mut request = GetExtendedAgentCardRequest::default();
+            request.tenant = tenant;
+            request
+        };
         let _ = transport.get_extended_agent_card(&params, &req).await;
         assert_eq!(
             line.await.unwrap(),
@@ -725,11 +715,7 @@ mod tests {
 
         let (url, line) = spawn_request_line_server().await;
         let transport = RestTransport::new(crate::default_reqwest_client(None).unwrap(), url);
-        let req = GetTaskRequest {
-            id: "t1".into(),
-            history_length: None,
-            tenant: Some(String::new()),
-        };
+        let req = GetTaskRequest::new("t1").with_tenant(String::new());
         let _ = transport.get_task(&params, &req).await;
         assert_eq!(line.await.unwrap(), "GET /a2a/tasks/t1 HTTP/1.1");
     }
@@ -744,16 +730,8 @@ mod tests {
         let _ = transport
             .list_tasks(
                 &ServiceParams::new(),
-                &ListTasksRequest {
-                    context_id: None,
-                    status: None,
-                    page_size: None,
-                    page_token: None,
-                    history_length: None,
-                    status_timestamp_after: Some("2025-01-01T00:00:00.5Z".parse().unwrap()),
-                    include_artifacts: None,
-                    tenant: None,
-                },
+                &ListTasksRequest::default()
+                    .with_status_timestamp_after("2025-01-01T00:00:00.5Z".parse().unwrap()),
             )
             .await;
         assert_eq!(
@@ -971,10 +949,7 @@ mod tests {
         let mut stream = Transport::subscribe_to_task(
             &transport,
             &ServiceParams::new(),
-            &SubscribeToTaskRequest {
-                id: "task-1".into(),
-                tenant: None,
-            },
+            &SubscribeToTaskRequest::new("task-1"),
         )
         .await
         .unwrap();
