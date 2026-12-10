@@ -54,6 +54,8 @@ fn empty_part_message() -> proto::Message {
     }
 }
 
+// A 1.0 task, so it carries the history that 1.1 deprecates.
+#[allow(deprecated)]
 fn empty_part_task() -> proto::Task {
     proto::Task {
         id: "task-1".to_string(),

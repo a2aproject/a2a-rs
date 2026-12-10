@@ -5,6 +5,11 @@
 //!
 //! These functions handle the mapping between the hand-written serde types
 //! in the `a2a` crate and the prost-generated types from `a2a.proto`.
+//!
+//! The proto is the 1.1 one, but `a2a` has no 1.1 fields yet (#645): they are
+//! written at their defaults, and the 1.0 fields that 1.1 deprecates are still
+//! the ones read and written.
+#![allow(deprecated)]
 
 use crate::proto;
 use a2a::A2AError;
@@ -384,6 +389,10 @@ pub fn to_proto_artifact(a: &Artifact) -> proto::Artifact {
         parts: a.parts.iter().map(to_proto_part).collect(),
         metadata: opt_metadata_to_proto(&a.metadata),
         extensions: a.extensions.clone().unwrap_or_default(),
+        start_generation: 0,
+        end_generation: 0,
+        role: proto::Role::Unspecified as i32,
+        updated_at: None,
     }
 }
 
@@ -423,6 +432,10 @@ pub fn to_proto_task(t: &Task) -> proto::Task {
             .map(|h| h.iter().map(to_proto_message).collect())
             .unwrap_or_default(),
         metadata: opt_metadata_to_proto(&t.metadata),
+        timeline: Vec::new(),
+        generation: 0,
+        updated_at: None,
+        created_at: None,
     }
 }
 
@@ -482,6 +495,7 @@ pub fn to_proto_task_push_notification_config(
         url: c.url.clone(),
         token: c.token.clone().unwrap_or_default(),
         authentication: c.authentication.as_ref().map(to_proto_authentication_info),
+        protocol_version: String::new(),
     }
 }
 
@@ -514,6 +528,8 @@ pub fn to_proto_send_message_configuration(
             .map(to_proto_task_push_notification_config),
         history_length: c.history_length,
         return_immediately: c.return_immediately.unwrap_or(false),
+        if_generation_match: None,
+        task_view: proto::TaskView::Unspecified as i32,
     }
 }
 
@@ -552,6 +568,7 @@ pub fn to_proto_send_message_request(r: &SendMessageRequest) -> proto::SendMessa
             .as_ref()
             .map(to_proto_send_message_configuration),
         metadata: opt_metadata_to_proto(&r.metadata),
+        artifact_updates: Vec::new(),
     }
 }
 
@@ -580,6 +597,8 @@ pub fn to_proto_get_task_request(r: &GetTaskRequest) -> proto::GetTaskRequest {
         tenant: r.tenant.clone().unwrap_or_default(),
         id: r.id.clone(),
         history_length: r.history_length,
+        current_generation: None,
+        view: proto::TaskView::Unspecified as i32,
     }
 }
 
@@ -603,6 +622,7 @@ pub fn to_proto_list_tasks_request(r: &ListTasksRequest) -> proto::ListTasksRequ
             .as_ref()
             .and_then(to_proto_timestamp),
         include_artifacts: r.include_artifacts,
+        view: proto::TaskView::Unspecified as i32,
     }
 }
 
@@ -667,6 +687,7 @@ pub fn to_proto_subscribe_to_task_request(
     proto::SubscribeToTaskRequest {
         tenant: r.tenant.clone().unwrap_or_default(),
         id: r.id.clone(),
+        last_seen_generation: None,
     }
 }
 
@@ -829,6 +850,8 @@ pub fn to_proto_task_status_update_event(
         context_id: e.context_id.clone(),
         status: Some(to_proto_task_status(&e.status)),
         metadata: opt_metadata_to_proto(&e.metadata),
+        generation: 0,
+        timestamp: None,
     }
 }
 
@@ -859,6 +882,7 @@ pub fn to_proto_task_artifact_update_event(
         append: e.append.unwrap_or(false),
         last_chunk: e.last_chunk.unwrap_or(false),
         metadata: opt_metadata_to_proto(&e.metadata),
+        generation: 0,
     }
 }
 
@@ -920,7 +944,10 @@ pub fn from_proto_stream_response(
                     .map_err(|v| within("artifactUpdate", v))?,
             ))
         }
-        None => None,
+        // Read as unknown kinds, which clients skip, until `a2a` has them (#645).
+        Some(proto::stream_response::Payload::MessageUpdate(_))
+        | Some(proto::stream_response::Payload::Error(_))
+        | None => None,
     })
 }
 
@@ -982,6 +1009,7 @@ pub fn to_proto_agent_capabilities(c: &AgentCapabilities) -> proto::AgentCapabil
             .map(|exts| exts.iter().map(to_proto_agent_extension).collect())
             .unwrap_or_default(),
         extended_agent_card: c.extended_agent_card,
+        user_artifacts: None,
     }
 }
 
@@ -1190,7 +1218,6 @@ pub fn from_proto_security_requirement(r: &proto::SecurityRequirement) -> Securi
 // OAuthFlows
 // ---------------------------------------------------------------------------
 
-#[allow(deprecated)]
 pub fn to_proto_oauth_flows(f: &OAuthFlows) -> proto::OAuthFlows {
     let flow = match f {
         OAuthFlows::AuthorizationCode(ac) => Some(proto::o_auth_flows::Flow::AuthorizationCode(
@@ -1237,7 +1264,6 @@ pub fn to_proto_oauth_flows(f: &OAuthFlows) -> proto::OAuthFlows {
     proto::OAuthFlows { flow }
 }
 
-#[allow(deprecated)]
 pub fn from_proto_oauth_flows(f: &proto::OAuthFlows) -> Option<OAuthFlows> {
     match &f.flow {
         Some(proto::o_auth_flows::Flow::AuthorizationCode(ac)) => {
@@ -1617,6 +1643,7 @@ mod tests {
             message: Some(proto::Message::default()),
             configuration: None,
             metadata: None,
+            ..Default::default()
         };
         let back = from_proto_send_message_request(&proto).unwrap();
         assert!(back.tenant.is_none());
@@ -1674,6 +1701,7 @@ mod tests {
             history_length: None,
             status_timestamp_after: None,
             include_artifacts: Some(false),
+            ..Default::default()
         };
 
         let back = from_proto_list_tasks_request(&proto);

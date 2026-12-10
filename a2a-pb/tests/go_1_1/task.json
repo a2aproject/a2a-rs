@@ -1,0 +1,105 @@
+{
+  "id": "task-1",
+  "contextId": "ctx-1",
+  "status": {
+    "state": "TASK_STATE_WORKING",
+    "message": {
+      "messageId": "m2",
+      "contextId": "ctx-1",
+      "taskId": "task-1",
+      "role": "ROLE_AGENT",
+      "parts": [
+        {
+          "text": "working on it"
+        }
+      ]
+    },
+    "timestamp": "2026-12-01T10:00:02Z"
+  },
+  "artifacts": [
+    {
+      "artifactId": "a1",
+      "name": "report",
+      "description": "the report",
+      "parts": [
+        {
+          "text": "draft",
+          "filename": "report.txt",
+          "mediaType": "text/plain"
+        }
+      ],
+      "extensions": [
+        "https://example.com/ext"
+      ],
+      "startGeneration": "2",
+      "endGeneration": "4",
+      "role": "ROLE_AGENT",
+      "updatedAt": "2026-12-01T10:00:03.250Z"
+    }
+  ],
+  "history": [
+    {
+      "messageId": "m1",
+      "contextId": "ctx-1",
+      "taskId": "task-1",
+      "role": "ROLE_USER",
+      "parts": [
+        {
+          "text": "hello"
+        }
+      ]
+    },
+    {
+      "messageId": "m2",
+      "contextId": "ctx-1",
+      "taskId": "task-1",
+      "role": "ROLE_AGENT",
+      "parts": [
+        {
+          "text": "working on it"
+        }
+      ]
+    }
+  ],
+  "timeline": [
+    {
+      "message": {
+        "messageId": "m1",
+        "contextId": "ctx-1",
+        "taskId": "task-1",
+        "role": "ROLE_USER",
+        "parts": [
+          {
+            "text": "hello"
+          }
+        ]
+      },
+      "generation": "1",
+      "timestamp": "2026-12-01T10:00:00Z"
+    },
+    {
+      "status": {
+        "state": "TASK_STATE_WORKING",
+        "message": {
+          "messageId": "m2",
+          "contextId": "ctx-1",
+          "taskId": "task-1",
+          "role": "ROLE_AGENT",
+          "parts": [
+            {
+              "text": "working on it"
+            }
+          ]
+        }
+      },
+      "generation": "3",
+      "timestamp": "2026-12-01T10:00:02Z"
+    }
+  ],
+  "metadata": {
+    "origin": "go"
+  },
+  "generation": "5",
+  "updatedAt": "2026-12-01T10:00:03.250Z",
+  "createdAt": "2026-12-01T10:00:00Z"
+}

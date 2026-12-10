@@ -40,6 +40,17 @@ service A2AService {
       }
     };
   }
+  // Establishes a bidirectional stream for live interaction.
+  rpc SendLiveMessage(stream StreamRequest) returns (stream StreamResponse) {
+    option (google.api.http) = {
+      post: "/message:live"
+      body: "*"
+      additional_bindings: {
+        post: "/{tenant}/message:live"
+        body: "*"
+      }
+    };
+  }
 
   // Gets the latest state of a task.
   rpc GetTask(GetTaskRequest) returns (Task) {
@@ -147,17 +158,27 @@ message SendMessageConfiguration {
   // Configuration for the agent to send push notifications for task updates.
   // Task id should be empty when sending this configuration in a `SendMessage` request.
   TaskPushNotificationConfig task_push_notification_config = 2;
-  // The maximum number of most recent messages from the task's history to retrieve in
-  // the response. An unset value means the client does not impose any limit. A
-  // value of zero is a request to not include any messages. The server MUST NOT
-  // return more messages than the provided value, but MAY apply a lower limit.
-  optional int32 history_length = 3;
+  // Deprecated: set `task_view` instead. The maximum number of most recent
+  // messages from the task's history to retrieve in the response. An unset value
+  // means the client does not impose any limit. A value of zero is a request to
+  // not include any messages. The server MUST NOT return more messages than the
+  // provided value, but MAY apply a lower limit. Removed in 2.0. See ADR-002.
+  optional int32 history_length = 3 [deprecated = true];
   // If `true`, the operation returns immediately after creating the task,
   // even if processing is still in progress.
   // If `false` (default), the operation MUST wait until the task reaches a
   // terminal (`COMPLETED`, `FAILED`, `CANCELED`, `REJECTED`) or interrupted
   // (`INPUT_REQUIRED`, `AUTH_REQUIRED`) state before returning.
   bool return_immediately = 4;
+  // Optional. If set, the server MUST reject the request with an appropriate
+  // error (HTTP 409 Conflict / gRPC ABORTED) if the task's
+  // current generation does not equal this value at the time the message is
+  // processed. Use this to implement optimistic concurrency control and
+  // prevent lost-update races when multiple clients interact with the same task.
+  optional int64 if_generation_match = 5;
+  // Optional. Controls which fields to return when the response includes a
+  // `Task`. Defaults to `TASK_VIEW_FULL`.
+  TaskView task_view = 6;
 }
 
 // `Task` is the core unit of action for A2A. It has a current status
@@ -176,14 +197,50 @@ message Task {
   // A set of output artifacts for a `Task`.
   repeated Artifact artifacts = 4;
   // protolint:disable REPEATED_FIELD_NAMES_PLURALIZED
-  // The history of interactions from a `Task`.
-  repeated Message history = 5;
+  // Deprecated: read the task `timeline` instead, which records the interaction
+  // (agent status entries and client messages) in generation order. Servers
+  // continue to populate `history` throughout the v1.x line for backward
+  // compatibility; it is removed in 2.0. See ADR-002.
+  repeated Message history = 5 [deprecated = true];
+  // Optional. The coherent, generation-ordered record of the interaction: agent
+  // status entries and client messages. Each status entry corresponds to a
+  // `TaskStatusUpdateEvent` already delivered on the wire, so no new event type
+  // is required to stream it. See ADR-002.
+  repeated TimelineEntry timeline = 8;
   // protolint:enable REPEATED_FIELD_NAMES_PLURALIZED
   // A key/value object to store custom metadata about a task.
   google.protobuf.Struct metadata = 6;
+  // Sequentially increasing counter incremented by exactly 1 by the server on
+  // every state-changing mutation to this task, with each mutation mapping 1:1
+  // to one event. Mutations include: a status update recorded as a
+  // `TimelineEntry` (any `TaskStatusUpdateEvent`, including a progress message
+  // that does not change `TaskState`); and an `Artifact` addition or update.
+  // Starts at 1 when the task is created.
+  // May be used for event ordering, long-polling, and optimistic concurrency.
+  int64 generation = 7;
+  // ISO 8601 Timestamp when this task was last updated: the task's "last activity"
+  // time. The server MUST set it when the task is created and on every mutation
+  // that advances `generation`, whether that is a timeline entry or an artifact
+  // update, and MUST keep it non-decreasing. Informational — `generation`, not
+  // this value, orders events and guards concurrency.
+  // Example: "2023-10-27T10:00:00Z"
+  google.protobuf.Timestamp updated_at = 9;
+  // ISO 8601 Timestamp when this task was created. The server SHOULD set it when
+  // the task is created, and it never changes afterwards. Being immutable, it is
+  // the key `ListTasks` orders by: a task cannot move between pages while a client
+  // is paging through results. Example: "2023-10-27T10:00:00Z"
+  google.protobuf.Timestamp created_at = 10;
 }
 
 // Defines the possible lifecycle states of a `Task`.
+//
+// States are either terminal or non-terminal. Terminal states (COMPLETED,
+// FAILED, CANCELED, REJECTED) end the task: the server accepts no further
+// messages or updates for it. Non-terminal states, including the interrupted
+// states INPUT_REQUIRED and AUTH_REQUIRED, leave the task lifecycle under the
+// server's control: the server may continue processing the task and transition
+// it to another state (including out of an interrupted state) without a message
+// from the client, and may accept further messages.
 enum TaskState {
   // The task is in an unknown or indeterminate state.
   TASK_STATE_UNSPECIFIED = 0;
@@ -213,9 +270,13 @@ message TaskStatus {
   TaskState state = 1 [(google.api.field_behavior) = REQUIRED];
   // A message associated with the status.
   Message message = 2;
-  // ISO 8601 Timestamp when the status was recorded.
-  // Example: "2023-10-27T10:00:00Z"
-  google.protobuf.Timestamp timestamp = 3;
+  // Deprecated: read `TimelineEntry.timestamp` for a timeline entry's time,
+  // `TaskStatusUpdateEvent.timestamp` for a status event's time, or
+  // `Task.updated_at` for the task's last activity. Servers continue to populate
+  // this field throughout the v1.x line for backward compatibility; it is removed
+  // in 2.0.
+  // ISO 8601 Timestamp when the status was recorded. Example: "2023-10-27T10:00:00Z"
+  google.protobuf.Timestamp timestamp = 3 [deprecated = true];
 }
 
 // `Part` represents a container for a section of communication content.
@@ -278,7 +339,8 @@ message Message {
 
 // Artifacts represent task outputs.
 message Artifact {
-  // Unique identifier (e.g. UUID) for the artifact. It must be unique within a task.
+  // Unique identifier (e.g. UUID) for the artifact. It must be unique within a
+  // task, and identifies the artifact for updates regardless of who wrote it.
   string artifact_id = 1 [(google.api.field_behavior) = REQUIRED];
   // A human readable name for the artifact.
   string name = 2;
@@ -290,6 +352,83 @@ message Artifact {
   google.protobuf.Struct metadata = 5;
   // The URIs of extensions that are present or contributed to this Artifact.
   repeated string extensions = 6;
+  // Optional. The task `generation` at which this artifact first appeared.
+  int64 start_generation = 7;
+  // Optional. The task `generation` of the latest update to this artifact. Set
+  // together with `start_generation` when the artifact is created (the two are
+  // equal for an artifact written in a single update), then advanced to the
+  // `generation` of each later `TaskArtifactUpdateEvent` for this artifact. The
+  // update with `last_chunk` set to true fixes its final value.
+  int64 end_generation = 8;
+  // Optional. Records who originally created this artifact, rather than acting
+  // as part of its identity. Servers populate it on stored and emitted
+  // `Artifact`s: `ROLE_USER` for client-written artifacts and `ROLE_AGENT` for
+  // agent outputs. Consumers treat `ROLE_UNSPECIFIED` as `ROLE_AGENT` for
+  // compatibility with artifacts written before 1.1.
+  Role role = 9;
+  // ISO 8601 Timestamp when this artifact was last created or updated; the server
+  // MUST set it, to the time of the latest chunk or revision (including for
+  // client-written artifacts). Because the whole `Artifact` travels in a
+  // `TaskArtifactUpdateEvent`, this is also that event's time, which is why the
+  // event carries no `timestamp` of its own. Informational: it is not an ordering
+  // key — `generation` orders artifacts. Example: "2023-10-27T10:00:00Z"
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+// `TimelineEntry` is a single, generation-ordered entry in a task's timeline.
+// The timeline is the coherent, replayable record of the interaction on the
+// wire: agent status progression (each `TaskStatus` carrying the agent's
+// `message` and state) interleaved with client messages, in the order they
+// occurred. Agent status entries are delivered on the wire by the existing
+// `TaskStatusUpdateEvent`, so the timeline needs no new event type. The `entry`
+// is a `oneof` so additional entry kinds can be added later; clients MUST fail
+// open and skip an entry whose `entry` kind they do not recognise (its
+// `generation` is still accounted for). See ADR-002.
+message TimelineEntry {
+  // The content of this timeline entry.
+  oneof entry {
+    // A standalone message recorded in the timeline, used for client input
+    // (`ROLE_USER`). Agent messages are carried by `status` entries.
+    Message message = 1;
+    // An agent status recorded in the timeline: the state plus the agent's
+    // `message` at that point. Streamed via `TaskStatusUpdateEvent`.
+    TaskStatus status = 2;
+  }
+  // The task's `generation` at the point this entry was appended. Entries are
+  // ordered by this value, establishing a total order independent of wall-clock
+  // time. These values are monotonic but NOT contiguous: other mutations
+  // (notably `Artifact` updates) also advance `generation`, so gaps between
+  // entries are expected, and artifacts are placed relative to entries via their
+  // `start_generation`/`end_generation` (see `Task.generation`).
+  int64 generation = 3;
+  // ISO 8601 Timestamp when this entry was recorded; the server MUST set it on
+  // every timeline entry it returns. It equals the `timestamp` on the event that
+  // delivered this entry, so a timeline assembled from the stream matches one read
+  // from a snapshot. Informational only: entries are ordered by `generation`,
+  // never by this value. Replaces the deprecated `TaskStatus.timestamp`.
+  // Example: "2023-10-27T10:00:00Z"
+  google.protobuf.Timestamp timestamp = 4;
+}
+
+// An event sent by the server to notify clients of a new message added to the task (e.g. client input).
+// Emitted only to clients that negotiated a compatible protocol version (>= 1.1).
+message TaskMessageUpdateEvent {
+  // The ID of the task that the message belongs to.
+  string task_id = 1 [(google.api.field_behavior) = REQUIRED];
+  // The ID of the context that this task belongs to.
+  string context_id = 2 [(google.api.field_behavior) = REQUIRED];
+  // The message that was appended to the task.
+  Message message = 3 [(google.api.field_behavior) = REQUIRED];
+  // Optional. Metadata associated with the message update.
+  google.protobuf.Struct metadata = 4;
+  // The task's `generation` after this message was appended, allowing clients
+  // to order it correctly in the timeline and detect missed events.
+  int64 generation = 5;
+  // ISO 8601 Timestamp when this mutation occurred; the server MUST set it.
+  // Informational only: events are ordered by `generation`, never by this value.
+  // A client folding this event into a local timeline uses it as the resulting
+  // `TimelineEntry.timestamp`. Example: "2023-10-27T10:00:00Z"
+  google.protobuf.Timestamp timestamp = 6;
 }
 
 // An event sent by the agent to notify the client of a change in a task's status.
@@ -302,6 +441,17 @@ message TaskStatusUpdateEvent {
   TaskStatus status = 3 [(google.api.field_behavior) = REQUIRED];
   // Optional. Metadata associated with the task update.
   google.protobuf.Struct metadata = 4;
+  // The task's generation after this update was applied. Clients can use this
+  // to detect missed events (a gap in generation values) and to correlate
+  // events with a specific task snapshot.
+  int64 generation = 5;
+  // ISO 8601 Timestamp when this mutation occurred; the server MUST set it.
+  // Informational only: events are ordered by `generation`, never by this value.
+  // A client folding this event into a local timeline uses it as the resulting
+  // `TimelineEntry.timestamp`. Replaces the deprecated `status.timestamp` as this
+  // event's time; while both are populated the two MUST be equal.
+  // Example: "2023-10-27T10:00:00Z"
+  google.protobuf.Timestamp timestamp = 6;
 }
 
 // A task delta where an artifact has been generated.
@@ -313,12 +463,16 @@ message TaskArtifactUpdateEvent {
   // The artifact that was generated or updated.
   Artifact artifact = 3 [(google.api.field_behavior) = REQUIRED];
   // If true, the content of this artifact should be appended to a previously
-  // sent artifact with the same ID.
+  // sent artifact with the same `artifact_id`.
   bool append = 4;
   // If true, this is the final chunk of the artifact.
   bool last_chunk = 5;
   // Optional. Metadata associated with the artifact update.
   google.protobuf.Struct metadata = 6;
+  // The task's generation after this artifact update was applied. Clients can
+  // use this to detect missed events (a gap in generation values) and to
+  // correlate events with a specific task snapshot.
+  int64 generation = 7;
 }
 
 // Defines authentication details, used for push notifications.
@@ -334,14 +488,20 @@ message AuthenticationInfo {
 // Declares a combination of a target URL, transport and protocol version for interacting with the agent.
 // This allows agents to expose the same functionality over multiple protocol binding mechanisms.
 message AgentInterface {
-  // The URL where this interface is available. Must be a valid absolute HTTPS URL in production.
-  // Example: "https://api.example.com/a2a/v1", "https://grpc.example.com/a2a"
+  // The URL or address where this interface is available. For HTTP-based transports, must be a valid absolute
+  // HTTPS URL in production. For gRPC, the address should be in the format "hostname:port".
+  // Example: "https://api.example.com/a2a/v1", "grpc.example.com:443"
   string url = 1 [(google.api.field_behavior) = REQUIRED];
   // The protocol binding supported at this URL. This is an open form string, to be
   // easily extended for other protocol bindings. The core ones officially
   // supported are `JSONRPC`, `GRPC` and `HTTP+JSON`.
   string protocol_binding = 2 [(google.api.field_behavior) = REQUIRED];
-  // Tenant ID to be used in the request when calling the agent.
+  // Optional. An opaque string used for routing requests to a specific agent
+  // or tenant when multiple agents are served behind a single A2A endpoint.
+  // When set, clients MUST include this value in the `tenant` field of all
+  // request messages sent to this interface. The server is responsible for
+  // interpreting the value and routing requests accordingly; the protocol
+  // does not define its format or semantics.
   string tenant = 3;
   // The version of the A2A protocol this interface exposes.
   // Use the latest supported minor version per major version.
@@ -412,6 +572,9 @@ message AgentCapabilities {
   repeated AgentExtension extensions = 3;
   // Indicates if the agent supports providing an extended agent card when authenticated.
   optional bool extended_agent_card = 4;
+  // Indicates if the agent accepts client-written artifacts (`ROLE_USER`) in
+  // `SendMessageRequest.artifact_updates`.
+  optional bool user_artifacts = 5;
 }
 
 // A declaration of a protocol extension supported by an Agent.
@@ -462,7 +625,8 @@ message AgentCardSignature {
 
 // A container associating a push notification configuration with a specific task.
 message TaskPushNotificationConfig {
-  // Optional. Tenant ID.
+  // Optional. Opaque routing identifier. Must match the `tenant` value from
+  // the selected `AgentInterface` in the Agent Card when that field is set.
   string tenant = 1;
   // The push notification configuration details.
   // A unique identifier (e.g. UUID) for this push notification configuration.
@@ -475,6 +639,10 @@ message TaskPushNotificationConfig {
   string token = 5;
   // Authentication information required to send the notification.
   AuthenticationInfo authentication = 6;
+  // Optional. The A2A protocol version to use when delivering the notification.
+  // Defaults to the version of the request that created the configuration,
+  // or "1.0" if unset.
+  string protocol_version = 7;
 }
 
 // protolint:disable REPEATED_FIELD_NAMES_PLURALIZED
@@ -640,32 +808,84 @@ message DeviceCodeOAuthFlow {
 
 // Represents a request for the `SendMessage` method.
 message SendMessageRequest {
-  // Optional. Tenant ID, provided as a path parameter.
+  // Optional. Opaque routing identifier. Must match the `tenant` value from
+  // the selected `AgentInterface` in the Agent Card when that field is set.
   string tenant = 1;
-  // The message to send to the agent.
-  Message message = 2 [(google.api.field_behavior) = REQUIRED];
+  // The message to send to the agent. Required when creating a task (when no
+  // `task_id` is provided); may be omitted only when sending `artifact_updates`
+  // to an existing task.
+  Message message = 2;
   // Configuration for the send request.
   SendMessageConfiguration configuration = 3;
   // A flexible key-value map for passing additional context or parameters.
   google.protobuf.Struct metadata = 4;
+  // Optional. Client-written artifact updates to send alongside `message` (for
+  // example, initial input artifacts when creating a task) or on their own to
+  // an existing task. Requires `AgentCard.capabilities.user_artifacts` to be
+  // `true`. The `generation` field on each update is owned by the server:
+  // clients MUST leave it unset and servers MUST ignore any value sent.
+  repeated TaskArtifactUpdateEvent artifact_updates = 5;
+}
+
+// A wrapper object used in streaming operations to encapsulate different types of client input.
+// New `payload` kinds MAY be added in future minor versions. A server that
+// receives a request whose payload kind it does not recognise MUST reject that
+// request (on a live stream, with a `StreamError`) rather than terminating the
+// stream.
+message StreamRequest {
+  // Optional. Opaque routing identifier. Must match the `tenant` value from
+  // the selected `AgentInterface` in the Agent Card when that field is set.
+  string tenant = 1;
+  // The payload of the stream request.
+  oneof payload {
+    // Send a message and/or client-written artifact updates on the stream,
+    // optionally with per-request configuration.
+    SendMessageRequest request = 2;
+    // Attach to an existing task. Only valid as the first request of a stream;
+    // a server that receives it later MUST reject it with a `StreamError`.
+    SubscribeToTaskRequest subscribe = 3;
+  }
+}
+
+// Defines which `Task` fields are returned to a client. Follows view
+// enumeration pattern from [AIP-157](https://google.aip.dev/157).
+enum TaskView {
+  // Not set. The request's default applies.
+  TASK_VIEW_UNSPECIFIED = 0;
+  // All fields.
+  TASK_VIEW_FULL = 1;
+  // All fields except `artifacts`, `history`, and `timeline`. Fields added to
+  // `Task` in future versions may also be left out.
+  TASK_VIEW_SUMMARY = 2;
 }
 
 // Represents a request for the `GetTask` method.
 message GetTaskRequest {
-  // Optional. Tenant ID, provided as a path parameter.
+  // Optional. Opaque routing identifier. Must match the `tenant` value from
+  // the selected `AgentInterface` in the Agent Card when that field is set.
   string tenant = 1;
   // The resource ID of the task to retrieve.
   string id = 2 [(google.api.field_behavior) = REQUIRED];
-  // The maximum number of most recent messages from the task's history to retrieve. An
-  // unset value means the client does not impose any limit. A value of zero is
-  // a request to not include any messages. The server MUST NOT return more
-  // messages than the provided value, but MAY apply a lower limit.
-  optional int32 history_length = 3;
+  // Deprecated: set `view` instead. The maximum number of most recent
+  // messages from the task's history to retrieve. An unset value means the
+  // client does not impose any limit. A value of zero is a request to not
+  // include any messages. The server MUST NOT return more messages than the
+  // provided value, but MAY apply a lower limit. Removed in 2.0. See ADR-002.
+  optional int32 history_length = 3 [deprecated = true];
+  // Optional. If set, the server SHOULD NOT return until the task's generation
+  // is strictly greater than this value, enabling efficient long-polling.
+  // The server MAY return earlier (e.g. on timeout) with the current task state.
+  // If the task's current generation already exceeds this value the server
+  // MUST return immediately.
+  optional int64 current_generation = 4;
+  // Optional. Controls which task fields to return. Defaults to `TASK_VIEW_FULL`.
+  TaskView view = 5;
 }
 
 // Parameters for listing tasks with optional filtering criteria.
 message ListTasksRequest {
-  // Tenant ID, provided as a path parameter.
+  // Optional. Opaque routing identifier. Must match the `tenant` value from
+  // the selected `AgentInterface` in the Agent Card when that field is set.
   string tenant = 1;
   // Filter tasks by context ID to get tasks from a specific conversation or session.
   string context_id = 2;
@@ -680,14 +900,23 @@ message ListTasksRequest {
   // `ListTasksResponse.next_page_token`.
   // Provide this to retrieve the subsequent page.
   string page_token = 5;
-  // The maximum number of messages to include in each task's history.
-  optional int32 history_length = 6;
+  // Deprecated: set `view` instead. The maximum number of messages to
+  // include in each task's history. Removed in 2.0. See ADR-002.
+  optional int32 history_length = 6 [deprecated = true];
+  // Deprecated: this filters on `TaskStatus.timestamp`, which is itself
+  // deprecated. Servers continue to honour it throughout the v1.x line; both are
+  // removed in 2.0.
   // Filter tasks which have a status updated after the provided timestamp in ISO 8601 format (e.g., "2023-10-27T10:00:00Z").
   // Only tasks with a status timestamp time greater than or equal to this value will be returned.
-  google.protobuf.Timestamp status_timestamp_after = 7;
-  // Whether to include artifacts in the returned tasks.
-  // Defaults to false to reduce payload size.
-  optional bool include_artifacts = 8;
+  google.protobuf.Timestamp status_timestamp_after = 7 [deprecated = true];
+  // Deprecated: use `view` instead. Whether to include artifacts in the returned tasks.
+  // Defaults to false to reduce payload size. Ignored when `view` is set.
+  optional bool include_artifacts = 8 [deprecated = true];
+  // Optional. Controls which task fields to return. If unset, the server
+  // defaults to compatibility behavior where artifact and history inclusion
+  // are controlled by `include_artifacts` and `history_length` respectively,
+  // and `timeline` is not returned.
+  TaskView view = 9;
 }
 
 // Result object for `ListTasks` method containing an array of tasks and pagination information.
@@ -704,7 +933,8 @@ message ListTasksResponse {
 
 // Represents a request for the `CancelTask` method.
 message CancelTaskRequest {
-  // Optional. Tenant ID, provided as a path parameter.
+  // Optional. Opaque routing identifier. Must match the `tenant` value from
+  // the selected `AgentInterface` in the Agent Card when that field is set.
   string tenant = 1;
   // The resource ID of the task to cancel.
   string id = 2 [(google.api.field_behavior) = REQUIRED];
@@ -714,7 +944,8 @@ message CancelTaskRequest {
 
 // Represents a request for the `GetTaskPushNotificationConfig` method.
 message GetTaskPushNotificationConfigRequest {
-  // Optional. Tenant ID, provided as a path parameter.
+  // Optional. Opaque routing identifier. Must match the `tenant` value from
+  // the selected `AgentInterface` in the Agent Card when that field is set.
   string tenant = 1;
   // The parent task resource ID.
   string task_id = 2 [(google.api.field_behavior) = REQUIRED];
@@ -724,7 +955,8 @@ message GetTaskPushNotificationConfigRequest {
 
 // Represents a request for the `DeleteTaskPushNotificationConfig` method.
 message DeleteTaskPushNotificationConfigRequest {
-  // Optional. Tenant ID, provided as a path parameter.
+  // Optional. Opaque routing identifier. Must match the `tenant` value from
+  // the selected `AgentInterface` in the Agent Card when that field is set.
   string tenant = 1;
   // The parent task resource ID.
   string task_id = 2 [(google.api.field_behavior) = REQUIRED];
@@ -734,15 +966,22 @@ message DeleteTaskPushNotificationConfigRequest {
 
 // Represents a request for the `SubscribeToTask` method.
 message SubscribeToTaskRequest {
-  // Optional. Tenant ID, provided as a path parameter.
+  // Optional. Opaque routing identifier. Must match the `tenant` value from
+  // the selected `AgentInterface` in the Agent Card when that field is set.
   string tenant = 1;
   // The resource ID of the task to subscribe to.
   string id = 2 [(google.api.field_behavior) = REQUIRED];
+  // Optional. A hint to resume after this `generation`: when set, the server
+  // MUST either continue the stream from that `generation` or open with a
+  // `Task` snapshot. When unset, the server MUST open with a `Task` snapshot
+  // and stream onward from it.
+  optional int64 last_seen_generation = 3;
 }
 
 // Represents a request for the `ListTaskPushNotificationConfigs` method.
 message ListTaskPushNotificationConfigsRequest {
-  // Optional. Tenant ID, provided as a path parameter.
+  // Optional. Opaque routing identifier. Must match the `tenant` value from
+  // the selected `AgentInterface` in the Agent Card when that field is set.
   string tenant = 4;
   // The parent task resource ID.
   string task_id = 1 [(google.api.field_behavior) = REQUIRED];
@@ -756,7 +995,8 @@ message ListTaskPushNotificationConfigsRequest {
 
 // Represents a request for the `GetExtendedAgentCard` method.
 message GetExtendedAgentCardRequest {
-  // Optional. Tenant ID, provided as a path parameter.
+  // Optional. Opaque routing identifier. Must match the `tenant` value from
+  // the selected `AgentInterface` in the Agent Card when that field is set.
   string tenant = 1;
 }
 
@@ -772,6 +1012,9 @@ message SendMessageResponse {
 }
 
 // A wrapper object used in streaming operations to encapsulate different types of response data.
+// New `payload` kinds MAY be added in future minor versions. A client that
+// receives a response whose payload kind it does not recognise MUST skip it and
+// continue reading the stream, rather than failing or closing the stream.
 message StreamResponse {
   // The payload of the stream response.
   oneof payload {
@@ -783,7 +1026,36 @@ message StreamResponse {
     TaskStatusUpdateEvent status_update = 3;
     // An event indicating a task artifact update.
     TaskArtifactUpdateEvent artifact_update = 4;
+    // An event indicating a new message was appended to the task (e.g. client input).
+    TaskMessageUpdateEvent message_update = 5;
+    // A non-fatal rejection of a single client request on the uplink.
+    StreamError error = 6;
   }
+}
+
+// A non-fatal, stream-local in-band rejection reported on a live stream. It
+// rejects a single client request without terminating the stream, so the client
+// can correct and retry. A `StreamError` does not mutate task state: it is
+// never recorded in `Task.timeline`, never increments `Task.generation`, and is
+// returned only to the caller that sent the rejected request (never delivered
+// to other subscribers or push notification webhooks). Conditions that make the
+// stream itself unusable remain transport-level errors and close the stream as
+// before.
+message StreamError {
+  // The ID of the task the rejected request applied to, when known.
+  string task_id = 1;
+  // A machine-readable identifier for the rejection, using the same codes as
+  // the equivalent unary operation (e.g. `INVALID_ARGUMENT` for a malformed
+  // request, `UNAVAILABLE` when the agent is not accepting input right now).
+  string code = 2 [(google.api.field_behavior) = REQUIRED];
+  // A human readable description of why the request was rejected.
+  string message = 3;
+  // Optional. The `message_id` of the rejected client `Message`, or the
+  // `artifact_id` of the rejected artifact update, so the client can correlate
+  // the rejection with what it sent.
+  string reference_id = 4;
+  // Optional. Metadata associated with the rejection.
+  google.protobuf.Struct metadata = 5;
 }
 
 // Represents a successful response for the `ListTaskPushNotificationConfigs`

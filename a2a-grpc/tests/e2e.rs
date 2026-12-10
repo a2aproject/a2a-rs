@@ -676,6 +676,8 @@ async fn grpc_server_rejects_a_missing_message_and_a_part_without_content() {
 /// native types cannot represent.
 struct EmptyPartService;
 
+// A 1.0 task, so it carries the history that 1.1 deprecates.
+#[allow(deprecated)]
 fn empty_part_task() -> proto::Task {
     proto::Task {
         id: "task-1".to_string(),
@@ -751,6 +753,15 @@ impl proto::a2a_service_server::A2aService for EmptyPartService {
         _: tonic::Request<proto::SubscribeToTaskRequest>,
     ) -> Result<tonic::Response<EmptyPartStream>, tonic::Status> {
         Ok(empty_part_stream())
+    }
+
+    type SendLiveMessageStream = EmptyPartStream;
+
+    async fn send_live_message(
+        &self,
+        _: tonic::Request<tonic::Streaming<proto::StreamRequest>>,
+    ) -> Result<tonic::Response<EmptyPartStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
     }
 
     async fn create_task_push_notification_config(
@@ -849,5 +860,16 @@ async fn grpc_transport_reports_a_part_without_content_in_a_response_as_internal
     }
 
     transport.destroy().await.unwrap();
+    handle.abort();
+}
+
+/// SendLiveMessage is in the 1.1 service but not served yet (#658).
+#[tokio::test]
+async fn grpc_server_answers_send_live_message_unimplemented() {
+    let (endpoint, handle) = spawn_grpc_server().await;
+    let mut client = A2aServiceClient::connect(endpoint).await.unwrap();
+    let requests = stream::iter([proto::StreamRequest::default()]);
+    let status = client.send_live_message(requests).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
     handle.abort();
 }

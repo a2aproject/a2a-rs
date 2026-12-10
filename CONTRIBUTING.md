@@ -268,8 +268,9 @@ however, will stay intact on the Pull Request page.
 
 `spec/PIN` records the [a2aproject/A2A](https://github.com/a2aproject/A2A)
 commit the SDK builds against. A weekly workflow keeps a `spec-drift` issue
-open while that branch has spec changes past the pin. To move the pin, open a
-PR that:
+open while that branch has spec changes past the pin, and CI fails when
+`a2a-pb/proto/a2a.proto` differs from the proto at the pin. To move the pin,
+open a PR that:
 
 1. Sets `commit=` in `spec/PIN` to the new commit.
 2. Runs `scripts/sync_proto.sh` to re-vendor `a2a-pb/proto/a2a.proto`, then
