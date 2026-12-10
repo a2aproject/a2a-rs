@@ -57,16 +57,20 @@ A2A site.
 The table is the protocol's model. What the handler does with an executor's
 events is narrower, and worth knowing before you write one:
 
-- **The task starts as `Submitted`.** The handler creates and persists it before
-  `execute` is called, then hands the executor that snapshot in the context.
+- **The executor's first event decides whether there is a task.** A `Task`,
+  status or artifact event creates it, from a `Submitted` task that holds the
+  client's message, and saves the push config the request carried. A `Message`
+  answers the request and nothing is saved. Until that first event the task is
+  not found, and a stream that ends with no event is an invalid agent response.
 - **The first terminal event ends the run.** When an emitted event is terminal,
   the handler stops reading the stream, so a later event from the same execution
   is discarded rather than applied.
 - **A failure makes the task `Failed`.** An error from the executor's stream, a
   failed store write, or a stream that mixes a `Message` with task events all end
   the same way: the handler persists `Failed` with a sanitized message and
-  publishes it to subscribers. A streaming response is one `Message` or a `Task`
-  and its updates, never both ([section 3.1.2 of the specification](https://a2aproject.github.io/A2A/latest/specification/)).
+  publishes it to subscribers. Before the first event there is no task to fail,
+  and only the caller sees the error. A streaming response is one `Message` or a
+  `Task` and its updates, never both ([section 3.1.2 of the specification](https://a2aproject.github.io/A2A/latest/specification/)).
 - **A terminal task takes no new message.** `SendMessage` for a task that has
   already reached a terminal state is refused with "has already reached a
   terminal state" instead of restarting it.

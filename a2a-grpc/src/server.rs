@@ -306,13 +306,24 @@ mod tests {
         );
     }
 
-    struct NoopExecutor;
-    impl a2a_server::AgentExecutor for NoopExecutor {
+    /// Leaves each task WORKING, so it exists and can be canceled.
+    struct WorkingExecutor;
+    impl a2a_server::AgentExecutor for WorkingExecutor {
         fn execute(
             &self,
-            _ctx: a2a_server::executor::ExecutorContext,
+            ctx: a2a_server::executor::ExecutorContext,
         ) -> futures::stream::BoxStream<'static, Result<StreamResponse, A2AError>> {
-            Box::pin(futures::stream::empty())
+            let working = StreamResponse::StatusUpdate(a2a::TaskStatusUpdateEvent {
+                task_id: ctx.task_id,
+                context_id: ctx.context_id,
+                status: a2a::TaskStatus {
+                    state: a2a::TaskState::Working,
+                    message: None,
+                    timestamp: None,
+                },
+                metadata: None,
+            });
+            Box::pin(futures::stream::once(async move { Ok(working) }))
         }
         fn cancel(
             &self,
@@ -323,7 +334,7 @@ mod tests {
     }
 
     fn grpc_handler(versions: &[A2AVersion]) -> GrpcHandler<DefaultRequestHandler> {
-        let handler = DefaultRequestHandler::new(NoopExecutor, InMemoryTaskStore::new())
+        let handler = DefaultRequestHandler::new(WorkingExecutor, InMemoryTaskStore::new())
             .with_protocol_versions(versions.iter().copied());
         GrpcHandler::new(Arc::new(handler))
     }
