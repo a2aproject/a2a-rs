@@ -6,12 +6,14 @@ on:
   # won't accept an entry until every required check has already reported on
   # the PR itself (#280), so an itk-only PR needs a real run here too.
   merge_group:
+  # dev-1.1 collects the A2A 1.1 work until the spec is published; its
+  # pushes give its pull requests a base report.
   push:
-    branches: [main]
+    branches: [main, dev-1.1]
     paths-ignore:
       - 'itk/**'
   pull_request:
-    branches: [main]
+    branches: [main, dev-1.1]
 
 env:
   CARGO_TERM_COLOR: always
