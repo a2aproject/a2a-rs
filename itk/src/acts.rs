@@ -54,19 +54,15 @@ pub const REDUCED_CAPABILITIES_ENV: &str = "ITK_ACTS_REDUCED_CAPABILITIES";
 pub fn capabilities() -> AgentCapabilities {
     if std::env::var_os(REDUCED_CAPABILITIES_ENV).is_some() {
         info!("Advertising no optional capabilities (ACTS reduced pass)");
-        return AgentCapabilities {
-            streaming: Some(false),
-            push_notifications: Some(false),
-            extensions: None,
-            extended_agent_card: Some(false),
-        };
+        return AgentCapabilities::default()
+            .with_streaming(false)
+            .with_push_notifications(false)
+            .with_extended_agent_card(false);
     }
-    AgentCapabilities {
-        streaming: Some(true),
-        push_notifications: Some(true),
-        extensions: None,
-        extended_agent_card: Some(true),
-    }
+    AgentCapabilities::default()
+        .with_streaming(true)
+        .with_push_notifications(true)
+        .with_extended_agent_card(true)
 }
 
 /// The behaviour named by `text`, if any.
@@ -352,12 +348,10 @@ mod tests {
     fn reduced_capabilities_advertises_nothing_optional() {
         // Not asserted against the env var, which is process-global and would
         // make this test order-dependent; the shape is the contract.
-        let full = AgentCapabilities {
-            streaming: Some(true),
-            push_notifications: Some(true),
-            extensions: None,
-            extended_agent_card: Some(true),
-        };
+        let full = AgentCapabilities::default()
+            .with_streaming(true)
+            .with_push_notifications(true)
+            .with_extended_agent_card(true);
         assert_eq!(capabilities(), full);
     }
 }

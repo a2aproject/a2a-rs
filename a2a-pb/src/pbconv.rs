@@ -968,10 +968,7 @@ pub fn to_proto_agent_provider(p: &AgentProvider) -> proto::AgentProvider {
 }
 
 pub fn from_proto_agent_provider(p: &proto::AgentProvider) -> AgentProvider {
-    AgentProvider {
-        organization: p.organization.clone(),
-        url: p.url.clone(),
-    }
+    AgentProvider::new(p.organization.clone(), p.url.clone())
 }
 
 pub fn to_proto_agent_extension(e: &AgentExtension) -> proto::AgentExtension {
@@ -984,12 +981,11 @@ pub fn to_proto_agent_extension(e: &AgentExtension) -> proto::AgentExtension {
 }
 
 pub fn from_proto_agent_extension(e: &proto::AgentExtension) -> AgentExtension {
-    AgentExtension {
-        uri: e.uri.clone(),
-        description: empty_to_none(&e.description),
-        required: if e.required { Some(true) } else { None },
-        params: opt_metadata_from_proto(&e.params),
-    }
+    let mut extension = AgentExtension::new(e.uri.clone());
+    extension.description = empty_to_none(&e.description);
+    extension.required = if e.required { Some(true) } else { None };
+    extension.params = opt_metadata_from_proto(&e.params);
+    extension
 }
 
 pub fn to_proto_agent_capabilities(c: &AgentCapabilities) -> proto::AgentCapabilities {
@@ -1006,21 +1002,21 @@ pub fn to_proto_agent_capabilities(c: &AgentCapabilities) -> proto::AgentCapabil
 }
 
 pub fn from_proto_agent_capabilities(c: &proto::AgentCapabilities) -> AgentCapabilities {
-    AgentCapabilities {
-        streaming: c.streaming,
-        push_notifications: c.push_notifications,
-        extensions: if c.extensions.is_empty() {
-            None
-        } else {
-            Some(
-                c.extensions
-                    .iter()
-                    .map(from_proto_agent_extension)
-                    .collect(),
-            )
-        },
-        extended_agent_card: c.extended_agent_card,
-    }
+    let mut capabilities = AgentCapabilities::default();
+    capabilities.streaming = c.streaming;
+    capabilities.push_notifications = c.push_notifications;
+    capabilities.extensions = if c.extensions.is_empty() {
+        None
+    } else {
+        Some(
+            c.extensions
+                .iter()
+                .map(from_proto_agent_extension)
+                .collect(),
+        )
+    };
+    capabilities.extended_agent_card = c.extended_agent_card;
+    capabilities
 }
 
 pub fn to_proto_agent_skill(s: &AgentSkill) -> proto::AgentSkill {
@@ -1041,37 +1037,38 @@ pub fn to_proto_agent_skill(s: &AgentSkill) -> proto::AgentSkill {
 }
 
 pub fn from_proto_agent_skill(s: &proto::AgentSkill) -> AgentSkill {
-    AgentSkill {
-        id: s.id.clone(),
-        name: s.name.clone(),
-        description: s.description.clone(),
-        tags: s.tags.clone(),
-        examples: if s.examples.is_empty() {
-            None
-        } else {
-            Some(s.examples.clone())
-        },
-        input_modes: if s.input_modes.is_empty() {
-            None
-        } else {
-            Some(s.input_modes.clone())
-        },
-        output_modes: if s.output_modes.is_empty() {
-            None
-        } else {
-            Some(s.output_modes.clone())
-        },
-        security_requirements: if s.security_requirements.is_empty() {
-            None
-        } else {
-            Some(
-                s.security_requirements
-                    .iter()
-                    .map(from_proto_security_requirement)
-                    .collect(),
-            )
-        },
-    }
+    let mut skill = AgentSkill::new(
+        s.id.clone(),
+        s.name.clone(),
+        s.description.clone(),
+        s.tags.clone(),
+    );
+    skill.examples = if s.examples.is_empty() {
+        None
+    } else {
+        Some(s.examples.clone())
+    };
+    skill.input_modes = if s.input_modes.is_empty() {
+        None
+    } else {
+        Some(s.input_modes.clone())
+    };
+    skill.output_modes = if s.output_modes.is_empty() {
+        None
+    } else {
+        Some(s.output_modes.clone())
+    };
+    skill.security_requirements = if s.security_requirements.is_empty() {
+        None
+    } else {
+        Some(
+            s.security_requirements
+                .iter()
+                .map(from_proto_security_requirement)
+                .collect(),
+        )
+    };
+    skill
 }
 
 pub fn to_proto_agent_card_signature(s: &AgentCardSignature) -> proto::AgentCardSignature {
@@ -1083,11 +1080,10 @@ pub fn to_proto_agent_card_signature(s: &AgentCardSignature) -> proto::AgentCard
 }
 
 pub fn from_proto_agent_card_signature(s: &proto::AgentCardSignature) -> AgentCardSignature {
-    AgentCardSignature {
-        protected: s.protected.clone(),
-        signature: s.signature.clone(),
-        header: opt_metadata_from_proto(&s.header),
-    }
+    let mut agent_card_signature =
+        AgentCardSignature::new(s.protected.clone(), s.signature.clone());
+    agent_card_signature.header = opt_metadata_from_proto(&s.header);
+    agent_card_signature
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,6 +1126,8 @@ pub fn to_proto_security_scheme(s: &SecurityScheme) -> proto::SecurityScheme {
                 description: mt.description.clone().unwrap_or_default(),
             },
         )),
+        // A variant added after this conversion has no proto form yet.
+        _ => None,
     };
     proto::SecurityScheme { scheme }
 }
@@ -1137,43 +1135,47 @@ pub fn to_proto_security_scheme(s: &SecurityScheme) -> proto::SecurityScheme {
 pub fn from_proto_security_scheme(s: &proto::SecurityScheme) -> Option<SecurityScheme> {
     match &s.scheme {
         Some(proto::security_scheme::Scheme::ApiKeySecurityScheme(ak)) => {
-            Some(SecurityScheme::ApiKey(ApiKeySecurityScheme {
-                location: ak.location.clone(),
-                name: ak.name.clone(),
-                description: empty_to_none(&ak.description),
+            Some(SecurityScheme::ApiKey({
+                let mut scheme = ApiKeySecurityScheme::new(ak.location.clone(), ak.name.clone());
+                scheme.description = empty_to_none(&ak.description);
+                scheme
             }))
         }
         Some(proto::security_scheme::Scheme::HttpAuthSecurityScheme(ha)) => {
-            Some(SecurityScheme::HttpAuth(HttpAuthSecurityScheme {
-                scheme: ha.scheme.clone(),
-                description: empty_to_none(&ha.description),
-                bearer_format: empty_to_none(&ha.bearer_format),
+            Some(SecurityScheme::HttpAuth({
+                let mut http_auth_security_scheme = HttpAuthSecurityScheme::new(ha.scheme.clone());
+                http_auth_security_scheme.description = empty_to_none(&ha.description);
+                http_auth_security_scheme.bearer_format = empty_to_none(&ha.bearer_format);
+                http_auth_security_scheme
             }))
         }
         Some(proto::security_scheme::Scheme::Oauth2SecurityScheme(oa)) => {
-            Some(SecurityScheme::OAuth2(OAuth2SecurityScheme {
-                description: empty_to_none(&oa.description),
-                flows: oa
-                    .flows
-                    .as_ref()
-                    .and_then(from_proto_oauth_flows)
-                    .unwrap_or(OAuthFlows::ClientCredentials(ClientCredentialsOAuthFlow {
-                        token_url: String::new(),
-                        scopes: HashMap::new(),
-                        refresh_url: None,
-                    })),
-                oauth2_metadata_url: empty_to_none(&oa.oauth2_metadata_url),
+            Some(SecurityScheme::OAuth2({
+                let mut scheme = OAuth2SecurityScheme::new(
+                    oa.flows
+                        .as_ref()
+                        .and_then(from_proto_oauth_flows)
+                        .unwrap_or(OAuthFlows::ClientCredentials(
+                            ClientCredentialsOAuthFlow::new(String::new(), HashMap::new()),
+                        )),
+                );
+                scheme.description = empty_to_none(&oa.description);
+                scheme.oauth2_metadata_url = empty_to_none(&oa.oauth2_metadata_url);
+                scheme
             }))
         }
         Some(proto::security_scheme::Scheme::OpenIdConnectSecurityScheme(oi)) => {
-            Some(SecurityScheme::OpenIdConnect(OpenIdConnectSecurityScheme {
-                open_id_connect_url: oi.open_id_connect_url.clone(),
-                description: empty_to_none(&oi.description),
+            Some(SecurityScheme::OpenIdConnect({
+                let mut scheme = OpenIdConnectSecurityScheme::new(oi.open_id_connect_url.clone());
+                scheme.description = empty_to_none(&oi.description);
+                scheme
             }))
         }
         Some(proto::security_scheme::Scheme::MtlsSecurityScheme(mt)) => {
-            Some(SecurityScheme::MutualTls(MutualTlsSecurityScheme {
-                description: empty_to_none(&mt.description),
+            Some(SecurityScheme::MutualTls({
+                let mut scheme = MutualTlsSecurityScheme::default();
+                scheme.description = empty_to_none(&mt.description);
+                scheme
             }))
         }
         None => None,
@@ -1245,6 +1247,8 @@ pub fn to_proto_oauth_flows(f: &OAuthFlows) -> proto::OAuthFlows {
                 scopes: pw.scopes.clone(),
             },
         )),
+        // A variant added after this conversion has no proto form yet.
+        _ => None,
     };
     proto::OAuthFlows { flow }
 }
@@ -1253,43 +1257,44 @@ pub fn to_proto_oauth_flows(f: &OAuthFlows) -> proto::OAuthFlows {
 pub fn from_proto_oauth_flows(f: &proto::OAuthFlows) -> Option<OAuthFlows> {
     match &f.flow {
         Some(proto::o_auth_flows::Flow::AuthorizationCode(ac)) => {
-            Some(OAuthFlows::AuthorizationCode(AuthorizationCodeOAuthFlow {
-                authorization_url: ac.authorization_url.clone(),
-                token_url: ac.token_url.clone(),
-                scopes: ac.scopes.clone(),
-                refresh_url: empty_to_none(&ac.refresh_url),
-                pkce_required: if ac.pkce_required { Some(true) } else { None },
+            Some(OAuthFlows::AuthorizationCode({
+                let mut flow = AuthorizationCodeOAuthFlow::new(
+                    ac.authorization_url.clone(),
+                    ac.token_url.clone(),
+                    ac.scopes.clone(),
+                );
+                flow.refresh_url = empty_to_none(&ac.refresh_url);
+                flow.pkce_required = if ac.pkce_required { Some(true) } else { None };
+                flow
             }))
         }
         Some(proto::o_auth_flows::Flow::ClientCredentials(cc)) => {
-            Some(OAuthFlows::ClientCredentials(ClientCredentialsOAuthFlow {
-                token_url: cc.token_url.clone(),
-                scopes: cc.scopes.clone(),
-                refresh_url: empty_to_none(&cc.refresh_url),
+            Some(OAuthFlows::ClientCredentials({
+                let mut flow =
+                    ClientCredentialsOAuthFlow::new(cc.token_url.clone(), cc.scopes.clone());
+                flow.refresh_url = empty_to_none(&cc.refresh_url);
+                flow
             }))
         }
-        Some(proto::o_auth_flows::Flow::DeviceCode(dc)) => {
-            Some(OAuthFlows::DeviceCode(DeviceCodeOAuthFlow {
-                device_authorization_url: dc.device_authorization_url.clone(),
-                token_url: dc.token_url.clone(),
-                scopes: dc.scopes.clone(),
-                refresh_url: empty_to_none(&dc.refresh_url),
-            }))
-        }
-        Some(proto::o_auth_flows::Flow::Implicit(im)) => {
-            Some(OAuthFlows::Implicit(ImplicitOAuthFlow {
-                authorization_url: im.authorization_url.clone(),
-                scopes: im.scopes.clone(),
-                refresh_url: empty_to_none(&im.refresh_url),
-            }))
-        }
-        Some(proto::o_auth_flows::Flow::Password(pw)) => {
-            Some(OAuthFlows::Password(PasswordOAuthFlow {
-                token_url: pw.token_url.clone(),
-                scopes: pw.scopes.clone(),
-                refresh_url: empty_to_none(&pw.refresh_url),
-            }))
-        }
+        Some(proto::o_auth_flows::Flow::DeviceCode(dc)) => Some(OAuthFlows::DeviceCode({
+            let mut flow = DeviceCodeOAuthFlow::new(
+                dc.device_authorization_url.clone(),
+                dc.token_url.clone(),
+                dc.scopes.clone(),
+            );
+            flow.refresh_url = empty_to_none(&dc.refresh_url);
+            flow
+        })),
+        Some(proto::o_auth_flows::Flow::Implicit(im)) => Some(OAuthFlows::Implicit({
+            let mut flow = ImplicitOAuthFlow::new(im.authorization_url.clone(), im.scopes.clone());
+            flow.refresh_url = empty_to_none(&im.refresh_url);
+            flow
+        })),
+        Some(proto::o_auth_flows::Flow::Password(pw)) => Some(OAuthFlows::Password({
+            let mut flow = PasswordOAuthFlow::new(pw.token_url.clone(), pw.scopes.clone());
+            flow.refresh_url = empty_to_none(&pw.refresh_url);
+            flow
+        })),
         None => None,
     }
 }
@@ -1338,57 +1343,56 @@ pub fn to_proto_agent_card(c: &AgentCard) -> proto::AgentCard {
 }
 
 pub fn from_proto_agent_card(c: &proto::AgentCard) -> AgentCard {
-    AgentCard {
-        name: c.name.clone(),
-        description: c.description.clone(),
-        version: c.version.clone(),
-        supported_interfaces: c
-            .supported_interfaces
-            .iter()
-            .map(from_proto_agent_interface)
-            .collect(),
-        capabilities: c
-            .capabilities
-            .as_ref()
-            .map(from_proto_agent_capabilities)
-            .unwrap_or_default(),
-        default_input_modes: c.default_input_modes.clone(),
-        default_output_modes: c.default_output_modes.clone(),
-        skills: c.skills.iter().map(from_proto_agent_skill).collect(),
-        provider: c.provider.as_ref().map(from_proto_agent_provider),
-        documentation_url: c.documentation_url.clone(),
-        icon_url: c.icon_url.clone(),
-        security_schemes: if c.security_schemes.is_empty() {
-            None
-        } else {
-            Some(
-                c.security_schemes
-                    .iter()
-                    .filter_map(|(k, v)| from_proto_security_scheme(v).map(|ss| (k.clone(), ss)))
-                    .collect(),
-            )
-        },
-        security_requirements: if c.security_requirements.is_empty() {
-            None
-        } else {
-            Some(
-                c.security_requirements
-                    .iter()
-                    .map(from_proto_security_requirement)
-                    .collect(),
-            )
-        },
-        signatures: if c.signatures.is_empty() {
-            None
-        } else {
-            Some(
-                c.signatures
-                    .iter()
-                    .map(from_proto_agent_card_signature)
-                    .collect(),
-            )
-        },
-    }
+    let mut card = AgentCard::new(c.name.clone(), c.description.clone(), c.version.clone())
+        .with_supported_interfaces(
+            c.supported_interfaces
+                .iter()
+                .map(from_proto_agent_interface)
+                .collect(),
+        )
+        .with_capabilities(
+            c.capabilities
+                .as_ref()
+                .map(from_proto_agent_capabilities)
+                .unwrap_or_default(),
+        )
+        .with_default_input_modes(c.default_input_modes.clone())
+        .with_default_output_modes(c.default_output_modes.clone())
+        .with_skills(c.skills.iter().map(from_proto_agent_skill).collect());
+    card.provider = c.provider.as_ref().map(from_proto_agent_provider);
+    card.documentation_url = c.documentation_url.clone();
+    card.icon_url = c.icon_url.clone();
+    card.security_schemes = if c.security_schemes.is_empty() {
+        None
+    } else {
+        Some(
+            c.security_schemes
+                .iter()
+                .filter_map(|(k, v)| from_proto_security_scheme(v).map(|ss| (k.clone(), ss)))
+                .collect(),
+        )
+    };
+    card.security_requirements = if c.security_requirements.is_empty() {
+        None
+    } else {
+        Some(
+            c.security_requirements
+                .iter()
+                .map(from_proto_security_requirement)
+                .collect(),
+        )
+    };
+    card.signatures = if c.signatures.is_empty() {
+        None
+    } else {
+        Some(
+            c.signatures
+                .iter()
+                .map(from_proto_agent_card_signature)
+                .collect(),
+        )
+    };
+    card
 }
 
 // ---------------------------------------------------------------------------
@@ -1558,11 +1562,9 @@ mod tests {
 
     #[test]
     fn test_security_scheme_apikey_roundtrip() {
-        let ss = SecurityScheme::ApiKey(ApiKeySecurityScheme {
-            location: "header".to_string(),
-            name: "X-API-Key".to_string(),
-            description: Some("API key auth".to_string()),
-        });
+        let ss = SecurityScheme::ApiKey(
+            ApiKeySecurityScheme::new("header", "X-API-Key").with_description("API key auth"),
+        );
         let proto_ss = to_proto_security_scheme(&ss);
         let back = from_proto_security_scheme(&proto_ss).unwrap();
         assert_eq!(ss, back);
@@ -1570,31 +1572,19 @@ mod tests {
 
     #[test]
     fn test_agent_card_roundtrip() {
-        let card = AgentCard {
-            name: "Test Agent".to_string(),
-            description: "Test".to_string(),
-            version: "1.0.0".to_string(),
-            supported_interfaces: vec![AgentInterface::new("http://localhost:3000", "JSONRPC")],
-            capabilities: AgentCapabilities::default(),
-            default_input_modes: vec!["text/plain".to_string()],
-            default_output_modes: vec!["text/plain".to_string()],
-            skills: vec![AgentSkill {
-                id: "echo".to_string(),
-                name: "Echo".to_string(),
-                description: "Echoes back".to_string(),
-                tags: vec!["echo".to_string()],
-                examples: None,
-                input_modes: None,
-                output_modes: None,
-                security_requirements: None,
-            }],
-            provider: None,
-            documentation_url: None,
-            icon_url: None,
-            security_schemes: None,
-            security_requirements: None,
-            signatures: None,
-        };
+        let card = AgentCard::new("Test Agent", "Test", "1.0.0")
+            .with_supported_interfaces(vec![AgentInterface::new(
+                "http://localhost:3000",
+                "JSONRPC",
+            )])
+            .with_default_input_modes(vec!["text/plain".to_string()])
+            .with_default_output_modes(vec!["text/plain".to_string()])
+            .with_skills(vec![AgentSkill::new(
+                "echo",
+                "Echo",
+                "Echoes back",
+                vec!["echo".to_string()],
+            )]);
         let proto_card = to_proto_agent_card(&card);
         let back = from_proto_agent_card(&proto_card);
         assert_eq!(card, back);
@@ -1949,11 +1939,11 @@ mod tests {
 
     #[test]
     fn test_security_scheme_http_auth_roundtrip() {
-        let ss = SecurityScheme::HttpAuth(HttpAuthSecurityScheme {
-            scheme: "bearer".to_string(),
-            description: Some("Bearer token".to_string()),
-            bearer_format: Some("JWT".to_string()),
-        });
+        let ss = SecurityScheme::HttpAuth(
+            HttpAuthSecurityScheme::new("bearer")
+                .with_description("Bearer token")
+                .with_bearer_format("JWT"),
+        );
         let proto = to_proto_security_scheme(&ss);
         let back = from_proto_security_scheme(&proto).unwrap();
         assert_eq!(ss, back);
@@ -1961,10 +1951,9 @@ mod tests {
 
     #[test]
     fn test_security_scheme_openid_roundtrip() {
-        let ss = SecurityScheme::OpenIdConnect(OpenIdConnectSecurityScheme {
-            open_id_connect_url: "https://example.com/.well-known/openid".to_string(),
-            description: None,
-        });
+        let ss = SecurityScheme::OpenIdConnect(OpenIdConnectSecurityScheme::new(
+            "https://example.com/.well-known/openid",
+        ));
         let proto = to_proto_security_scheme(&ss);
         let back = from_proto_security_scheme(&proto).unwrap();
         assert_eq!(ss, back);
@@ -1972,9 +1961,8 @@ mod tests {
 
     #[test]
     fn test_security_scheme_mtls_roundtrip() {
-        let ss = SecurityScheme::MutualTls(MutualTlsSecurityScheme {
-            description: Some("mTLS".to_string()),
-        });
+        let ss =
+            SecurityScheme::MutualTls(MutualTlsSecurityScheme::default().with_description("mTLS"));
         let proto = to_proto_security_scheme(&ss);
         let back = from_proto_security_scheme(&proto).unwrap();
         assert_eq!(ss, back);
@@ -1988,17 +1976,19 @@ mod tests {
 
     #[test]
     fn test_oauth_flows_authorization_code_roundtrip() {
-        let flows = OAuthFlows::AuthorizationCode(AuthorizationCodeOAuthFlow {
-            authorization_url: "https://auth.example.com".to_string(),
-            token_url: "https://token.example.com".to_string(),
-            scopes: {
-                let mut s = HashMap::new();
-                s.insert("read".to_string(), "Read access".to_string());
-                s
-            },
-            refresh_url: Some("https://refresh.example.com".to_string()),
-            pkce_required: Some(true),
-        });
+        let flows = OAuthFlows::AuthorizationCode(
+            AuthorizationCodeOAuthFlow::new(
+                "https://auth.example.com",
+                "https://token.example.com",
+                {
+                    let mut s = HashMap::new();
+                    s.insert("read".to_string(), "Read access".to_string());
+                    s
+                },
+            )
+            .with_refresh_url("https://refresh.example.com")
+            .with_pkce_required(true),
+        );
         let proto = to_proto_oauth_flows(&flows);
         let back = from_proto_oauth_flows(&proto).unwrap();
         assert_eq!(flows, back);
@@ -2006,11 +1996,10 @@ mod tests {
 
     #[test]
     fn test_oauth_flows_client_credentials_roundtrip() {
-        let flows = OAuthFlows::ClientCredentials(ClientCredentialsOAuthFlow {
-            token_url: "https://token.example.com".to_string(),
-            scopes: HashMap::new(),
-            refresh_url: None,
-        });
+        let flows = OAuthFlows::ClientCredentials(ClientCredentialsOAuthFlow::new(
+            "https://token.example.com",
+            HashMap::new(),
+        ));
         let proto = to_proto_oauth_flows(&flows);
         let back = from_proto_oauth_flows(&proto).unwrap();
         assert_eq!(flows, back);
@@ -2018,12 +2007,11 @@ mod tests {
 
     #[test]
     fn test_oauth_flows_device_code_roundtrip() {
-        let flows = OAuthFlows::DeviceCode(DeviceCodeOAuthFlow {
-            device_authorization_url: "https://device.example.com".to_string(),
-            token_url: "https://token.example.com".to_string(),
-            scopes: HashMap::new(),
-            refresh_url: None,
-        });
+        let flows = OAuthFlows::DeviceCode(DeviceCodeOAuthFlow::new(
+            "https://device.example.com",
+            "https://token.example.com",
+            HashMap::new(),
+        ));
         let proto = to_proto_oauth_flows(&flows);
         let back = from_proto_oauth_flows(&proto).unwrap();
         assert_eq!(flows, back);
@@ -2031,11 +2019,10 @@ mod tests {
 
     #[test]
     fn test_oauth_flows_implicit_roundtrip() {
-        let flows = OAuthFlows::Implicit(ImplicitOAuthFlow {
-            authorization_url: "https://auth.example.com".to_string(),
-            scopes: HashMap::new(),
-            refresh_url: None,
-        });
+        let flows = OAuthFlows::Implicit(ImplicitOAuthFlow::new(
+            "https://auth.example.com",
+            HashMap::new(),
+        ));
         let proto = to_proto_oauth_flows(&flows);
         let back = from_proto_oauth_flows(&proto).unwrap();
         assert_eq!(flows, back);
@@ -2043,11 +2030,10 @@ mod tests {
 
     #[test]
     fn test_oauth_flows_password_roundtrip() {
-        let flows = OAuthFlows::Password(PasswordOAuthFlow {
-            token_url: "https://token.example.com".to_string(),
-            scopes: HashMap::new(),
-            refresh_url: None,
-        });
+        let flows = OAuthFlows::Password(PasswordOAuthFlow::new(
+            "https://token.example.com",
+            HashMap::new(),
+        ));
         let proto = to_proto_oauth_flows(&flows);
         let back = from_proto_oauth_flows(&proto).unwrap();
         assert_eq!(flows, back);
@@ -2061,15 +2047,13 @@ mod tests {
 
     #[test]
     fn test_security_scheme_oauth2_roundtrip() {
-        let ss = SecurityScheme::OAuth2(OAuth2SecurityScheme {
-            description: Some("OAuth2".to_string()),
-            flows: OAuthFlows::ClientCredentials(ClientCredentialsOAuthFlow {
-                token_url: "https://token.example.com".to_string(),
-                scopes: HashMap::new(),
-                refresh_url: None,
-            }),
-            oauth2_metadata_url: Some("https://meta.example.com".to_string()),
-        });
+        let ss = SecurityScheme::OAuth2(
+            OAuth2SecurityScheme::new(OAuthFlows::ClientCredentials(
+                ClientCredentialsOAuthFlow::new("https://token.example.com", HashMap::new()),
+            ))
+            .with_description("OAuth2")
+            .with_oauth2_metadata_url("https://meta.example.com"),
+        );
         let proto = to_proto_security_scheme(&ss);
         let back = from_proto_security_scheme(&proto).unwrap();
         assert_eq!(ss, back);
@@ -2077,20 +2061,15 @@ mod tests {
 
     #[test]
     fn test_agent_skill_with_all_fields() {
-        let skill = AgentSkill {
-            id: "s1".to_string(),
-            name: "Skill".to_string(),
-            description: "A skill".to_string(),
-            tags: vec!["tag1".to_string()],
-            examples: Some(vec!["example1".to_string()]),
-            input_modes: Some(vec!["text/plain".to_string()]),
-            output_modes: Some(vec!["application/json".to_string()]),
-            security_requirements: Some(vec![{
+        let skill = AgentSkill::new("s1", "Skill", "A skill", vec!["tag1".to_string()])
+            .with_examples(vec!["example1".to_string()])
+            .with_input_modes(vec!["text/plain".to_string()])
+            .with_output_modes(vec!["application/json".to_string()])
+            .with_security_requirements(vec![{
                 let mut r = HashMap::new();
                 r.insert("api_key".to_string(), vec!["read".to_string()]);
                 r
-            }]),
-        };
+            }]);
         let proto = to_proto_agent_skill(&skill);
         let back = from_proto_agent_skill(&proto);
         assert_eq!(skill, back);
@@ -2098,16 +2077,14 @@ mod tests {
 
     #[test]
     fn test_agent_extension_roundtrip() {
-        let ext = AgentExtension {
-            uri: "https://ext.example.com".to_string(),
-            description: Some("An extension".to_string()),
-            required: Some(true),
-            params: Some({
+        let ext = AgentExtension::new("https://ext.example.com")
+            .with_description("An extension")
+            .with_required(true)
+            .with_params({
                 let mut m = HashMap::new();
                 m.insert("key".to_string(), Value::String("val".to_string()));
                 m
-            }),
-        };
+            });
         let proto = to_proto_agent_extension(&ext);
         let back = from_proto_agent_extension(&proto);
         assert_eq!(ext, back);
@@ -2115,17 +2092,11 @@ mod tests {
 
     #[test]
     fn test_agent_capabilities_with_extensions() {
-        let caps = AgentCapabilities {
-            streaming: Some(true),
-            push_notifications: Some(true),
-            extensions: Some(vec![AgentExtension {
-                uri: "ext://1".to_string(),
-                description: None,
-                required: None,
-                params: None,
-            }]),
-            extended_agent_card: Some(true),
-        };
+        let caps = AgentCapabilities::default()
+            .with_streaming(true)
+            .with_push_notifications(true)
+            .with_extensions(vec![AgentExtension::new("ext://1")])
+            .with_extended_agent_card(true);
         let proto = to_proto_agent_capabilities(&caps);
         let back = from_proto_agent_capabilities(&proto);
         assert_eq!(caps, back);
@@ -2133,44 +2104,30 @@ mod tests {
 
     #[test]
     fn test_agent_card_with_security_and_signatures() {
-        let card = AgentCard {
-            name: "Secure Agent".to_string(),
-            description: "Agent with security".to_string(),
-            version: "2.0".to_string(),
-            supported_interfaces: vec![AgentInterface::new("http://localhost", "JSONRPC")],
-            capabilities: AgentCapabilities::default(),
-            default_input_modes: vec!["text/plain".to_string()],
-            default_output_modes: vec!["text/plain".to_string()],
-            skills: vec![],
-            provider: Some(AgentProvider {
-                organization: "ACME".to_string(),
-                url: "https://acme.com".to_string(),
-            }),
-            documentation_url: Some("https://docs.acme.com".to_string()),
-            icon_url: Some("https://acme.com/icon.png".to_string()),
-            security_schemes: Some({
+        let card = AgentCard::new("Secure Agent", "Agent with security", "2.0")
+            .with_supported_interfaces(vec![AgentInterface::new("http://localhost", "JSONRPC")])
+            .with_default_input_modes(vec!["text/plain".to_string()])
+            .with_default_output_modes(vec!["text/plain".to_string()])
+            .with_provider(AgentProvider::new("ACME", "https://acme.com"))
+            .with_documentation_url("https://docs.acme.com")
+            .with_icon_url("https://acme.com/icon.png")
+            .with_security_schemes({
                 let mut m = HashMap::new();
                 m.insert(
                     "api_key".to_string(),
-                    SecurityScheme::ApiKey(ApiKeySecurityScheme {
-                        location: "header".to_string(),
-                        name: "X-Key".to_string(),
-                        description: None,
-                    }),
+                    SecurityScheme::ApiKey(ApiKeySecurityScheme::new("header", "X-Key")),
                 );
                 m
-            }),
-            security_requirements: Some(vec![{
+            })
+            .with_security_requirements(vec![{
                 let mut r = HashMap::new();
                 r.insert("api_key".to_string(), vec![]);
                 r
-            }]),
-            signatures: Some(vec![AgentCardSignature {
-                protected: "eyJ0eXAiOiJKV1QifQ".to_string(),
-                signature: "abc123".to_string(),
-                header: None,
-            }]),
-        };
+            }])
+            .with_signatures(vec![AgentCardSignature::new(
+                "eyJ0eXAiOiJKV1QifQ",
+                "abc123",
+            )]);
         let proto = to_proto_agent_card(&card);
         let back = from_proto_agent_card(&proto);
         assert_eq!(card, back);
@@ -2515,12 +2472,9 @@ mod tests {
 
     #[test]
     fn test_agent_interface_roundtrip() {
-        let iface = AgentInterface {
-            url: "http://localhost:8080".to_string(),
-            protocol_binding: "JSONRPC".to_string(),
-            protocol_version: "1.0".to_string(),
-            tenant: Some("ten".to_string()),
-        };
+        let iface = AgentInterface::new("http://localhost:8080", "JSONRPC")
+            .with_protocol_version("1.0")
+            .with_tenant("ten");
         let proto = to_proto_agent_interface(&iface);
         let back = from_proto_agent_interface(&proto);
         assert_eq!(iface, back);
@@ -2528,12 +2482,11 @@ mod tests {
 
     #[test]
     fn test_agent_interface_roundtrip_normalizes_grpc_http_scheme() {
-        let iface = AgentInterface {
-            url: "http://localhost:50051".to_string(),
-            protocol_binding: TRANSPORT_PROTOCOL_GRPC.to_string(),
-            protocol_version: "1.0".to_string(),
-            tenant: Some("ten".to_string()),
-        };
+        let mut iface = AgentInterface::new("localhost:50051", TRANSPORT_PROTOCOL_GRPC)
+            .with_protocol_version("1.0")
+            .with_tenant("ten");
+        // `new` would normalize the scheme away.
+        iface.url = "http://localhost:50051".to_string();
 
         let proto = to_proto_agent_interface(&iface);
         assert_eq!(proto.url, "localhost:50051");
@@ -2547,15 +2500,11 @@ mod tests {
 
     #[test]
     fn test_agent_card_signature_with_header() {
-        let sig = AgentCardSignature {
-            protected: "eyJ0eXAiOiJKV1QifQ".to_string(),
-            signature: "sig123".to_string(),
-            header: Some({
-                let mut m = HashMap::new();
-                m.insert("kid".to_string(), Value::String("key1".to_string()));
-                m
-            }),
-        };
+        let sig = AgentCardSignature::new("eyJ0eXAiOiJKV1QifQ", "sig123").with_header({
+            let mut m = HashMap::new();
+            m.insert("kid".to_string(), Value::String("key1".to_string()));
+            m
+        });
         let proto = to_proto_agent_card_signature(&sig);
         let back = from_proto_agent_card_signature(&proto);
         assert_eq!(sig, back);

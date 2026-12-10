@@ -1037,30 +1037,23 @@ impl RequestHandler for TestHandler {
 }
 
 fn make_agent_card(base_url: &str, name: &str) -> AgentCard {
-    AgentCard {
-        name: name.to_string(),
-        description: "CLI integration fixture".to_string(),
-        version: VERSION.to_string(),
-        supported_interfaces: vec![
-            AgentInterface::new(format!("{base_url}/jsonrpc"), TRANSPORT_PROTOCOL_JSONRPC),
-            AgentInterface::new(format!("{base_url}/rest"), TRANSPORT_PROTOCOL_HTTP_JSON),
-        ],
-        capabilities: AgentCapabilities {
-            streaming: Some(true),
-            push_notifications: Some(true),
-            extensions: None,
-            extended_agent_card: Some(true),
-        },
-        default_input_modes: vec!["text/plain".to_string()],
-        default_output_modes: vec!["text/plain".to_string()],
-        skills: vec![],
-        provider: None,
-        documentation_url: None,
-        icon_url: None,
-        security_schemes: None,
-        security_requirements: None,
-        signatures: None,
-    }
+    AgentCard::new(
+        name.to_string(),
+        "CLI integration fixture",
+        VERSION.to_string(),
+    )
+    .with_supported_interfaces(vec![
+        AgentInterface::new(format!("{base_url}/jsonrpc"), TRANSPORT_PROTOCOL_JSONRPC),
+        AgentInterface::new(format!("{base_url}/rest"), TRANSPORT_PROTOCOL_HTTP_JSON),
+    ])
+    .with_capabilities(
+        AgentCapabilities::default()
+            .with_streaming(true)
+            .with_push_notifications(true)
+            .with_extended_agent_card(true),
+    )
+    .with_default_input_modes(vec!["text/plain".to_string()])
+    .with_default_output_modes(vec!["text/plain".to_string()])
 }
 
 fn make_task(task_id: &str, context_id: &str, state: TaskState, text: &str) -> Task {
@@ -3881,12 +3874,10 @@ fn declares(
     push_notifications: bool,
     extended_agent_card: bool,
 ) -> AgentCapabilities {
-    AgentCapabilities {
-        streaming: Some(streaming),
-        push_notifications: Some(push_notifications),
-        extensions: None,
-        extended_agent_card: Some(extended_agent_card),
-    }
+    AgentCapabilities::default()
+        .with_streaming(streaming)
+        .with_push_notifications(push_notifications)
+        .with_extended_agent_card(extended_agent_card)
 }
 
 fn calls(server: &TestServer) -> Vec<&'static str> {

@@ -88,28 +88,14 @@ async fn handle_agent_card<P: AgentCardProducer>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a2a::AgentCapabilities;
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
 
     fn test_card() -> AgentCard {
-        AgentCard {
-            name: "TestAgent".into(),
-            description: "A test agent".into(),
-            version: "1.0".into(),
-            supported_interfaces: vec![],
-            capabilities: AgentCapabilities::default(),
-            default_input_modes: vec!["text".into()],
-            default_output_modes: vec!["text".into()],
-            skills: vec![],
-            provider: None,
-            documentation_url: None,
-            icon_url: None,
-            security_schemes: None,
-            security_requirements: None,
-            signatures: None,
-        }
+        AgentCard::new("TestAgent", "A test agent", "1.0")
+            .with_default_input_modes(vec!["text".into()])
+            .with_default_output_modes(vec!["text".into()])
     }
 
     #[test]

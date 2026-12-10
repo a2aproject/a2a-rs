@@ -74,25 +74,13 @@ fn sample_push_config(id: &str) -> TaskPushNotificationConfig {
 }
 
 fn sample_agent_card() -> AgentCard {
-    AgentCard {
-        name: "Test Agent".to_string(),
-        description: "Integration test agent".to_string(),
-        version: VERSION.to_string(),
-        supported_interfaces: vec![
+    AgentCard::new("Test Agent", "Integration test agent", VERSION.to_string())
+        .with_supported_interfaces(vec![
             AgentInterface::new("http://localhost/rest", TRANSPORT_PROTOCOL_HTTP_JSON),
             AgentInterface::new("http://localhost/rpc", TRANSPORT_PROTOCOL_JSONRPC),
-        ],
-        capabilities: AgentCapabilities::default(),
-        default_input_modes: vec!["text/plain".to_string()],
-        default_output_modes: vec!["text/plain".to_string()],
-        skills: vec![],
-        provider: None,
-        documentation_url: None,
-        icon_url: None,
-        security_schemes: None,
-        security_requirements: None,
-        signatures: None,
-    }
+        ])
+        .with_default_input_modes(vec!["text/plain".to_string()])
+        .with_default_output_modes(vec!["text/plain".to_string()])
 }
 
 struct TestHandler;

@@ -18,39 +18,31 @@ use futures::stream::{self, BoxStream};
 // --8<-- [start:card]
 /// The agent card: who the agent is, what it can do and where to reach it.
 pub fn agent_card(base_url: &str) -> AgentCard {
-    AgentCard {
-        name: "Greeter".to_string(),
-        description: "Greets you by name. Asks for the name first if it was not given.".to_string(),
-        version: "0.1.0".to_string(),
-        provider: None,
-        capabilities: AgentCapabilities {
-            streaming: Some(true),
-            push_notifications: Some(false),
-            extensions: None,
-            extended_agent_card: None,
-        },
-        skills: vec![AgentSkill {
-            id: "greet".to_string(),
-            name: "Greet".to_string(),
-            description: "Greets the name in the message.".to_string(),
-            tags: vec!["greeting".to_string()],
-            examples: Some(vec!["Ada".to_string()]),
-            input_modes: None,
-            output_modes: None,
-            security_requirements: None,
-        }],
-        default_input_modes: vec!["text/plain".to_string()],
-        default_output_modes: vec!["text/plain".to_string()],
-        supported_interfaces: vec![
-            AgentInterface::new(format!("{base_url}/jsonrpc"), TRANSPORT_PROTOCOL_JSONRPC),
-            AgentInterface::new(format!("{base_url}/rest"), TRANSPORT_PROTOCOL_HTTP_JSON),
-        ],
-        security_schemes: None,
-        security_requirements: None,
-        documentation_url: None,
-        icon_url: None,
-        signatures: None,
-    }
+    AgentCard::new(
+        "Greeter",
+        "Greets you by name. Asks for the name first if it was not given.",
+        "0.1.0",
+    )
+    .with_capabilities(
+        AgentCapabilities::default()
+            .with_streaming(true)
+            .with_push_notifications(false),
+    )
+    .with_skills(vec![
+        AgentSkill::new(
+            "greet",
+            "Greet",
+            "Greets the name in the message.",
+            vec!["greeting".to_string()],
+        )
+        .with_examples(vec!["Ada".to_string()]),
+    ])
+    .with_default_input_modes(vec!["text/plain".to_string()])
+    .with_default_output_modes(vec!["text/plain".to_string()])
+    .with_supported_interfaces(vec![
+        AgentInterface::new(format!("{base_url}/jsonrpc"), TRANSPORT_PROTOCOL_JSONRPC),
+        AgentInterface::new(format!("{base_url}/rest"), TRANSPORT_PROTOCOL_HTTP_JSON),
+    ])
 }
 // --8<-- [end:card]
 

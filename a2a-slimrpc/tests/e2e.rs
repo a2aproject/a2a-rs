@@ -95,22 +95,17 @@ fn sample_push_config(id: &str) -> TaskPushNotificationConfig {
 }
 
 fn sample_agent_card(target: &str) -> AgentCard {
-    AgentCard {
-        name: "SLIMRPC Test Agent".to_string(),
-        description: "Integration test agent".to_string(),
-        version: VERSION.to_string(),
-        supported_interfaces: vec![AgentInterface::new(target, TRANSPORT_PROTOCOL_SLIMRPC)],
-        capabilities: AgentCapabilities::default(),
-        default_input_modes: vec!["text/plain".to_string()],
-        default_output_modes: vec!["text/plain".to_string()],
-        skills: vec![],
-        provider: None,
-        documentation_url: None,
-        icon_url: None,
-        security_schemes: None,
-        security_requirements: None,
-        signatures: None,
-    }
+    AgentCard::new(
+        "SLIMRPC Test Agent",
+        "Integration test agent",
+        VERSION.to_string(),
+    )
+    .with_supported_interfaces(vec![AgentInterface::new(
+        target,
+        TRANSPORT_PROTOCOL_SLIMRPC,
+    )])
+    .with_default_input_modes(vec!["text/plain".to_string()])
+    .with_default_output_modes(vec!["text/plain".to_string()])
 }
 
 fn send_message_request(task_id: &str) -> SendMessageRequest {

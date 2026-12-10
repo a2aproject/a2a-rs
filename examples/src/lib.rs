@@ -125,39 +125,29 @@ impl AgentExecutor for EchoExecutor {
 // ---------------------------------------------------------------------------
 
 pub fn build_agent_card(interfaces: Vec<AgentInterface>) -> AgentCard {
-    AgentCard {
-        name: "Hello World Agent".to_string(),
-        description: "A simple echo agent that returns the input message.".to_string(),
-        version: a2a::VERSION.to_string(),
-        provider: Some(AgentProvider {
-            organization: "A2A Rust SDK".to_string(),
-            url: "https://github.com/a2aproject/a2a-rs".to_string(),
-        }),
-        capabilities: AgentCapabilities {
-            streaming: Some(true),
-            push_notifications: Some(false),
-            extensions: None,
-            extended_agent_card: None,
-        },
-        skills: vec![AgentSkill {
-            id: "echo".to_string(),
-            name: "Echo".to_string(),
-            description: "Echoes back the user's message.".to_string(),
-            tags: vec!["echo".to_string()],
-            examples: None,
-            input_modes: None,
-            output_modes: None,
-            security_requirements: None,
-        }],
-        default_input_modes: vec!["text/plain".to_string()],
-        default_output_modes: vec!["text/plain".to_string()],
-        supported_interfaces: interfaces,
-        security_schemes: None,
-        security_requirements: None,
-        documentation_url: None,
-        icon_url: None,
-        signatures: None,
-    }
+    AgentCard::new(
+        "Hello World Agent",
+        "A simple echo agent that returns the input message.",
+        a2a::VERSION.to_string(),
+    )
+    .with_provider(AgentProvider::new(
+        "A2A Rust SDK",
+        "https://github.com/a2aproject/a2a-rs",
+    ))
+    .with_capabilities(
+        AgentCapabilities::default()
+            .with_streaming(true)
+            .with_push_notifications(false),
+    )
+    .with_skills(vec![AgentSkill::new(
+        "echo",
+        "Echo",
+        "Echoes back the user's message.",
+        vec!["echo".to_string()],
+    )])
+    .with_default_input_modes(vec!["text/plain".to_string()])
+    .with_default_output_modes(vec!["text/plain".to_string()])
+    .with_supported_interfaces(interfaces)
 }
 
 // ---------------------------------------------------------------------------

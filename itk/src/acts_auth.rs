@@ -67,11 +67,11 @@ pub fn security_schemes() -> Option<HashMap<String, SecurityScheme>> {
     info!("Requiring a bearer credential (ACTS auth pass)");
     Some(HashMap::from([(
         SCHEME_ID.to_string(),
-        SecurityScheme::HttpAuth(HttpAuthSecurityScheme {
-            scheme: "Bearer".to_string(),
-            description: Some("Bearer token presented by the ACTS runner.".to_string()),
-            bearer_format: Some("opaque".to_string()),
-        }),
+        SecurityScheme::HttpAuth(
+            HttpAuthSecurityScheme::new("Bearer")
+                .with_description("Bearer token presented by the ACTS runner.")
+                .with_bearer_format("opaque"),
+        ),
     )]))
 }
 

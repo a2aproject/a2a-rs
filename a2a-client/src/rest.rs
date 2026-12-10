@@ -794,22 +794,9 @@ mod tests {
     #[tokio::test]
     async fn test_rest_transport_factory_create() {
         let f = RestTransportFactory::new(None);
-        let card = AgentCard {
-            name: "Test".into(),
-            description: "Test".into(),
-            version: "1.0".into(),
-            supported_interfaces: vec![],
-            capabilities: AgentCapabilities::default(),
-            default_input_modes: vec!["text/plain".into()],
-            default_output_modes: vec!["text/plain".into()],
-            skills: vec![],
-            provider: None,
-            documentation_url: None,
-            icon_url: None,
-            security_schemes: None,
-            security_requirements: None,
-            signatures: None,
-        };
+        let card = AgentCard::new("Test", "Test", "1.0")
+            .with_default_input_modes(vec!["text/plain".into()])
+            .with_default_output_modes(vec!["text/plain".into()]);
         let iface = AgentInterface::new("http://localhost:8080/", "HTTP+JSON");
         let transport = f.create(&card, &iface).await.unwrap();
         transport.destroy().await.unwrap();
@@ -1014,22 +1001,9 @@ mod tests {
     async fn test_with_root_certificates_pem_factory_create() {
         let pem = crate::test_utils::rcgen_self_signed_ca_pem();
         let f = RestTransportFactory::with_root_certificates_pem(&pem).unwrap();
-        let card = AgentCard {
-            name: "Test".into(),
-            description: "Test".into(),
-            version: "1.0".into(),
-            supported_interfaces: vec![],
-            capabilities: AgentCapabilities::default(),
-            default_input_modes: vec!["text/plain".into()],
-            default_output_modes: vec!["text/plain".into()],
-            skills: vec![],
-            provider: None,
-            documentation_url: None,
-            icon_url: None,
-            security_schemes: None,
-            security_requirements: None,
-            signatures: None,
-        };
+        let card = AgentCard::new("Test", "Test", "1.0")
+            .with_default_input_modes(vec!["text/plain".into()])
+            .with_default_output_modes(vec!["text/plain".into()]);
         let iface = AgentInterface::new("https://localhost:3443/rest", "HTTP+JSON");
         let transport = f.create(&card, &iface).await.unwrap();
         transport.destroy().await.unwrap();

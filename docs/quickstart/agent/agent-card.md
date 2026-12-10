@@ -16,6 +16,6 @@ What the fields say:
 - `default_input_modes` and `default_output_modes` are the media types the agent reads and writes. The greeter works in plain text.
 - `supported_interfaces` has one entry per way to reach the agent: a URL and a binding. `agent_card` takes the base URL, so the same card works wherever the agent runs. The greeter offers `JSONRPC` at `/jsonrpc` and `HTTP+JSON` (REST) at `/rest`, both speaking protocol version `1.0`.
 
-`AgentCard` has no default value, so every field is written out, and `None` marks an optional one that the agent leaves unset.
+`AgentCard::new` takes the fields every card needs, and a `with_*` call sets each of the others. A field left out keeps its default, so a field that a later protocol version adds changes nothing here.
 
 Next, [the executor](executor.md) holds the logic the card advertises.
