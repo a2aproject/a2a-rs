@@ -247,6 +247,20 @@ commit message (including links to the Pull Request, links to relevant issues,
 and the names of the reviewers). The commit history of your Pull Request,
 however, will stay intact on the Pull Request page.
 
+### Bumping the spec pin
+
+`spec/PIN` records the [a2aproject/A2A](https://github.com/a2aproject/A2A)
+commit the SDK builds against. A weekly workflow keeps a `spec-drift` issue
+open while that branch has spec changes past the pin. To move the pin, open a
+PR that:
+
+1. Sets `commit=` in `spec/PIN` to the new commit.
+2. Runs `scripts/sync_proto.sh` to re-vendor `a2a-pb/proto/a2a.proto`, then
+   rebuilds `a2a-pb` and updates the hand-written conversions the new fields
+   need.
+3. Passes `just test`, including the wire snapshots, and the ACTS run
+   (`ITK_ACTS_RUN=1 bash run_itk.sh` in `itk/`).
+
 ## Reviewing Pull Requests
 
 **Any agentcy community member is welcome to review any pull request**.

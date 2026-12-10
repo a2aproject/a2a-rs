@@ -1,0 +1,39 @@
+name: Spec drift
+
+# Weekly check of whether the A2A spec branch in spec/PIN has moved past the
+# pinned commit. scripts/spec_drift.sh keeps one `spec-drift` issue current.
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'  # 6:00 AM UTC every Monday
+  workflow_dispatch:     # Allow manual trigger
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spec-drift
+  cancel-in-progress: false
+
+jobs:
+  drift:
+    name: Compare the spec pin with upstream
+    if: github.event_name != 'schedule' || github.repository == 'a2aproject/a2a-rs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Opens, updates or closes the spec-drift issue.
+      issues: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Report drift
+        run: scripts/spec_drift.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
