@@ -28,13 +28,17 @@ fuzz_target!(|data: &[u8]| {
 
     // Oracle 2: the #198 property — a tail carrying data must never be
     // silently dropped. Returning None here means the bytes are discarded
-    // and the caller never learns the stream was cut mid-message.
+    // and the caller never learns the stream was cut mid-message. The one
+    // exception is a complete envelope whose result is a payload kind the
+    // client does not know, which is skipped like the same event framed.
     let parse_event = |_text: &str| None;
     let tail = parse_stream_tail(data, &parse_event);
     if let Ok(text) = std::str::from_utf8(data) {
         if !text.trim().is_empty() && !text.lines().any(|l| l.starts_with("data:")) {
+            let complete_envelope = serde_json::from_str::<serde_json::Value>(text)
+                .is_ok_and(|value| value.get("result").is_some_and(|r| r.is_object()));
             assert!(
-                tail.is_some(),
+                tail.is_some() || complete_envelope,
                 "non-empty tail silently dropped: {text:?}"
             );
         }
