@@ -105,16 +105,7 @@ fn http_truncated() -> &'static str {
 
 fn send_request() -> SendMessageRequest {
     SendMessageRequest {
-        message: Message {
-            message_id: "m1".to_string(),
-            context_id: None,
-            task_id: None,
-            role: Role::User,
-            parts: vec![Part::text("hello")],
-            metadata: None,
-            extensions: None,
-            reference_task_ids: None,
-        },
+        message: Message::new(Role::User, vec![Part::text("hello")]).with_message_id("m1"),
         configuration: None,
         metadata: None,
         tenant: None,

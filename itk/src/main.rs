@@ -128,7 +128,7 @@ fn extract_instruction(message: &Message) -> Result<Instruction, String> {
             }
 
             // URL and Data parts are not applicable for instruction proto
-            a2a::PartContent::Url(_) | a2a::PartContent::Data(_) => {}
+            _ => {}
         }
     }
 
@@ -546,14 +546,10 @@ impl a2a_server::AgentExecutor for ItkExecutor {
                 yield StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                     task_id: ctx.task_id.clone(),
                     context_id: ctx.context_id.clone(),
-                    status: TaskStatus {
-                        state: TaskState::Working,
-                        message: Some(Message::new(
+                    status: TaskStatus::new(TaskState::Working).with_message(Message::new(
                             Role::Agent,
                             vec![Part::text(working_text)],
                         )),
-                        timestamp: None,
-                    },
                     metadata: None,
                 });
 
@@ -563,11 +559,7 @@ impl a2a_server::AgentExecutor for ItkExecutor {
                     yield StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                         task_id: ctx.task_id.clone(),
                         context_id: ctx.context_id.clone(),
-                        status: TaskStatus {
-                            state: TaskState::Working,
-                            message: None,
-                            timestamp: None,
-                        },
+                        status: TaskStatus::new(TaskState::Working),
                         metadata: None,
                     });
                 }
@@ -576,22 +568,14 @@ impl a2a_server::AgentExecutor for ItkExecutor {
                 yield StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                     task_id: ctx.task_id.clone(),
                     context_id: ctx.context_id.clone(),
-                    status: TaskStatus {
-                        state: TaskState::Completed,
-                        message: Some(Message::new(Role::Agent, vec![Part::text(response)])),
-                        timestamp: None,
-                    },
+                    status: TaskStatus::new(TaskState::Completed).with_message(Message::new(Role::Agent, vec![Part::text(response)])),
                     metadata: None,
                 });
             } else {
                 yield StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                     task_id: ctx.task_id.clone(),
                     context_id: ctx.context_id.clone(),
-                    status: TaskStatus {
-                        state: TaskState::Completed,
-                        message: Some(Message::new(Role::Agent, vec![Part::text(response)])),
-                        timestamp: None,
-                    },
+                    status: TaskStatus::new(TaskState::Completed).with_message(Message::new(Role::Agent, vec![Part::text(response)])),
                     metadata: None,
                 });
             }
@@ -607,11 +591,7 @@ impl a2a_server::AgentExecutor for ItkExecutor {
             Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: ctx.task_id,
                 context_id: ctx.context_id,
-                status: TaskStatus {
-                    state: TaskState::Canceled,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Canceled),
                 metadata: None,
             }))
         }))

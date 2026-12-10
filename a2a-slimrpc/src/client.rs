@@ -468,11 +468,7 @@ mod tests {
         pbconv::to_proto_stream_response(&StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(state),
             metadata: None,
         }))
     }

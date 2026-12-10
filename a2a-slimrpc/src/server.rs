@@ -401,11 +401,7 @@ mod tests {
             let working = StreamResponse::StatusUpdate(a2a::TaskStatusUpdateEvent {
                 task_id: ctx.task_id,
                 context_id: ctx.context_id,
-                status: a2a::TaskStatus {
-                    state: a2a::TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
+                status: a2a::TaskStatus::new(a2a::TaskState::Working),
                 metadata: None,
             });
             Box::pin(futures::stream::once(async move { Ok(working) }))

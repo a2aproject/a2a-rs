@@ -218,6 +218,8 @@ pub fn to_proto_role(r: &Role) -> i32 {
         Role::Unspecified => proto::Role::Unspecified as i32,
         Role::User => proto::Role::User as i32,
         Role::Agent => proto::Role::Agent as i32,
+        // A role added after this conversion has no proto value yet.
+        _ => proto::Role::Unspecified as i32,
     }
 }
 
@@ -244,6 +246,8 @@ pub fn to_proto_task_state(s: &TaskState) -> i32 {
         TaskState::InputRequired => proto::TaskState::InputRequired as i32,
         TaskState::Rejected => proto::TaskState::Rejected as i32,
         TaskState::AuthRequired => proto::TaskState::AuthRequired as i32,
+        // A state added after this conversion has no proto value yet.
+        _ => proto::TaskState::Unspecified as i32,
     }
 }
 
@@ -271,6 +275,8 @@ pub fn to_proto_part(p: &Part) -> proto::Part {
         PartContent::Raw(r) => Some(proto::part::Content::Raw(r.clone())),
         PartContent::Url(u) => Some(proto::part::Content::Url(u.clone())),
         PartContent::Data(d) => Some(proto::part::Content::Data(json_value_to_proto_value(d))),
+        // Content added after this conversion has no proto form yet.
+        _ => None,
     };
     proto::Part {
         content,
@@ -291,17 +297,16 @@ pub fn from_proto_part(p: &proto::Part) -> Result<Part, FieldViolation> {
         Some(proto::part::Content::Data(d)) => PartContent::Data(proto_value_to_json_value(d)),
         None => {
             return Err(FieldViolation::new(
-                String::new(),
-                "must have one of: text, raw, url, data".to_string(),
+                "",
+                "must have one of: text, raw, url, data",
             ));
         }
     };
-    Ok(Part {
-        content,
-        filename: empty_to_none(&p.filename),
-        media_type: empty_to_none(&p.media_type),
-        metadata: opt_metadata_from_proto(&p.metadata),
-    })
+    let mut part = Part::new(content);
+    part.filename = empty_to_none(&p.filename);
+    part.media_type = empty_to_none(&p.media_type);
+    part.metadata = opt_metadata_from_proto(&p.metadata);
+    Ok(part)
 }
 
 // ---------------------------------------------------------------------------
@@ -322,24 +327,25 @@ pub fn to_proto_message(m: &Message) -> proto::Message {
 }
 
 pub fn from_proto_message(m: &proto::Message) -> Result<Message, FieldViolation> {
-    Ok(Message {
-        message_id: m.message_id.clone(),
-        context_id: empty_to_none(&m.context_id),
-        task_id: empty_to_none(&m.task_id),
-        role: from_proto_role(m.role),
-        parts: each("parts", &m.parts, from_proto_part)?,
-        metadata: opt_metadata_from_proto(&m.metadata),
-        extensions: if m.extensions.is_empty() {
-            None
-        } else {
-            Some(m.extensions.clone())
-        },
-        reference_task_ids: if m.reference_task_ids.is_empty() {
-            None
-        } else {
-            Some(m.reference_task_ids.clone())
-        },
-    })
+    let mut message = Message::new(
+        from_proto_role(m.role),
+        each("parts", &m.parts, from_proto_part)?,
+    )
+    .with_message_id(m.message_id.clone());
+    message.context_id = empty_to_none(&m.context_id);
+    message.task_id = empty_to_none(&m.task_id);
+    message.metadata = opt_metadata_from_proto(&m.metadata);
+    message.extensions = if m.extensions.is_empty() {
+        None
+    } else {
+        Some(m.extensions.clone())
+    };
+    message.reference_task_ids = if m.reference_task_ids.is_empty() {
+        None
+    } else {
+        Some(m.reference_task_ids.clone())
+    };
+    Ok(message)
 }
 
 // ---------------------------------------------------------------------------
@@ -355,16 +361,15 @@ pub fn to_proto_task_status(s: &TaskStatus) -> proto::TaskStatus {
 }
 
 pub fn from_proto_task_status(s: &proto::TaskStatus) -> Result<TaskStatus, FieldViolation> {
-    Ok(TaskStatus {
-        state: from_proto_task_state(s.state),
-        message: s
-            .message
-            .as_ref()
-            .map(from_proto_message)
-            .transpose()
-            .map_err(|v| within("message", v))?,
-        timestamp: s.timestamp.as_ref().and_then(from_proto_timestamp),
-    })
+    let mut status = TaskStatus::new(from_proto_task_state(s.state));
+    status.message = s
+        .message
+        .as_ref()
+        .map(from_proto_message)
+        .transpose()
+        .map_err(|v| within("message", v))?;
+    status.timestamp = s.timestamp.as_ref().and_then(from_proto_timestamp);
+    Ok(status)
 }
 
 // ---------------------------------------------------------------------------
@@ -383,18 +388,19 @@ pub fn to_proto_artifact(a: &Artifact) -> proto::Artifact {
 }
 
 pub fn from_proto_artifact(a: &proto::Artifact) -> Result<Artifact, FieldViolation> {
-    Ok(Artifact {
-        artifact_id: a.artifact_id.clone(),
-        name: empty_to_none(&a.name),
-        description: empty_to_none(&a.description),
-        parts: each("parts", &a.parts, from_proto_part)?,
-        metadata: opt_metadata_from_proto(&a.metadata),
-        extensions: if a.extensions.is_empty() {
-            None
-        } else {
-            Some(a.extensions.clone())
-        },
-    })
+    let mut artifact = Artifact::new(
+        a.artifact_id.clone(),
+        each("parts", &a.parts, from_proto_part)?,
+    );
+    artifact.name = empty_to_none(&a.name);
+    artifact.description = empty_to_none(&a.description);
+    artifact.metadata = opt_metadata_from_proto(&a.metadata);
+    artifact.extensions = if a.extensions.is_empty() {
+        None
+    } else {
+        Some(a.extensions.clone())
+    };
+    Ok(artifact)
 }
 
 // ---------------------------------------------------------------------------
@@ -421,32 +427,28 @@ pub fn to_proto_task(t: &Task) -> proto::Task {
 }
 
 pub fn from_proto_task(t: &proto::Task) -> Result<Task, FieldViolation> {
-    Ok(Task {
-        id: t.id.clone(),
-        context_id: t.context_id.clone(),
-        status: t
-            .status
+    let mut task = Task::new(
+        t.id.clone(),
+        t.context_id.clone(),
+        t.status
             .as_ref()
             .map(from_proto_task_status)
             .transpose()
             .map_err(|v| within("status", v))?
-            .unwrap_or(TaskStatus {
-                state: TaskState::Unspecified,
-                message: None,
-                timestamp: None,
-            }),
-        artifacts: if t.artifacts.is_empty() {
-            None
-        } else {
-            Some(each("artifacts", &t.artifacts, from_proto_artifact)?)
-        },
-        history: if t.history.is_empty() {
-            None
-        } else {
-            Some(each("history", &t.history, from_proto_message)?)
-        },
-        metadata: opt_metadata_from_proto(&t.metadata),
-    })
+            .unwrap_or(TaskStatus::new(TaskState::Unspecified)),
+    );
+    task.artifacts = if t.artifacts.is_empty() {
+        None
+    } else {
+        Some(each("artifacts", &t.artifacts, from_proto_artifact)?)
+    };
+    task.history = if t.history.is_empty() {
+        None
+    } else {
+        Some(each("history", &t.history, from_proto_message)?)
+    };
+    task.metadata = opt_metadata_from_proto(&t.metadata);
+    Ok(task)
 }
 
 // ---------------------------------------------------------------------------
@@ -851,11 +853,7 @@ pub fn from_proto_task_status_update_event(
             .map(from_proto_task_status)
             .transpose()
             .map_err(|v| within("status", v))?
-            .unwrap_or(TaskStatus {
-                state: TaskState::Unspecified,
-                message: None,
-                timestamp: None,
-            }),
+            .unwrap_or(TaskStatus::new(TaskState::Unspecified)),
         metadata: opt_metadata_from_proto(&e.metadata),
     })
 }
@@ -885,14 +883,7 @@ pub fn from_proto_task_artifact_update_event(
             .map(from_proto_artifact)
             .transpose()
             .map_err(|v| within("artifact", v))?
-            .unwrap_or(Artifact {
-                artifact_id: String::new(),
-                name: None,
-                description: None,
-                parts: vec![],
-                metadata: None,
-                extensions: None,
-            }),
+            .unwrap_or(Artifact::new(String::new(), vec![])),
         append: if e.append { Some(true) } else { None },
         last_chunk: if e.last_chunk { Some(true) } else { None },
         metadata: opt_metadata_from_proto(&e.metadata),
@@ -1464,12 +1455,10 @@ mod tests {
     fn test_part_with_metadata() {
         let mut meta = HashMap::new();
         meta.insert("key".to_string(), Value::String("value".to_string()));
-        let part = Part {
-            content: PartContent::Text("hello".to_string()),
-            filename: Some("test.txt".to_string()),
-            media_type: Some("text/plain".to_string()),
-            metadata: Some(meta),
-        };
+        let part = Part::text("hello")
+            .with_filename("test.txt")
+            .with_media_type("text/plain")
+            .with_metadata(meta);
         let proto_part = to_proto_part(&part);
         let back = from_proto_part(&proto_part).unwrap();
         assert_eq!(part, back);
@@ -1477,16 +1466,11 @@ mod tests {
 
     #[test]
     fn test_message_roundtrip() {
-        let msg = Message {
-            message_id: "msg-1".to_string(),
-            context_id: Some("ctx-1".to_string()),
-            task_id: Some("task-1".to_string()),
-            role: Role::User,
-            parts: vec![Part::text("hello")],
-            metadata: None,
-            extensions: Some(vec!["ext-1".to_string()]),
-            reference_task_ids: None,
-        };
+        let msg = Message::new(Role::User, vec![Part::text("hello")])
+            .with_message_id("msg-1")
+            .with_context_id("ctx-1")
+            .with_task_id("task-1")
+            .with_extensions(vec!["ext-1".to_string()]);
         let proto_msg = to_proto_message(&msg);
         let back = from_proto_message(&proto_msg).unwrap();
         assert_eq!(msg, back);
@@ -1494,25 +1478,15 @@ mod tests {
 
     #[test]
     fn test_task_roundtrip() {
-        let task = Task {
-            id: "task-1".to_string(),
-            context_id: "ctx-1".to_string(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: Some(Message::new(Role::Agent, vec![Part::text("processing")])),
-                timestamp: None,
-            },
-            artifacts: Some(vec![Artifact {
-                artifact_id: "art-1".to_string(),
-                name: Some("result".to_string()),
-                description: None,
-                parts: vec![Part::text("output")],
-                metadata: None,
-                extensions: None,
-            }]),
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new(
+            "task-1",
+            "ctx-1",
+            TaskStatus::new(TaskState::Working)
+                .with_message(Message::new(Role::Agent, vec![Part::text("processing")])),
+        )
+        .with_artifacts(vec![
+            Artifact::new("art-1", vec![Part::text("output")]).with_name("result"),
+        ]);
         let proto_task = to_proto_task(&task);
         let back = from_proto_task(&proto_task).unwrap();
         // Compare fields individually since Message has random message_id
@@ -1527,11 +1501,7 @@ mod tests {
         let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "t1".to_string(),
             context_id: "c1".to_string(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Completed),
             metadata: None,
         });
         let proto_sr = to_proto_stream_response(&sr);
@@ -1541,18 +1511,8 @@ mod tests {
 
     #[test]
     fn test_send_message_response_task_roundtrip() {
-        let resp = SendMessageResponse::Task(Task {
-            id: "t1".to_string(),
-            context_id: "c1".to_string(),
-            status: TaskStatus {
-                state: TaskState::Submitted,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        });
+        let resp =
+            SendMessageResponse::Task(Task::new("t1", "c1", TaskStatus::new(TaskState::Submitted)));
         let proto_resp = to_proto_send_message_response(&resp);
         let back = from_proto_send_message_response(&proto_resp)
             .unwrap()
@@ -1625,16 +1585,11 @@ mod tests {
     #[test]
     fn test_send_message_request_roundtrip() {
         let req = SendMessageRequest {
-            message: Message {
-                message_id: "m1".to_string(),
-                context_id: Some("ctx".to_string()),
-                task_id: Some("t1".to_string()),
-                role: Role::User,
-                parts: vec![Part::text("hello")],
-                metadata: None,
-                extensions: None,
-                reference_task_ids: Some(vec!["ref1".to_string()]),
-            },
+            message: Message::new(Role::User, vec![Part::text("hello")])
+                .with_message_id("m1")
+                .with_context_id("ctx")
+                .with_task_id("t1")
+                .with_reference_task_ids(vec!["ref1".to_string()]),
             configuration: Some(SendMessageConfiguration {
                 accepted_output_modes: Some(vec!["text/plain".to_string()]),
                 task_push_notification_config: Some(TaskPushNotificationConfig {
@@ -1750,18 +1705,7 @@ mod tests {
     #[test]
     fn test_list_tasks_response_roundtrip() {
         let resp = ListTasksResponse {
-            tasks: vec![Task {
-                id: "t1".to_string(),
-                context_id: "c1".to_string(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            }],
+            tasks: vec![Task::new("t1", "c1", TaskStatus::new(TaskState::Completed))],
             next_page_token: "next".to_string(),
             page_size: 10,
             total_size: 1,
@@ -1882,18 +1826,7 @@ mod tests {
 
     #[test]
     fn test_stream_response_task_roundtrip() {
-        let task = Task {
-            id: "t1".to_string(),
-            context_id: "c1".to_string(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Completed));
         let sr = StreamResponse::Task(task);
         let proto = to_proto_stream_response(&sr);
         let back = from_proto_stream_response(&proto).unwrap().unwrap();
@@ -1914,14 +1847,9 @@ mod tests {
         let sr = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
             task_id: "t1".to_string(),
             context_id: "c1".to_string(),
-            artifact: Artifact {
-                artifact_id: "a1".to_string(),
-                name: Some("file".to_string()),
-                description: None,
-                parts: vec![Part::text("data")],
-                metadata: None,
-                extensions: Some(vec!["ext-1".to_string()]),
-            },
+            artifact: Artifact::new("a1", vec![Part::text("data")])
+                .with_name("file")
+                .with_extensions(vec!["ext-1".to_string()]),
             append: Some(true),
             last_chunk: Some(true),
             metadata: None,
@@ -2168,10 +2096,10 @@ mod tests {
         // The exact class of value fuzz target 2 (#238) surfaced: an out-of-range
         // status timestamp must drop to None rather than yield a TaskStatus that
         // this crate can serialize but not read back.
-        let ts = TaskStatus {
-            state: TaskState::Working,
-            message: None,
-            timestamp: chrono::DateTime::from_timestamp(4_650_000_000_000, 0),
+        let ts = {
+            let mut status = TaskStatus::new(TaskState::Working);
+            status.timestamp = chrono::DateTime::from_timestamp(4_650_000_000_000, 0);
+            status
         };
         assert!(ts.timestamp.is_some(), "chrono represents the wide value");
         let proto = to_proto_task_status(&ts);
@@ -2185,10 +2113,11 @@ mod tests {
 
     #[test]
     fn test_task_status_with_timestamp() {
-        let ts = TaskStatus {
-            state: TaskState::Completed,
-            message: Some(Message::new(Role::Agent, vec![Part::text("done")])),
-            timestamp: chrono::DateTime::from_timestamp(1700000000, 0),
+        let ts = {
+            let mut status = TaskStatus::new(TaskState::Completed)
+                .with_message(Message::new(Role::Agent, vec![Part::text("done")]));
+            status.timestamp = chrono::DateTime::from_timestamp(1700000000, 0);
+            status
         };
         let proto = to_proto_task_status(&ts);
         let back = from_proto_task_status(&proto).unwrap();
@@ -2199,25 +2128,16 @@ mod tests {
 
     #[test]
     fn test_task_with_history() {
-        let task = Task {
-            id: "t1".to_string(),
-            context_id: "c1".to_string(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: Some(vec![
+        let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Completed))
+            .with_history(vec![
                 Message::new(Role::User, vec![Part::text("q")]),
                 Message::new(Role::Agent, vec![Part::text("a")]),
-            ]),
-            metadata: Some({
+            ])
+            .with_metadata({
                 let mut m = HashMap::new();
                 m.insert("k".to_string(), Value::Bool(true));
                 m
-            }),
-        };
+            });
         let proto = to_proto_task(&task);
         let back = from_proto_task(&proto).unwrap();
         assert!(back.history.is_some());
@@ -2227,12 +2147,7 @@ mod tests {
 
     #[test]
     fn test_part_url_roundtrip() {
-        let part = Part {
-            content: PartContent::Url("https://example.com/file.txt".to_string()),
-            filename: None,
-            media_type: None,
-            metadata: None,
-        };
+        let part = Part::url("https://example.com/file.txt");
         let proto = to_proto_part(&part);
         let back = from_proto_part(&proto).unwrap();
         assert_eq!(part, back);
@@ -2241,12 +2156,7 @@ mod tests {
     #[test]
     fn test_part_data_roundtrip() {
         let data = serde_json::json!({"nested": [1, 2, 3], "ratio": 0.5});
-        let part = Part {
-            content: PartContent::Data(data),
-            filename: None,
-            media_type: None,
-            metadata: None,
-        };
+        let part = Part::data(data);
         let proto = to_proto_part(&part);
         let back = from_proto_part(&proto).unwrap();
         assert_eq!(part, back);

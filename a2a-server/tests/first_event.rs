@@ -127,27 +127,20 @@ fn status(ctx: &ExecutorContext, state: TaskState) -> StreamResponse {
     StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
         task_id: ctx.task_id.clone(),
         context_id: ctx.context_id.clone(),
-        status: TaskStatus {
-            state,
-            message: None,
-            timestamp: None,
-        },
+        status: TaskStatus::new(state),
         metadata: None,
     })
 }
 
 fn task(ctx: &ExecutorContext, state: TaskState) -> StreamResponse {
-    StreamResponse::Task(Task {
-        id: ctx.task_id.clone(),
-        context_id: ctx.context_id.clone(),
-        status: TaskStatus {
-            state,
-            message: None,
-            timestamp: None,
-        },
-        artifacts: None,
-        history: ctx.message.clone().map(|message| vec![message]),
-        metadata: None,
+    StreamResponse::Task({
+        let mut task = Task::new(
+            ctx.task_id.clone(),
+            ctx.context_id.clone(),
+            TaskStatus::new(state),
+        );
+        task.history = ctx.message.clone().map(|message| vec![message]);
+        task
     })
 }
 
@@ -155,14 +148,7 @@ fn artifact(ctx: &ExecutorContext, id: &str, append: bool) -> StreamResponse {
     StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
         task_id: ctx.task_id.clone(),
         context_id: ctx.context_id.clone(),
-        artifact: Artifact {
-            artifact_id: id.into(),
-            name: None,
-            description: None,
-            parts: vec![Part::text("part")],
-            metadata: None,
-            extensions: None,
-        },
+        artifact: Artifact::new(id, vec![Part::text("part")]),
         append: Some(append),
         last_chunk: None,
         metadata: None,
@@ -223,9 +209,10 @@ fn push_config(id: &str) -> TaskPushNotificationConfig {
 
 fn request(mode: Mode, text: &str, task_id: Option<&str>, config: &str) -> SendMessageRequest {
     SendMessageRequest {
-        message: Message {
-            task_id: task_id.map(Into::into),
-            ..Message::new(Role::User, vec![Part::text(text)])
+        message: {
+            let mut message = Message::new(Role::User, vec![Part::text(text)]);
+            message.task_id = task_id.map(Into::into);
+            message
         },
         configuration: Some(SendMessageConfiguration {
             accepted_output_modes: None,

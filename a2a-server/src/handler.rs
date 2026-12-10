@@ -597,15 +597,14 @@ async fn fail_task(
 ) -> Option<Task> {
     let mut task = task.filter(|task| !task.status.state.is_terminal())?;
     let text = crate::sanitized_internal_error(&error.message).message;
-    task.status = TaskStatus {
-        state: TaskState::Failed,
-        message: Some(Message {
-            task_id: Some(task.id.clone()),
-            context_id: Some(task.context_id.clone()),
-            ..Message::new(Role::Agent, vec![Part::text(text)])
-        }),
-        timestamp: Some(chrono::Utc::now()),
-    };
+    task.status = TaskStatus::new(TaskState::Failed)
+        .with_message({
+            let mut message = Message::new(Role::Agent, vec![Part::text(text)]);
+            message.task_id = Some(task.id.clone());
+            message.context_id = Some(task.context_id.clone());
+            message
+        })
+        .with_timestamp(chrono::Utc::now());
     save_task(runtime.task_store.as_ref(), task).await.ok()
 }
 
@@ -1239,18 +1238,12 @@ impl DefaultRequestHandler {
         } else {
             // Not saved here: the executor's first event decides whether the
             // task exists (§3.1.1), see `create_task`.
-            Task {
-                id: task_id,
-                context_id: context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Submitted,
-                    message: None,
-                    timestamp: Some(chrono::Utc::now()),
-                },
-                artifacts: None,
-                history: Some(vec![req.message.clone()]),
-                metadata: None,
-            }
+            Task::new(
+                task_id,
+                context_id.clone(),
+                TaskStatus::new(TaskState::Submitted).with_timestamp(chrono::Utc::now()),
+            )
+            .with_history(vec![req.message.clone()])
         };
 
         Ok((task, stored, context_id))
@@ -1285,11 +1278,7 @@ impl DefaultRequestHandler {
         include_task_snapshot_in_context: bool,
     ) -> Result<StartedExecution, A2AError> {
         if req.message.role != Role::User {
-            let received = match req.message.role {
-                Role::Agent => "ROLE_AGENT",
-                Role::Unspecified => "ROLE_UNSPECIFIED",
-                Role::User => "ROLE_USER",
-            };
+            let received = req.message.role.as_str();
             return Err(A2AError::invalid_params(format!(
                 "client messages must have role ROLE_USER, got decoded role {received}"
             )));
@@ -1859,18 +1848,11 @@ mod tests {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let task = Task {
-                id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: ctx.message,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            };
+            let task = Task::new(ctx.task_id.clone(), ctx.context_id.clone(), {
+                let mut status = TaskStatus::new(TaskState::Completed);
+                status.message = ctx.message;
+                status
+            });
             Box::pin(stream::once(async move { Ok(StreamResponse::Task(task)) }))
         }
 
@@ -1878,18 +1860,11 @@ mod tests {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let task = Task {
-                id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Canceled,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            };
+            let task = Task::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                TaskStatus::new(TaskState::Canceled),
+            );
             Box::pin(stream::once(async move { Ok(StreamResponse::Task(task)) }))
         }
     }
@@ -1902,24 +1877,17 @@ mod tests {
             let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: ctx.task_id.clone(),
                 context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Working),
                 metadata: None,
             });
-            let completed = StreamResponse::Task(Task {
-                id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: ctx.message,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: ctx.stored_task.and_then(|task| task.history),
-                metadata: None,
+            let completed = StreamResponse::Task({
+                let mut task = Task::new(ctx.task_id.clone(), ctx.context_id.clone(), {
+                    let mut status = TaskStatus::new(TaskState::Completed);
+                    status.message = ctx.message;
+                    status
+                });
+                task.history = ctx.stored_task.and_then(|task| task.history);
+                task
             });
 
             Box::pin(stream::iter(vec![Ok(working), Ok(completed)]))
@@ -1929,18 +1897,11 @@ mod tests {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let task = Task {
-                id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Canceled,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            };
+            let task = Task::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                TaskStatus::new(TaskState::Canceled),
+            );
             Box::pin(stream::once(async move { Ok(StreamResponse::Task(task)) }))
         }
     }
@@ -1951,29 +1912,23 @@ mod tests {
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
             let release = self.release.clone();
-            let working_task = Task {
-                id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: ctx.stored_task.and_then(|task| task.history),
-                metadata: None,
+            let working_task = {
+                let mut task = Task::new(
+                    ctx.task_id.clone(),
+                    ctx.context_id.clone(),
+                    TaskStatus::new(TaskState::Working),
+                );
+                task.history = ctx.stored_task.and_then(|task| task.history);
+                task
             };
-            let completed_task = Task {
-                id: working_task.id.clone(),
-                context_id: working_task.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: working_task.history.clone(),
-                metadata: None,
+            let completed_task = {
+                let mut task = Task::new(
+                    working_task.id.clone(),
+                    working_task.context_id.clone(),
+                    TaskStatus::new(TaskState::Completed),
+                );
+                task.history = working_task.history.clone();
+                task
             };
 
             Box::pin(stream::unfold(
@@ -1997,18 +1952,11 @@ mod tests {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let task = Task {
-                id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Canceled,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            };
+            let task = Task::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                TaskStatus::new(TaskState::Canceled),
+            );
             Box::pin(stream::once(async move { Ok(StreamResponse::Task(task)) }))
         }
     }
@@ -2057,10 +2005,10 @@ mod tests {
         StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: ctx.task_id.clone(),
             context_id: ctx.context_id.clone(),
-            status: TaskStatus {
-                state,
-                message,
-                timestamp: None,
+            status: {
+                let mut status = TaskStatus::new(state);
+                status.message = message;
+                status
             },
             metadata: None,
         })
@@ -2090,11 +2038,7 @@ mod tests {
             let update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: ctx.task_id.clone(),
                 context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(state),
                 metadata: None,
             });
             Box::pin(stream::once(async move { Ok(update) }))
@@ -2104,18 +2048,11 @@ mod tests {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let task = Task {
-                id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Canceled,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            };
+            let task = Task::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                TaskStatus::new(TaskState::Canceled),
+            );
             Box::pin(stream::once(async move { Ok(StreamResponse::Task(task)) }))
         }
     }
@@ -2188,17 +2125,12 @@ mod tests {
             }
             .min(self.count);
             let tasks = (0..served)
-                .map(|i| Task {
-                    id: format!("t-{i:04}"),
-                    context_id: "c1".into(),
-                    status: TaskStatus {
-                        state: TaskState::Completed,
-                        message: None,
-                        timestamp: None,
-                    },
-                    artifacts: None,
-                    history: None,
-                    metadata: None,
+                .map(|i| {
+                    Task::new(
+                        format!("t-{i:04}"),
+                        "c1",
+                        TaskStatus::new(TaskState::Completed),
+                    )
                 })
                 .collect::<Vec<_>>();
             let total = tasks.len() as i32;
@@ -2296,11 +2228,7 @@ mod tests {
             let update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: ctx.task_id,
                 context_id: ctx.context_id,
-                status: TaskStatus {
-                    state,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(state),
                 metadata: None,
             });
             Box::pin(stream::once(async move { Ok(update) }))
@@ -2316,14 +2244,7 @@ mod tests {
                     Ok(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
                         task_id: ctx.task_id,
                         context_id: ctx.context_id,
-                        artifact: Artifact {
-                            artifact_id: "missing".into(),
-                            name: None,
-                            description: None,
-                            parts: vec![Part::text("tail")],
-                            metadata: None,
-                            extensions: None,
-                        },
+                        artifact: Artifact::new("missing", vec![Part::text("tail")]),
                         append: Some(true),
                         last_chunk: None,
                         metadata: None,
@@ -2332,11 +2253,7 @@ mod tests {
                 Cancel::Cancels => Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                     task_id: ctx.task_id,
                     context_id: ctx.context_id,
-                    status: TaskStatus {
-                        state: TaskState::Canceled,
-                        message: None,
-                        timestamp: None,
-                    },
+                    status: TaskStatus::new(TaskState::Canceled),
                     metadata: None,
                 })),
             };
@@ -2349,18 +2266,11 @@ mod tests {
     async fn seed_task(handler: &DefaultRequestHandler, task_id: &str, context_id: &str) {
         handler
             .task_store
-            .create(Task {
-                id: task_id.into(),
-                context_id: context_id.into(),
-                status: TaskStatus {
-                    state: TaskState::Submitted,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            })
+            .create(Task::new(
+                task_id,
+                context_id,
+                TaskStatus::new(TaskState::Submitted),
+            ))
             .await
             .unwrap();
     }
@@ -2522,11 +2432,7 @@ mod tests {
                         .unwrap_err()
                 };
                 assert_eq!(error.code, error_code::INVALID_PARAMS);
-                let received = match role {
-                    Role::Agent => "ROLE_AGENT",
-                    Role::Unspecified => "ROLE_UNSPECIFIED",
-                    Role::User => "ROLE_USER",
-                };
+                let received = role.as_str();
                 assert_eq!(
                     error.message,
                     format!(
@@ -2727,14 +2633,7 @@ mod tests {
         let mut artifact_update = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            artifact: Artifact {
-                artifact_id: "a1".into(),
-                name: None,
-                description: None,
-                parts: vec![Part::text("payload")],
-                metadata: None,
-                extensions: None,
-            },
+            artifact: Artifact::new("a1", vec![Part::text("payload")]),
             append: None,
             last_chunk: None,
             metadata: None,
@@ -2756,18 +2655,11 @@ mod tests {
     async fn test_status_update_backfills_missing_timestamp() {
         let store = InMemoryTaskStore::new();
         store
-            .create(Task {
-                id: "t-backfill".into(),
-                context_id: "ctx".into(),
-                status: TaskStatus {
-                    state: TaskState::Submitted,
-                    message: None,
-                    timestamp: Some(chrono::Utc::now()),
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            })
+            .create(Task::new(
+                "t-backfill",
+                "ctx",
+                TaskStatus::new(TaskState::Submitted).with_timestamp(chrono::Utc::now()),
+            ))
             .await
             .unwrap();
 
@@ -2777,11 +2669,7 @@ mod tests {
             &StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: "t-backfill".into(),
                 context_id: "ctx".into(),
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Working),
                 metadata: None,
             }),
         )
@@ -2802,18 +2690,11 @@ mod tests {
     async fn test_status_update_preserves_supplied_timestamp() {
         let store = InMemoryTaskStore::new();
         store
-            .create(Task {
-                id: "t-preserve".into(),
-                context_id: "ctx".into(),
-                status: TaskStatus {
-                    state: TaskState::Submitted,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            })
+            .create(Task::new(
+                "t-preserve",
+                "ctx",
+                TaskStatus::new(TaskState::Submitted),
+            ))
             .await
             .unwrap();
 
@@ -2827,11 +2708,7 @@ mod tests {
             &StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: "t-preserve".into(),
                 context_id: "ctx".into(),
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: Some(supplied),
-                },
+                status: TaskStatus::new(TaskState::Working).with_timestamp(supplied),
                 metadata: None,
             }),
         )
@@ -2852,18 +2729,11 @@ mod tests {
         let returned = apply_event_to_task(
             &store,
             None,
-            &StreamResponse::Task(Task {
-                id: "t-snapshot".into(),
-                context_id: "ctx".into(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            }),
+            &StreamResponse::Task(Task::new(
+                "t-snapshot",
+                "ctx",
+                TaskStatus::new(TaskState::Completed),
+            )),
         )
         .await
         .unwrap()
@@ -2893,18 +2763,11 @@ mod tests {
         let returned = apply_event_to_task(
             &store,
             None,
-            &StreamResponse::Task(Task {
-                id: "t-snapshot-kept".into(),
-                context_id: "ctx".into(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: None,
-                    timestamp: Some(supplied),
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            }),
+            &StreamResponse::Task(Task::new(
+                "t-snapshot-kept",
+                "ctx",
+                TaskStatus::new(TaskState::Completed).with_timestamp(supplied),
+            )),
         )
         .await
         .unwrap()
@@ -2977,18 +2840,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_execution_keeps_snapshot_without_subscribers() {
-        let task = Task {
-            id: "t-buffering".into(),
-            context_id: "c-buffering".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new(
+            "t-buffering",
+            "c-buffering",
+            TaskStatus::new(TaskState::Working),
+        );
         let active = ActiveExecution::new(Some(task.clone()));
 
         let event = StreamResponse::Task(task.clone());
@@ -3002,18 +2858,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_execution_publishes_errors_to_subscribers() {
-        let task = Task {
-            id: "t-buffering-error".into(),
-            context_id: "c-buffering-error".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new(
+            "t-buffering-error",
+            "c-buffering-error",
+            TaskStatus::new(TaskState::Working),
+        );
         let active = ActiveExecution::new(Some(task));
         let mut receiver = active.subscribe();
         let error = A2AError::internal("execution failed");
@@ -3077,14 +2926,7 @@ mod tests {
                 let append = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
                     task_id: ctx.task_id.clone(),
                     context_id: ctx.context_id.clone(),
-                    artifact: Artifact {
-                        artifact_id: "unknown".into(),
-                        name: None,
-                        description: None,
-                        parts: vec![Part::text("more")],
-                        metadata: None,
-                        extensions: None,
-                    },
+                    artifact: Artifact::new("unknown", vec![Part::text("more")]),
                     append: Some(true),
                     last_chunk: None,
                     metadata: None,
@@ -3292,9 +3134,10 @@ mod tests {
             .id
             .clone();
         let answer = SendMessageRequest {
-            message: Message {
-                task_id: Some(task_id.clone()),
-                ..Message::new(Role::User, vec![Part::text("main.rs")])
+            message: {
+                let mut message = Message::new(Role::User, vec![Part::text("main.rs")]);
+                message.task_id = Some(task_id.clone());
+                message
             },
             ..send_request()
         };
@@ -3334,18 +3177,15 @@ mod tests {
                 let event = match (asked, &ctx.message) {
                     (true, Some(ask)) if in_history => {
                         let question = Message::new(Role::Agent, vec![Part::text("Which file?")]);
-                        StreamResponse::Task(Task {
-                            id: ctx.task_id.clone(),
-                            context_id: ctx.context_id.clone(),
-                            status: TaskStatus {
-                                state: TaskState::InputRequired,
-                                message: Some(question.clone()),
-                                timestamp: None,
-                            },
-                            artifacts: None,
-                            history: Some(vec![ask.clone(), question]),
-                            metadata: None,
-                        })
+                        StreamResponse::Task(
+                            Task::new(
+                                ctx.task_id.clone(),
+                                ctx.context_id.clone(),
+                                TaskStatus::new(TaskState::InputRequired)
+                                    .with_message(question.clone()),
+                            )
+                            .with_history(vec![ask.clone(), question]),
+                        )
                     }
                     (true, _) => {
                         let question = Message::new(Role::Agent, vec![Part::text("Which file?")]);
@@ -3406,9 +3246,10 @@ mod tests {
             .tasks[0]
             .id
             .clone();
-        let answer = Message {
-            task_id: Some(task_id.clone()),
-            ..Message::new(Role::User, vec![Part::text("main.rs")])
+        let answer = {
+            let mut message = Message::new(Role::User, vec![Part::text("main.rs")]);
+            message.task_id = Some(task_id.clone());
+            message
         };
         turn(handler, streaming, answer).await;
         let task = handler
@@ -3452,18 +3293,12 @@ mod tests {
                 let history = ["one", "two", "three"]
                     .map(|text| Message::new(Role::User, vec![Part::text(text)]))
                     .to_vec();
-                let task = Task {
-                    id: ctx.task_id.clone(),
-                    context_id: ctx.context_id.clone(),
-                    status: TaskStatus {
-                        state: TaskState::Completed,
-                        message: None,
-                        timestamp: None,
-                    },
-                    artifacts: None,
-                    history: Some(history),
-                    metadata: None,
-                };
+                let task = Task::new(
+                    ctx.task_id.clone(),
+                    ctx.context_id.clone(),
+                    TaskStatus::new(TaskState::Completed),
+                )
+                .with_history(history);
                 vec![(None, Ok(StreamResponse::Task(task)))]
             }),
             InMemoryTaskStore::new(),
@@ -3594,9 +3429,10 @@ mod tests {
     /// A message that continues the task.
     fn follow_up(task_id: &str) -> SendMessageRequest {
         SendMessageRequest {
-            message: Message {
-                task_id: Some(task_id.into()),
-                ..Message::new(Role::User, vec![Part::text("go")])
+            message: {
+                let mut message = Message::new(Role::User, vec![Part::text("go")]);
+                message.task_id = Some(task_id.into());
+                message
             },
             ..send_request()
         }
@@ -3877,14 +3713,7 @@ mod tests {
         StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
             task_id: ctx.task_id.clone(),
             context_id: ctx.context_id.clone(),
-            artifact: Artifact {
-                artifact_id: "a-1".into(),
-                name: None,
-                description: None,
-                parts: vec![Part::text(text)],
-                metadata: None,
-                extensions: None,
-            },
+            artifact: Artifact::new("a-1", vec![Part::text(text)]),
             append,
             last_chunk: None,
             metadata: None,
@@ -4018,18 +3847,11 @@ mod tests {
     async fn test_task_first_stream_is_unchanged() {
         let handler = DefaultRequestHandler::new(
             ScriptedExecutor(|ctx: &ExecutorContext| {
-                let working = StreamResponse::Task(Task {
-                    id: ctx.task_id.clone(),
-                    context_id: ctx.context_id.clone(),
-                    status: TaskStatus {
-                        state: TaskState::Working,
-                        message: None,
-                        timestamp: None,
-                    },
-                    artifacts: None,
-                    history: None,
-                    metadata: None,
-                });
+                let working = StreamResponse::Task(Task::new(
+                    ctx.task_id.clone(),
+                    ctx.context_id.clone(),
+                    TaskStatus::new(TaskState::Working),
+                ));
                 vec![
                     (None, Ok(working)),
                     (None, Ok(status_event(ctx, TaskState::Completed, None))),
@@ -4089,9 +3911,10 @@ mod tests {
         assert_eq!(asked.status.state, TaskState::InputRequired);
 
         let answer = SendMessageRequest {
-            message: Message {
-                task_id: Some(task.id.clone()),
-                ..Message::new(Role::User, vec![Part::text("done")])
+            message: {
+                let mut message = Message::new(Role::User, vec![Part::text("done")]);
+                message.task_id = Some(task.id.clone());
+                message
             },
             ..send_request()
         };
@@ -4123,18 +3946,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_execution_drops_errors_without_subscribers() {
-        let task = Task {
-            id: "t-error-no-sub".into(),
-            context_id: "c-error-no-sub".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new(
+            "t-error-no-sub",
+            "c-error-no-sub",
+            TaskStatus::new(TaskState::Working),
+        );
         let active = ActiveExecution::new(Some(task.clone()));
         let error = A2AError::internal("execution failed");
 
@@ -4150,33 +3966,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_execution_publishes_events_with_snapshot_updates() {
-        let initial_task = Task {
-            id: "t-snapshot-update".into(),
-            context_id: "c-snapshot-update".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let initial_task = Task::new(
+            "t-snapshot-update",
+            "c-snapshot-update",
+            TaskStatus::new(TaskState::Working),
+        );
         let active = ActiveExecution::new(Some(initial_task.clone()));
         let mut receiver = active.subscribe();
 
-        let updated_task = Task {
-            id: "t-snapshot-update".into(),
-            context_id: "c-snapshot-update".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let updated_task = Task::new(
+            "t-snapshot-update",
+            "c-snapshot-update",
+            TaskStatus::new(TaskState::Working),
+        );
 
         let event = StreamResponse::Task(updated_task.clone());
         active.publish(Ok(&event), Some(updated_task.clone())).await;
@@ -4199,18 +4001,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_execution_broadcasts_to_multiple_subscribers() {
-        let task = Task {
-            id: "t-multi-sub".into(),
-            context_id: "c-multi-sub".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new(
+            "t-multi-sub",
+            "c-multi-sub",
+            TaskStatus::new(TaskState::Working),
+        );
         let active = ActiveExecution::new(Some(task.clone()));
 
         // Create two subscribers
@@ -4323,18 +4118,11 @@ mod tests {
         let handler = make_handler();
         handler
             .task_store
-            .create(Task {
-                id: "t-done".into(),
-                context_id: "c-done".into(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            })
+            .create(Task::new(
+                "t-done",
+                "c-done",
+                TaskStatus::new(TaskState::Completed),
+            ))
             .await
             .unwrap();
         let err = handler
@@ -4568,25 +4356,14 @@ mod tests {
     async fn test_list_tasks_includes_artifacts_only_on_request() {
         let store = InMemoryTaskStore::new();
         store
-            .create(Task {
-                id: "t-artifact".into(),
-                context_id: "ctx".into(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: None,
-                    timestamp: Some(chrono::Utc::now()),
-                },
-                artifacts: Some(vec![Artifact {
-                    artifact_id: "a1".into(),
-                    name: None,
-                    description: None,
-                    parts: vec![Part::text("result")],
-                    metadata: None,
-                    extensions: None,
-                }]),
-                history: None,
-                metadata: None,
-            })
+            .create(
+                Task::new(
+                    "t-artifact",
+                    "ctx",
+                    TaskStatus::new(TaskState::Completed).with_timestamp(chrono::Utc::now()),
+                )
+                .with_artifacts(vec![Artifact::new("a1", vec![Part::text("result")])]),
+            )
             .await
             .unwrap();
         let handler = DefaultRequestHandler::new(EchoExecutor, store);
@@ -4636,18 +4413,7 @@ mod tests {
         let handler = make_handler();
         let ctx = CallContext::default();
         // First create a task via the store directly
-        let task = Task {
-            id: "t2".into(),
-            context_id: "c2".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new("t2", "c2", TaskStatus::new(TaskState::Working));
         handler.task_store.create(task).await.unwrap();
         let req = CancelTaskRequest {
             id: "t2".into(),
@@ -4658,22 +4424,36 @@ mod tests {
         assert_eq!(result.status.state, TaskState::Canceled);
     }
 
+    /// The other test executors cancel a working task too.
+    #[tokio::test]
+    async fn test_cancel_task_working_with_other_executors() {
+        install_crypto_provider();
+        let handlers = [
+            make_push_delivery_handler(),
+            make_resumable_handler().0,
+            DefaultRequestHandler::new(MultiTurnExecutor, InMemoryTaskStore::new()),
+        ];
+        for handler in handlers {
+            let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Working));
+            handler.task_store.create(task).await.unwrap();
+            let req = CancelTaskRequest {
+                id: "t1".into(),
+                metadata: None,
+                tenant: None,
+            };
+            let task = handler
+                .cancel_task(&CallContext::default(), req)
+                .await
+                .unwrap();
+            assert_eq!(task.status.state, TaskState::Canceled);
+        }
+    }
+
     #[tokio::test]
     async fn test_cancel_task_concurrent_both_succeed_idempotently() {
         let handler = Arc::new(make_handler());
         let ctx = CallContext::default();
-        let task = Task {
-            id: "t-race".into(),
-            context_id: "c-race".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new("t-race", "c-race", TaskStatus::new(TaskState::Working));
         handler.task_store.create(task).await.unwrap();
 
         let handlers = vec![Arc::clone(&handler), Arc::clone(&handler)];
@@ -4699,18 +4479,7 @@ mod tests {
     async fn test_cancel_task_already_completed() {
         let handler = make_handler();
         let ctx = CallContext::default();
-        let task = Task {
-            id: "t3".into(),
-            context_id: "c3".into(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new("t3", "c3", TaskStatus::new(TaskState::Completed));
         handler.task_store.create(task).await.unwrap();
         let req = CancelTaskRequest {
             id: "t3".into(),
@@ -4728,18 +4497,11 @@ mod tests {
     async fn test_cancel_task_already_canceled_is_idempotent() {
         let handler = make_handler();
         let ctx = CallContext::default();
-        let task = Task {
-            id: "t-canceled".into(),
-            context_id: "c-canceled".into(),
-            status: TaskStatus {
-                state: TaskState::Canceled,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new(
+            "t-canceled",
+            "c-canceled",
+            TaskStatus::new(TaskState::Canceled),
+        );
         handler.task_store.create(task).await.unwrap();
         let req = CancelTaskRequest {
             id: "t-canceled".into(),
@@ -4760,18 +4522,7 @@ mod tests {
         ] {
             handler
                 .task_store
-                .create(Task {
-                    id: id.into(),
-                    context_id: format!("c-{id}"),
-                    status: TaskStatus {
-                        state,
-                        message: None,
-                        timestamp: None,
-                    },
-                    artifacts: None,
-                    history: None,
-                    metadata: None,
-                })
+                .create(Task::new(id, format!("c-{id}"), TaskStatus::new(state)))
                 .await
                 .unwrap();
             let result = handler
@@ -4792,22 +4543,11 @@ mod tests {
     }
 
     fn task_with_history(id: &str, context_id: &str, n: usize) -> Task {
-        Task {
-            id: id.into(),
-            context_id: context_id.into(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: Some(
-                (0..n)
-                    .map(|i| Message::new(Role::User, vec![Part::text(format!("m{i}"))]))
-                    .collect(),
-            ),
-            metadata: None,
-        }
+        Task::new(id, context_id, TaskStatus::new(TaskState::Completed)).with_history(
+            (0..n)
+                .map(|i| Message::new(Role::User, vec![Part::text(format!("m{i}"))]))
+                .collect(),
+        )
     }
 
     #[tokio::test]
@@ -5034,18 +4774,11 @@ mod tests {
         let handler = make_handler();
         handler
             .task_store
-            .create(Task {
-                id: "t-done".into(),
-                context_id: "c-done".into(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            })
+            .create(Task::new(
+                "t-done",
+                "c-done",
+                TaskStatus::new(TaskState::Completed),
+            ))
             .await
             .unwrap();
         let result = handler
@@ -5235,14 +4968,7 @@ mod tests {
             let artifact = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
                 task_id: ctx.task_id.clone(),
                 context_id: ctx.context_id.clone(),
-                artifact: Artifact {
-                    artifact_id: "cancel-note".into(),
-                    name: None,
-                    description: None,
-                    parts: vec![Part::text("canceling")],
-                    metadata: None,
-                    extensions: None,
-                },
+                artifact: Artifact::new("cancel-note", vec![Part::text("canceling")]),
                 append: None,
                 last_chunk: Some(true),
                 metadata: None,
@@ -5250,11 +4976,7 @@ mod tests {
             let canceled = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: ctx.task_id,
                 context_id: ctx.context_id,
-                status: TaskStatus {
-                    state: TaskState::Canceled,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Canceled),
                 metadata: None,
             });
             Box::pin(stream::iter([Ok(artifact), Ok(canceled)]))
@@ -5509,11 +5231,7 @@ mod tests {
                 Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                     task_id: ctx.task_id,
                     context_id: ctx.context_id,
-                    status: TaskStatus {
-                        state: TaskState::Canceled,
-                        message: None,
-                        timestamp: None,
-                    },
+                    status: TaskStatus::new(TaskState::Canceled),
                     metadata: None,
                 }))
             }))
@@ -5662,11 +5380,7 @@ mod tests {
         StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: ctx.task_id.clone(),
             context_id: ctx.context_id.clone(),
-            status: TaskStatus {
-                state,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(state),
             metadata: None,
         })
     }
@@ -5702,14 +5416,7 @@ mod tests {
             let artifact = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
                 task_id: ctx.task_id.clone(),
                 context_id: ctx.context_id.clone(),
-                artifact: Artifact {
-                    artifact_id: "cancel-note".into(),
-                    name: None,
-                    description: None,
-                    parts: vec![Part::text("canceling")],
-                    metadata: None,
-                    extensions: None,
-                },
+                artifact: Artifact::new("cancel-note", vec![Part::text("canceling")]),
                 append: None,
                 last_chunk: Some(true),
                 metadata: None,
@@ -6308,18 +6015,7 @@ mod tests {
         // doubles differ from the real stores in `list` and nowhere else.
         // Pin that, so a later edit cannot quietly make them lie.
         let tasks = PagingTaskStore::new(0, true);
-        let task = Task {
-            id: "t-delegated".into(),
-            context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Submitted,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new("t-delegated", "c1", TaskStatus::new(TaskState::Submitted));
         tasks.create(task.clone()).await.unwrap();
         assert_eq!(
             tasks
@@ -8114,18 +7810,11 @@ mod tests {
         for (task_id, artifact_id) in [("t-first", "a-1"), ("t-second", "a-2")] {
             handler
                 .task_store
-                .create(Task {
-                    id: task_id.into(),
-                    context_id: context_id.into(),
-                    status: TaskStatus {
-                        state: TaskState::Working,
-                        message: None,
-                        timestamp: None,
-                    },
-                    artifacts: None,
-                    history: None,
-                    metadata: None,
-                })
+                .create(Task::new(
+                    task_id,
+                    context_id,
+                    TaskStatus::new(TaskState::Working),
+                ))
                 .await
                 .unwrap();
 
@@ -8135,14 +7824,7 @@ mod tests {
                 &StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
                     task_id: task_id.into(),
                     context_id: context_id.into(),
-                    artifact: Artifact {
-                        artifact_id: artifact_id.into(),
-                        name: None,
-                        description: None,
-                        parts: vec![Part::text("payload")],
-                        metadata: None,
-                        extensions: None,
-                    },
+                    artifact: Artifact::new(artifact_id, vec![Part::text("payload")]),
                     append: None,
                     last_chunk: None,
                     metadata: None,
@@ -8411,16 +8093,9 @@ mod lag_coverage_tests {
         for sequence in 0..4 {
             let _ = sender.send(ExecutionEvent {
                 sequence,
-                result: Ok(StreamResponse::Message(a2a::Message {
-                    message_id: "lag-probe".to_string(),
-                    role: a2a::Role::Agent,
-                    parts: Vec::new(),
-                    context_id: None,
-                    task_id: None,
-                    metadata: None,
-                    extensions: None,
-                    reference_task_ids: None,
-                })),
+                result: Ok(StreamResponse::Message(
+                    a2a::Message::new(a2a::Role::Agent, Vec::new()).with_message_id("lag-probe"),
+                )),
             });
         }
 

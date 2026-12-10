@@ -227,18 +227,7 @@ mod tests {
     use super::*;
 
     fn make_task(id: &str, ctx: &str, state: TaskState) -> Task {
-        Task {
-            id: id.to_string(),
-            context_id: ctx.to_string(),
-            status: TaskStatus {
-                state,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        }
+        Task::new(id.to_string(), ctx.to_string(), TaskStatus::new(state))
     }
 
     #[tokio::test]

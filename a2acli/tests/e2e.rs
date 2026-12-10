@@ -256,23 +256,13 @@ async fn drop_subscribe_connections(
 }
 
 fn raw_file_part(bytes: &[u8], filename: Option<&str>) -> Part {
-    Part {
-        content: PartContent::Raw(bytes.to_vec()),
-        filename: filename.map(str::to_string),
-        media_type: None,
-        metadata: None,
-    }
+    let mut part = Part::raw(bytes.to_vec());
+    part.filename = filename.map(str::to_string);
+    part
 }
 
 fn file_artifact(name: &str, bytes: &[u8]) -> Artifact {
-    Artifact {
-        artifact_id: "file-1".to_string(),
-        name: Some(name.to_string()),
-        description: None,
-        parts: vec![raw_file_part(bytes, None)],
-        metadata: None,
-        extensions: None,
-    }
+    Artifact::new("file-1", vec![raw_file_part(bytes, None)]).with_name(name.to_string())
 }
 
 fn file_chunk(task_id: &str, bytes: &[u8], append: bool) -> Result<StreamResponse, A2AError> {
@@ -300,14 +290,7 @@ fn artifact_update(task_id: &str) -> Result<StreamResponse, A2AError> {
     Ok(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
         task_id: task_id.to_string(),
         context_id: format!("{task_id}-ctx"),
-        artifact: Artifact {
-            artifact_id: "artifact-1".to_string(),
-            name: None,
-            description: None,
-            parts: vec![Part::text("partial output")],
-            metadata: None,
-            extensions: None,
-        },
+        artifact: Artifact::new("artifact-1", vec![Part::text("partial output")]),
         append: None,
         last_chunk: None,
         metadata: None,
@@ -318,11 +301,7 @@ fn working_status_update(task_id: &str) -> Result<StreamResponse, A2AError> {
     Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
         task_id: task_id.to_string(),
         context_id: format!("{task_id}-ctx"),
-        status: TaskStatus {
-            state: TaskState::Working,
-            message: None,
-            timestamp: None,
-        },
+        status: TaskStatus::new(TaskState::Working),
         metadata: None,
     }))
 }
@@ -663,16 +642,11 @@ impl RequestHandler for TestHandler {
             // No task created: a direct Message reply (SEND_003 — the tool
             // must exit cleanly with it rather than waiting on a task that
             // doesn't exist).
-            return Ok(SendMessageResponse::Message(Message {
-                message_id: "msg-reply-only".to_string(),
-                context_id: Some(context_id),
-                task_id: None,
-                role: Role::Agent,
-                parts: vec![Part::text(format!("Echo: {text}"))],
-                metadata: None,
-                extensions: None,
-                reference_task_ids: None,
-            }));
+            return Ok(SendMessageResponse::Message(
+                Message::new(Role::Agent, vec![Part::text(format!("Echo: {text}"))])
+                    .with_message_id("msg-reply-only")
+                    .with_context_id(context_id),
+            ));
         }
         if text == "start-pending" {
             // A task that starts WORKING and only settles after
@@ -784,11 +758,7 @@ impl RequestHandler for TestHandler {
             Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id,
                 context_id,
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Working),
                 metadata: None,
             })),
             Ok(StreamResponse::Task(task)),
@@ -909,11 +879,7 @@ impl RequestHandler for TestHandler {
             Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: req.id.clone(),
                 context_id: task.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Working),
                 metadata: None,
             })),
             Ok(StreamResponse::Task(task)),
@@ -1066,27 +1032,16 @@ fn make_task_with_parts(
     state: TaskState,
     parts: Vec<Part>,
 ) -> Task {
-    Task {
-        id: task_id.to_string(),
-        context_id: context_id.to_string(),
-        status: TaskStatus {
-            state,
-            message: Some(Message {
-                message_id: format!("msg-{task_id}"),
-                context_id: Some(context_id.to_string()),
-                task_id: Some(task_id.to_string()),
-                role: Role::Agent,
-                parts,
-                metadata: None,
-                extensions: None,
-                reference_task_ids: None,
-            }),
-            timestamp: None,
-        },
-        artifacts: None,
-        history: None,
-        metadata: None,
-    }
+    Task::new(
+        task_id.to_string(),
+        context_id.to_string(),
+        TaskStatus::new(state).with_message(
+            Message::new(Role::Agent, parts)
+                .with_message_id(format!("msg-{task_id}"))
+                .with_context_id(context_id.to_string())
+                .with_task_id(task_id.to_string()),
+        ),
+    )
 }
 
 /// Most of this suite asserts on the exact protocol JSON shape the CLI

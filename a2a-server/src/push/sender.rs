@@ -397,11 +397,7 @@ mod tests {
         StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Working),
             metadata: None,
         })
     }
@@ -418,42 +414,37 @@ mod tests {
         let parts = vec![
             Part::text("hi"),
             Part::raw(vec![0, 1, 2, 255]),
-            Part {
-                filename: Some("f.txt".into()),
-                media_type: Some("text/plain".into()),
-                metadata: Some(meta.clone()),
-                ..Part::url("https://example.com/f.txt")
+            {
+                let mut part = Part::url("https://example.com/f.txt");
+                part.filename = Some("f.txt".into());
+                part.media_type = Some("text/plain".into());
+                part.metadata = Some(meta.clone());
+                part
             },
             Part::data(serde_json::json!({"a": [1, 2.5, null, true]})),
         ];
-        let message = Message {
-            task_id: Some("t1".into()),
-            context_id: Some("c1".into()),
-            metadata: Some(meta.clone()),
-            ..Message::new(Role::Agent, parts.clone())
+        let message = {
+            let mut message = Message::new(Role::Agent, parts.clone());
+            message.task_id = Some("t1".into());
+            message.context_id = Some("c1".into());
+            message.metadata = Some(meta.clone());
+            message
         };
-        let status = TaskStatus {
-            state: TaskState::InputRequired,
-            message: Some(message.clone()),
-            timestamp: Some(at),
-        };
-        let artifact = Artifact {
-            artifact_id: "a1".into(),
-            name: Some("n".into()),
-            description: Some("d".into()),
-            parts,
-            metadata: Some(meta.clone()),
-            extensions: Some(vec!["urn:x".into()]),
-        };
+        let status = TaskStatus::new(TaskState::InputRequired)
+            .with_message(message.clone())
+            .with_timestamp(at);
+        let artifact = Artifact::new("a1", parts)
+            .with_name("n")
+            .with_description("d")
+            .with_metadata(meta.clone())
+            .with_extensions(vec!["urn:x".into()]);
         let events = [
-            StreamResponse::Task(Task {
-                id: "t1".into(),
-                context_id: "c1".into(),
-                status: status.clone(),
-                artifacts: Some(vec![artifact.clone()]),
-                history: Some(vec![message.clone()]),
-                metadata: Some(meta.clone()),
-            }),
+            StreamResponse::Task(
+                Task::new("t1", "c1", status.clone())
+                    .with_artifacts(vec![artifact.clone()])
+                    .with_history(vec![message.clone()])
+                    .with_metadata(meta.clone()),
+            ),
             StreamResponse::Message(message),
             StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: "t1".into(),

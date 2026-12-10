@@ -302,18 +302,11 @@ mod tests {
             if let Some(error) = self.state.send_message_error.lock().unwrap().clone() {
                 return Err(error);
             }
-            Ok(SendMessageResponse::Task(Task {
-                id: "t1".into(),
-                context_id: "c1".into(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            }))
+            Ok(SendMessageResponse::Task(Task::new(
+                "t1",
+                "c1",
+                TaskStatus::new(TaskState::Completed),
+            )))
         }
 
         async fn send_streaming_message(
@@ -327,11 +320,7 @@ mod tests {
                     a2a::event::TaskStatusUpdateEvent {
                         task_id: "t1".into(),
                         context_id: "c1".into(),
-                        status: TaskStatus {
-                            state: TaskState::Working,
-                            message: None,
-                            timestamp: None,
-                        },
+                        status: TaskStatus::new(TaskState::Working),
                         metadata: None,
                     },
                 ))
@@ -349,18 +338,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(req.tenant.clone());
-            Ok(Task {
-                id: req.id.clone(),
-                context_id: "c1".into(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            })
+            Ok(Task::new(
+                req.id.clone(),
+                "c1",
+                TaskStatus::new(TaskState::Completed),
+            ))
         }
 
         async fn list_tasks(
@@ -383,18 +365,11 @@ mod tests {
             req: &CancelTaskRequest,
         ) -> Result<Task, A2AError> {
             self.record(methods::CANCEL_TASK, params);
-            Ok(Task {
-                id: req.id.clone(),
-                context_id: "c1".into(),
-                status: TaskStatus {
-                    state: TaskState::Canceled,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            })
+            Ok(Task::new(
+                req.id.clone(),
+                "c1",
+                TaskStatus::new(TaskState::Canceled),
+            ))
         }
 
         async fn subscribe_to_task(

@@ -401,31 +401,11 @@ mod tests {
     }
 
     fn fake_task() -> Task {
-        Task {
-            id: "task-1".into(),
-            context_id: "ctx-1".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        }
+        Task::new("task-1", "ctx-1", TaskStatus::new(TaskState::Working))
     }
 
     fn fake_message() -> Message {
-        Message {
-            message_id: "msg-1".into(),
-            context_id: None,
-            task_id: None,
-            role: Role::User,
-            parts: vec![],
-            metadata: None,
-            extensions: None,
-            reference_task_ids: None,
-        }
+        Message::new(Role::User, vec![]).with_message_id("msg-1")
     }
 
     fn fake_push_config() -> TaskPushNotificationConfig {
