@@ -21,6 +21,7 @@ pub fn a2a_error_to_status(err: &A2AError) -> tonic::Status {
         error_code::EXTENDED_CARD_NOT_CONFIGURED => tonic::Code::FailedPrecondition,
         error_code::EXTENSION_SUPPORT_REQUIRED => tonic::Code::FailedPrecondition,
         error_code::VERSION_NOT_SUPPORTED => tonic::Code::FailedPrecondition,
+        error_code::TASK_GENERATION_MISMATCH => tonic::Code::Aborted,
         error_code::PARSE_ERROR => tonic::Code::InvalidArgument,
         error_code::INVALID_REQUEST => tonic::Code::InvalidArgument,
         error_code::METHOD_NOT_FOUND => tonic::Code::Unimplemented,
@@ -96,6 +97,8 @@ pub fn status_to_a2a_error(status: &tonic::Status) -> A2AError {
         tonic::Code::Unimplemented => Some(error_code::METHOD_NOT_FOUND),
         tonic::Code::InvalidArgument => Some(error_code::INVALID_PARAMS),
         tonic::Code::Internal => Some(error_code::INTERNAL_ERROR),
+        // A mismatch comes as ABORTED with its ErrorInfo. ABORTED alone may be
+        // a proxy's, so it is not read as one.
         _ => None,
     };
     let (code, message) = match protocol_error_code(&details).or(transport_code) {
@@ -210,6 +213,7 @@ mod tests {
             (error_code::INVALID_REQUEST, tonic::Code::InvalidArgument),
             (error_code::METHOD_NOT_FOUND, tonic::Code::Unimplemented),
             (error_code::INVALID_PARAMS, tonic::Code::InvalidArgument),
+            (error_code::TASK_GENERATION_MISMATCH, tonic::Code::Aborted),
         ];
 
         for (code, expected_grpc) in cases {
@@ -278,6 +282,33 @@ mod tests {
             let decoded = status_to_a2a_error(&status);
             assert_eq!(decoded.code, code, "failed to recover {expected_reason}");
         }
+    }
+
+    /// ABORTED without an ErrorInfo, as a proxy sends it, is no generation
+    /// mismatch: the gRPC code stays in the message.
+    #[test]
+    fn test_a_bare_aborted_is_not_a_generation_mismatch() {
+        let err = status_to_a2a_error(&tonic::Status::aborted("conflict"));
+        assert_eq!(err.code, error_code::INTERNAL_ERROR);
+        assert_eq!(err.message, "gRPC Aborted: conflict");
+    }
+
+    #[test]
+    fn test_generation_mismatch_round_trips_with_both_generations() {
+        let status = a2a_error_to_status(&A2AError::task_generation_mismatch("t1", 3, 5));
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        let error_info = status.get_details_error_info().unwrap();
+        assert_eq!(error_info.reason, "TASK_GENERATION_MISMATCH");
+        assert_eq!(error_info.metadata["expectedGeneration"], "3");
+        assert_eq!(error_info.metadata["currentGeneration"], "5");
+
+        let decoded = status_to_a2a_error(&status);
+        assert_eq!(decoded.code, error_code::TASK_GENERATION_MISMATCH);
+        assert!(
+            decoded.message.contains("expected 3"),
+            "{}",
+            decoded.message
+        );
     }
 
     #[test]

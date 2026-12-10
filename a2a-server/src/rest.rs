@@ -786,6 +786,7 @@ fn rest_grpc_status(code: i32) -> &'static str {
         | error_code::PARSE_ERROR
         | error_code::INVALID_REQUEST
         | error_code::INVALID_PARAMS => "INVALID_ARGUMENT",
+        error_code::TASK_GENERATION_MISMATCH => "ABORTED",
         _ => "INTERNAL",
     }
 }
@@ -1237,6 +1238,23 @@ mod tests {
 
         let resp = rest_error_response(A2AError::content_type_not_supported());
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// The shape of the spec's §11.6 example.
+    #[tokio::test]
+    async fn test_rest_generation_mismatch_is_409_aborted() {
+        let resp = rest_error_response(A2AError::task_generation_mismatch("task-abc", 3, 5));
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["error"]["code"], 409);
+        assert_eq!(payload["error"]["status"], "ABORTED");
+        let info = &payload["error"]["details"][0];
+        assert_eq!(info["reason"], "TASK_GENERATION_MISMATCH");
+        assert_eq!(info["metadata"]["taskId"], "task-abc");
+        assert_eq!(info["metadata"]["expectedGeneration"], "3");
+        assert_eq!(info["metadata"]["currentGeneration"], "5");
     }
 
     #[tokio::test]
