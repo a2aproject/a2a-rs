@@ -1,0 +1,11 @@
+/lf.a2a.v1.A2AService/GetTask
+
+{
+  "id": "<uuid-1>"
+}
+
+FailedPrecondition
+message: version not supported: 0.3
+detail: type.googleapis.com/google.rpc.ErrorInfo
+  reason: VERSION_NOT_SUPPORTED
+  domain: a2a-protocol.org

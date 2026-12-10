@@ -1,0 +1,34 @@
+POST /
+content-type: application/json
+
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "method": "GetTask",
+  "params": {
+    "id": "<uuid-1>"
+  }
+}
+
+HTTP 200
+content-length: <n>
+content-type: application/json
+
+{
+  "error": {
+    "code": -32009,
+    "data": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "domain": "a2a-protocol.org",
+        "metadata": {
+          "timestamp": "<timestamp>"
+        },
+        "reason": "VERSION_NOT_SUPPORTED"
+      }
+    ],
+    "message": "version not supported: 0.3"
+  },
+  "id": 1,
+  "jsonrpc": "2.0"
+}

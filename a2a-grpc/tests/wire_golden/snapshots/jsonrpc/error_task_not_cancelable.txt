@@ -1,0 +1,35 @@
+POST /
+content-type: application/json
+a2a-version: 1.0
+
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "method": "CancelTask",
+  "params": {
+    "id": "<uuid-1>"
+  }
+}
+
+HTTP 200
+content-length: <n>
+content-type: application/json
+
+{
+  "error": {
+    "code": -32002,
+    "data": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "domain": "a2a-protocol.org",
+        "metadata": {
+          "timestamp": "<timestamp>"
+        },
+        "reason": "TASK_NOT_CANCELABLE"
+      }
+    ],
+    "message": "task cannot be canceled: <uuid-1>"
+  },
+  "id": 1,
+  "jsonrpc": "2.0"
+}

@@ -1,0 +1,70 @@
+GET /tasks
+a2a-version: 1.0
+
+HTTP 200
+content-length: <n>
+content-type: application/a2a+json
+
+{
+  "nextPageToken": "",
+  "pageSize": 50,
+  "tasks": [
+    {
+      "contextId": "<uuid-1>",
+      "history": [
+        {
+          "messageId": "m-1",
+          "parts": [
+            {
+              "text": "hello"
+            }
+          ],
+          "role": "ROLE_USER"
+        }
+      ],
+      "id": "<uuid-2>",
+      "status": {
+        "message": {
+          "messageId": "agent-2",
+          "parts": [
+            {
+              "text": "done"
+            }
+          ],
+          "role": "ROLE_AGENT"
+        },
+        "state": "TASK_STATE_COMPLETED",
+        "timestamp": "2001-02-03T04:05:02.678Z"
+      }
+    },
+    {
+      "contextId": "<uuid-3>",
+      "history": [
+        {
+          "messageId": "m-2",
+          "parts": [
+            {
+              "text": "stream"
+            }
+          ],
+          "role": "ROLE_USER"
+        }
+      ],
+      "id": "<uuid-4>",
+      "status": {
+        "message": {
+          "messageId": "agent-2",
+          "parts": [
+            {
+              "text": "done"
+            }
+          ],
+          "role": "ROLE_AGENT"
+        },
+        "state": "TASK_STATE_COMPLETED",
+        "timestamp": "2001-02-03T04:05:02.678Z"
+      }
+    }
+  ],
+  "totalSize": 2
+}

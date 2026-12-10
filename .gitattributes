@@ -1,0 +1,2 @@
+# Wire snapshots are compared byte for byte; keep them LF on every checkout.
+a2a-grpc/tests/wire_golden/snapshots/** text eol=lf

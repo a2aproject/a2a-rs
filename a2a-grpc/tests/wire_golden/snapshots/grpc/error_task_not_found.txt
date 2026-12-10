@@ -1,0 +1,12 @@
+/lf.a2a.v1.A2AService/GetTask
+a2a-version: 1.0
+
+{
+  "id": "missing"
+}
+
+NotFound
+message: task not found: missing
+detail: type.googleapis.com/google.rpc.ErrorInfo
+  reason: TASK_NOT_FOUND
+  domain: a2a-protocol.org

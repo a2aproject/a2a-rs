@@ -1,0 +1,21 @@
+POST /tasks/<uuid-1>/pushNotificationConfigs
+content-type: application/a2a+json
+a2a-version: 1.0
+
+{
+  "id": "cfg-1",
+  "taskId": "<uuid-1>",
+  "token": "secret",
+  "url": "https://example.com/webhook"
+}
+
+HTTP 200
+content-length: <n>
+content-type: application/a2a+json
+
+{
+  "id": "cfg-1",
+  "taskId": "<uuid-1>",
+  "token": "secret",
+  "url": "https://example.com/webhook"
+}

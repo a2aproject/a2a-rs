@@ -1,0 +1,12 @@
+/lf.a2a.v1.A2AService/SubscribeToTask
+a2a-version: 1.0
+
+{
+  "id": "<uuid-1>"
+}
+
+FailedPrecondition
+message: task <uuid-1> has already reached a terminal state
+detail: type.googleapis.com/google.rpc.ErrorInfo
+  reason: UNSUPPORTED_OPERATION
+  domain: a2a-protocol.org

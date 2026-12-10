@@ -1,0 +1,99 @@
+POST /
+content-type: application/json
+a2a-version: 1.0
+
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "method": "SendStreamingMessage",
+  "params": {
+    "message": {
+      "messageId": "m-2",
+      "parts": [
+        {
+          "text": "stream"
+        }
+      ],
+      "role": "ROLE_USER"
+    }
+  }
+}
+
+HTTP 200
+cache-control: no-cache
+content-type: text/event-stream
+
+id: 1
+data: {
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+    "task": {
+      "contextId": "<uuid-1>",
+      "history": [
+        {
+          "messageId": "m-2",
+          "parts": [
+            {
+              "text": "stream"
+            }
+          ],
+          "role": "ROLE_USER"
+        }
+      ],
+      "id": "<uuid-2>",
+      "status": {
+        "state": "TASK_STATE_SUBMITTED",
+        "timestamp": "2001-02-03T04:05:00.678Z"
+      }
+    }
+  }
+}
+
+id: 2
+data: {
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+    "artifactUpdate": {
+      "artifact": {
+        "artifactId": "answer",
+        "name": "answer",
+        "parts": [
+          {
+            "text": "echo: stream"
+          }
+        ]
+      },
+      "contextId": "<uuid-1>",
+      "lastChunk": true,
+      "taskId": "<uuid-2>"
+    }
+  }
+}
+
+id: 3
+data: {
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+    "statusUpdate": {
+      "contextId": "<uuid-1>",
+      "status": {
+        "message": {
+          "messageId": "agent-2",
+          "parts": [
+            {
+              "text": "done"
+            }
+          ],
+          "role": "ROLE_AGENT"
+        },
+        "state": "TASK_STATE_COMPLETED",
+        "timestamp": "2001-02-03T04:05:02.678Z"
+      },
+      "taskId": "<uuid-2>"
+    }
+  }
+}
+

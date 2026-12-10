@@ -1,0 +1,23 @@
+POST /
+content-type: application/json
+a2a-version: 1.0
+
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "method": "DeleteTaskPushNotificationConfig",
+  "params": {
+    "id": "cfg-1",
+    "taskId": "<uuid-1>"
+  }
+}
+
+HTTP 200
+content-length: <n>
+content-type: application/json
+
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": null
+}

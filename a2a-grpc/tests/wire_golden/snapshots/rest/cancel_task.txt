@@ -1,0 +1,38 @@
+POST /tasks/<uuid-1>:cancel
+content-type: application/a2a+json
+a2a-version: 1.0
+
+{}
+
+HTTP 200
+content-length: <n>
+content-type: application/a2a+json
+
+{
+  "contextId": "<uuid-2>",
+  "history": [
+    {
+      "messageId": "m-3",
+      "parts": [
+        {
+          "text": "wait"
+        }
+      ],
+      "role": "ROLE_USER"
+    }
+  ],
+  "id": "<uuid-1>",
+  "status": {
+    "message": {
+      "messageId": "agent-1",
+      "parts": [
+        {
+          "text": "What next?"
+        }
+      ],
+      "role": "ROLE_AGENT"
+    },
+    "state": "TASK_STATE_CANCELED",
+    "timestamp": "<timestamp>"
+  }
+}

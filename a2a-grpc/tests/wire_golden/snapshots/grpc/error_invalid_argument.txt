@@ -1,0 +1,10 @@
+/lf.a2a.v1.A2AService/SendMessage
+a2a-version: 1.0
+
+{}
+
+InvalidArgument
+message: message: is required
+detail: type.googleapis.com/google.rpc.ErrorInfo
+  reason: INVALID_PARAMS
+  domain: a2a-protocol.org
