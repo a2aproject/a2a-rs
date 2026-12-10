@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use tokio::sync::{RwLock, broadcast, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::middleware::{CallContext, ServiceParams};
 use crate::pagination::resolve_page_size;
@@ -46,6 +47,8 @@ struct ActiveExecutionState {
 struct ActiveExecution {
     sender: broadcast::Sender<ExecutionEvent>,
     state: RwLock<ActiveExecutionState>,
+    /// The running turn's `ExecutorContext::cancel`.
+    cancel: CancellationToken,
 }
 
 impl ActiveExecution {
@@ -57,6 +60,7 @@ impl ActiveExecution {
                 sequence: 0,
                 snapshot_task: Some(task),
             }),
+            cancel: CancellationToken::new(),
         })
     }
 
@@ -310,6 +314,7 @@ async fn finish_cancel(
         None => manager.get(&task.id).await,
     };
     if let Some(active) = active {
+        active.cancel.cancel();
         active
             .publish(Ok(&status_update(&task)), Some(task.clone()))
             .await;
@@ -1225,6 +1230,7 @@ impl DefaultRequestHandler {
             user: None,
             service_params: params.clone(),
             tenant: req.tenant,
+            cancel: active.cancel.clone(),
         };
 
         let runtime = ExecutionRuntime {
@@ -1446,6 +1452,10 @@ impl RequestHandler for DefaultRequestHandler {
                 ),
             };
         finish_cancel_guard.active = active_execution.clone();
+        // CANCELED is committed: tell the running turn to stop.
+        if let Some(active) = &active_execution {
+            active.cancel.cancel();
+        }
 
         let exec_ctx = crate::ExecutorContext {
             message: None,
@@ -1456,6 +1466,7 @@ impl RequestHandler for DefaultRequestHandler {
             user: None,
             service_params: ctx.service_params.clone(),
             tenant: req.tenant,
+            cancel: CancellationToken::new(),
         };
 
         let mut stream = self.executor.cancel(exec_ctx);
@@ -7254,6 +7265,116 @@ mod tests {
         release.notify_one();
     }
 
+    /// Notifies when dropped, so a test sees the handler let go of a stream.
+    struct NotifyOnDrop(Arc<Notify>);
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    /// `execute` reports `Working`, then blocks on a call that never returns
+    /// until `ctx.cancel` fires, and ends. `cancel` reports `Canceled`.
+    #[derive(Default)]
+    struct CancelAwareExecutor {
+        observed: Arc<Notify>,
+        dropped: Arc<Notify>,
+        cancel_ctx_fired: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::AgentExecutor for CancelAwareExecutor {
+        fn execute(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            let working = status_event(&ctx, TaskState::Working, None);
+            let (cancel, observed) = (ctx.cancel.clone(), self.observed.clone());
+            let guard = NotifyOnDrop(self.dropped.clone());
+            let blocked = stream::once(async move {
+                tokio::select! {
+                    _ = cancel.cancelled() => observed.notify_one(),
+                    _ = future::pending::<()>() => {}
+                }
+                None
+            })
+            .filter_map(future::ready);
+            stream::once(async move { Ok(working) })
+                .chain(blocked)
+                .map(move |item| {
+                    let _ = &guard;
+                    item
+                })
+                .boxed()
+        }
+
+        fn cancel(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            self.cancel_ctx_fired
+                .store(ctx.cancel.is_cancelled(), Ordering::SeqCst);
+            let canceled = status_event(&ctx, TaskState::Canceled, None);
+            stream::once(async move { Ok(canceled) }).boxed()
+        }
+    }
+
+    async fn next_within(
+        stream: &mut BoxStream<'static, Result<StreamResponse, A2AError>>,
+    ) -> Option<Result<StreamResponse, A2AError>> {
+        timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the stream stalled")
+    }
+
+    // A turn blocked on a call that never returns sees `ctx.cancel` fire and
+    // ends. The cancel's response and the stream are as without the token.
+    #[tokio::test]
+    async fn test_cancel_signals_a_blocked_turn_which_then_ends() {
+        let executor = CancelAwareExecutor::default();
+        let (observed, dropped) = (executor.observed.clone(), executor.dropped.clone());
+        let cancel_ctx_fired = executor.cancel_ctx_fired.clone();
+        let handler = DefaultRequestHandler::new(executor, InMemoryTaskStore::new());
+        let mut stream = handler
+            .send_streaming_message(&CallContext::default(), send_request())
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_within(&mut stream).await,
+            Some(Ok(StreamResponse::Task(task))) if task.status.state == TaskState::Submitted
+        ));
+        let Some(Ok(working)) = next_within(&mut stream).await else {
+            panic!("expected the working status");
+        };
+        assert!(matches!(
+            &working,
+            StreamResponse::StatusUpdate(update) if update.status.state == TaskState::Working
+        ));
+        let task_id = task_id_for_event(&working).unwrap().to_owned();
+
+        let canceled = handler
+            .cancel_task(&CallContext::default(), cancel_request(&task_id))
+            .await
+            .unwrap();
+        assert_eq!(canceled.status.state, TaskState::Canceled);
+        timeout(Duration::from_secs(5), observed.notified())
+            .await
+            .expect("the turn never saw the cancel");
+        timeout(Duration::from_secs(5), dropped.notified())
+            .await
+            .expect("the turn's stream was never released");
+        assert!(!cancel_ctx_fired.load(Ordering::SeqCst));
+        assert!(matches!(
+            next_within(&mut stream).await,
+            Some(Ok(StreamResponse::StatusUpdate(update))) if update.status.state == TaskState::Canceled
+        ));
+        assert!(next_within(&mut stream).await.is_none());
+        assert_eq!(
+            handler.load_task(&task_id).await.unwrap().status.state,
+            TaskState::Canceled
+        );
+    }
+
     #[tokio::test]
     async fn cancel_event_application_error_finishes_attached_execution() {
         let handler = DefaultRequestHandler::new(
@@ -7512,6 +7633,7 @@ mod tests {
         let task = handler.load_task("t-drop-thread").await.unwrap();
         let active = handler.execution_manager.start(task).await.unwrap();
         let mut subscriber = active.subscribe();
+        let turn_cancel = active.cancel.clone();
         let task = handler
             .task_store
             .begin_cancel("t-drop-thread")
@@ -7534,6 +7656,7 @@ mod tests {
             delivered.result,
             Ok(StreamResponse::StatusUpdate(ref update)) if update.status.state == TaskState::Canceled
         ));
+        assert!(turn_cancel.is_cancelled());
         timeout(Duration::from_secs(5), async {
             while handler
                 .execution_manager

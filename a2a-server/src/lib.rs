@@ -88,6 +88,8 @@ pub use handler::{
 pub use middleware::{CallContext, CallInterceptor, InterceptedHandler, ServiceParams, User};
 pub use push::{HttpPushSender, HttpPushSenderConfig, InMemoryPushConfigStore, PushConfigStore};
 pub use task_store::{InMemoryTaskStore, TaskStore};
+/// The type of [`ExecutorContext::cancel`].
+pub use tokio_util::sync::CancellationToken;
 
 /// Build an `INTERNAL_ERROR` whose client-visible message is generic, while
 /// the real cause is logged server-side (BUG-12 / CWE-209).
