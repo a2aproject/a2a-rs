@@ -36,6 +36,16 @@ nav:
   - Guides:
       - The server: guides/server.md
   - Reference:
+      - Crates:
+          - reference/crates/index.md
+          - a2a-lf: reference/crates/a2a-lf.md
+          - a2a-pb: reference/crates/a2a-pb.md
+          - a2a-client-lf: reference/crates/a2a-client-lf.md
+          - a2a-server-lf: reference/crates/a2a-server-lf.md
+          - a2a-grpc: reference/crates/a2a-grpc.md
+          - a2a-slimrpc: reference/crates/a2a-slimrpc.md
+          - a2a-cli: reference/crates/a2a-cli.md
+          - a2acli-transport-slimrpc: reference/crates/a2acli-transport-slimrpc.md
       - a2acli: reference/a2acli.md
   - Contributing:
       - The docs: contributing/docs.md
