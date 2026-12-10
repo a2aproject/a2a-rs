@@ -700,6 +700,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_list_tasks_invalid_page_token_is_invalid_params() {
+        let params = serde_json::json!({"pageToken": "2"});
+        let resp = post_jsonrpc(make_app(), methods::LIST_TASKS, params).await;
+        assert_eq!(resp.error.map(|e| e.code), Some(-32602));
+    }
+
+    #[tokio::test]
     async fn test_cancel_task_not_found() {
         let app = make_app();
         let params = serde_json::json!({"id": "nonexistent"});

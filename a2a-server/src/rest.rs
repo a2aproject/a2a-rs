@@ -1557,12 +1557,71 @@ mod tests {
         let app = make_app();
         let req = Request::builder()
             .header("a2a-version", "1.0")
-            .uri("/tasks?contextId=c1&pageSize=5&pageToken=0&historyLength=3&includeArtifacts=true&statusTimestampAfter=2025-01-01T00:00:00Z")
+            .uri("/tasks?contextId=c1&pageSize=5&pageToken=&historyLength=3&includeArtifacts=true&statusTimestampAfter=2025-01-01T00:00:00Z")
             .method("GET")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Following `nextPageToken` visits every task once; a token the server
+    /// did not issue is a 400.
+    #[tokio::test]
+    async fn test_list_tasks_walks_pages_by_cursor() {
+        let app = make_app();
+        for n in 0..3 {
+            let body = serde_json::json!({
+                "message": {"messageId": format!("m{n}"), "role": "ROLE_USER", "parts": [{"text": "hi"}]}
+            });
+            let req = Request::builder()
+                .header("a2a-version", "1.0")
+                .uri(REST_SEND_MESSAGE_PATH)
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&body).unwrap()))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+
+        let mut seen = Vec::new();
+        let mut token = String::new();
+        loop {
+            let req = Request::builder()
+                .header("a2a-version", "1.0")
+                .uri(format!("/tasks?pageSize=2&pageToken={token}"))
+                .method("GET")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let payload: ListTasksResponse =
+                protojson_conv::from_value(serde_json::from_slice(&body).unwrap()).unwrap();
+            seen.extend(payload.tasks.into_iter().map(|t| t.id));
+            if payload.next_page_token.is_empty() {
+                break;
+            }
+            token = payload.next_page_token;
+        }
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!((seen.len(), unique.len()), (3, 3), "{seen:?}");
+
+        let req = Request::builder()
+            .header("a2a-version", "1.0")
+            .uri("/tasks?pageToken=2")
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     /// `TASK_STATE_UNSPECIFIED` is the proto's default for an unset

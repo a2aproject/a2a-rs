@@ -29,6 +29,9 @@ pub trait TaskStore: Send + Sync + 'static {
 
     /// List tasks matching the request criteria.
     ///
+    /// Tasks are sorted by status timestamp, newest first (A2A 1.0.1
+    /// §3.1.4), and paged with a cursor rather than an offset.
+    ///
     /// An implementation must honour `req.page_size` and set
     /// `next_page_token` when more tasks remain. `DefaultRequestHandler`
     /// clamps `page_size` to
