@@ -12,10 +12,21 @@ pub const STRUCT_TYPE: &str = "type.googleapis.com/google.protobuf.Struct";
 pub const PROTOCOL_DOMAIN: &str = "a2a-protocol.org";
 
 /// A field-level validation error, matching `google.rpc.BadRequest.FieldViolation`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldViolation {
     pub field: String,
     pub description: String,
+}
+
+impl FieldViolation {
+    /// A violation of `field`, with what is wrong in `description`.
+    pub fn new(field: impl Into<String>, description: impl Into<String>) -> Self {
+        FieldViolation {
+            field: field.into(),
+            description: description.into(),
+        }
+    }
 }
 
 /// A typed error detail object using ProtoJSON `Any` representation.
@@ -23,6 +34,7 @@ pub struct FieldViolation {
 /// Each detail object carries a `@type` URL identifying its schema and
 /// a map of additional fields. When serialized to JSON, `@type` is
 /// flattened into the object alongside the value fields.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedDetail {
     pub type_url: String,

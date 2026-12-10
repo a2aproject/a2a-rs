@@ -130,10 +130,10 @@ impl RequestHandler for TestHandler {
         if req.id == "invalid" {
             return Err(
                 A2AError::invalid_params("invalid task id").with_details(vec![
-                    TypedDetail::bad_request(vec![FieldViolation {
-                        field: "id".to_string(),
-                        description: "must be a UUID".to_string(),
-                    }]),
+                    TypedDetail::bad_request(vec![FieldViolation::new(
+                        "id".to_string(),
+                        "must be a UUID".to_string(),
+                    )]),
                 ]),
             );
         }
@@ -752,10 +752,10 @@ async fn grpc_transport_decodes_error_details_from_a_real_server() {
     assert_eq!(details[0].value["reason"], "INVALID_PARAMS");
     assert_eq!(
         details[1],
-        TypedDetail::bad_request(vec![FieldViolation {
-            field: "id".to_string(),
-            description: "must be a UUID".to_string(),
-        }])
+        TypedDetail::bad_request(vec![FieldViolation::new(
+            "id".to_string(),
+            "must be a UUID".to_string()
+        )])
     );
 
     transport.destroy().await.unwrap();

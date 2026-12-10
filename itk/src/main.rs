@@ -535,24 +535,16 @@ impl a2a_server::AgentExecutor for ItkExecutor {
 
         Box::pin(async_stream::try_stream! {
             let msg = ctx.message.as_ref().ok_or_else(|| {
-                A2AError {
-                    code: -32600,
-                    message: "missing message".to_string(),
-                    details: None,
-                }
+                A2AError::new(-32600, "missing message")
             })?;
 
-            let inst = extract_instruction(msg).map_err(|e| A2AError {
-                code: -32600,
-                message: e,
-                details: None,
-            })?;
+            let inst = extract_instruction(msg).map_err(|e| A2AError::new(-32600, e))?;
 
             let hold = should_hold(&inst);
 
             let results = ItkExecutor::handle_instruction(&inst).await.map_err(|e| {
                 info!(error = %e, "instruction handling failed");
-                A2AError { code: -32000, message: e, details: None, }
+                A2AError::new(-32000, e)
             })?;
 
             let response = results.join("\n");

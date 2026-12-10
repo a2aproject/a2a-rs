@@ -240,12 +240,12 @@ fn reconcile_tenant(
 ) -> Result<Option<String>, Box<axum::response::Response>> {
     match (path, body) {
         (Some(path), Some(body)) if path != body => {
-            let violation = FieldViolation {
-                field: "tenant".to_string(),
-                description: format!(
+            let violation = FieldViolation::new(
+                "tenant".to_string(),
+                format!(
                     "tenant in the body ({body}) does not match the tenant in the path ({path})"
                 ),
-            };
+            );
             Err(Box::new(rest_error_response(
                 A2AError::invalid_params("invalid request body")
                     .with_details(vec![TypedDetail::bad_request(vec![violation])]),
@@ -692,10 +692,7 @@ fn json_rejection_response(rejection: JsonRejection) -> axum::response::Response
 }
 
 fn rest_payload_error_response(error: impl std::fmt::Display) -> axum::response::Response {
-    rest_violation_response(FieldViolation {
-        field: String::new(),
-        description: error.to_string(),
-    })
+    rest_violation_response(FieldViolation::new(String::new(), error.to_string()))
 }
 
 /// A body that fails ProtoJSON conversion; a field the conversion rejects is
@@ -1391,10 +1388,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_rest_error_response_preserves_non_error_info_details() {
-        let bad_req = TypedDetail::bad_request(vec![FieldViolation {
-            field: "message.parts".into(),
-            description: "required".into(),
-        }]);
+        let bad_req =
+            TypedDetail::bad_request(vec![FieldViolation::new("message.parts", "required")]);
         let err = A2AError::invalid_params("bad request").with_details(vec![bad_req]);
         let resp = rest_error_response(err);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);

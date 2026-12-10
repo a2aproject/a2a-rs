@@ -137,6 +137,7 @@ pub fn a2a_error_from_details(code: i32, message: String, details: Vec<TypedDeta
 }
 
 /// An A2A protocol error.
+#[non_exhaustive]
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
 pub struct A2AError {

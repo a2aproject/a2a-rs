@@ -9,6 +9,7 @@ use serde_json::Value;
 // ---------------------------------------------------------------------------
 
 /// JSON-RPC 2.0 request.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
@@ -30,6 +31,7 @@ impl JsonRpcRequest {
 }
 
 /// JSON-RPC 2.0 response.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: String,
@@ -61,12 +63,30 @@ impl JsonRpcResponse {
 }
 
 /// JSON-RPC 2.0 error object.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonRpcError {
     pub code: i32,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
+}
+
+impl JsonRpcError {
+    /// An error without `data`.
+    pub fn new(code: i32, message: impl Into<String>) -> Self {
+        JsonRpcError {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    /// Sets [`data`](Self::data).
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
