@@ -232,13 +232,16 @@ pub(crate) fn find_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// `StreamResponse` payload keys this client knows, in both ProtoJSON spellings.
-const STREAM_PAYLOAD_KEYS: [&str; 6] = [
+const STREAM_PAYLOAD_KEYS: [&str; 9] = [
     "task",
     "message",
     "statusUpdate",
     "status_update",
     "artifactUpdate",
     "artifact_update",
+    "messageUpdate",
+    "message_update",
+    "error",
 ];
 
 /// Keys of a 0.3 event or a JSON-RPC envelope. An object with any of them is
@@ -567,11 +570,20 @@ pub(crate) fn parse_sse_stream_rest(
             if data.is_empty() {
                 return None;
             }
-            if let Some(error) = crate::rest::rest_error(&data) {
+            let value = match serde_json::from_str::<Value>(&data) {
+                Ok(value) => value,
+                Err(error) => {
+                    return Some(ParsedEvent::deliver(Err(A2AError::internal(format!(
+                        "SSE parse error: {}",
+                        protojson_conv::ProtoJsonPayloadError::Json(error)
+                    )))));
+                }
+            };
+            if let Some(error) = crate::rest::rest_stream_error(&value) {
                 return Some(ParsedEvent::deliver(Err(error)));
             }
 
-            decode_stream_text(&data, "SSE parse error").map(ParsedEvent::deliver)
+            decode_stream_value(value, "SSE parse error").map(ParsedEvent::deliver)
         },
         None,
     )
@@ -1057,6 +1069,55 @@ mod tests {
         let err = parsed.next().await.unwrap().unwrap_err();
         assert_eq!(err.code, error_code::TASK_NOT_FOUND);
         assert_eq!(err.message, "task not found: t1");
+    }
+
+    /// ProtoJSON omits an empty message: the event still ends the stream
+    /// with its code, and is not read as a StreamError.
+    #[tokio::test]
+    async fn test_parse_sse_stream_rest_error_event_without_a_message_keeps_its_code() {
+        let error = serde_json::json!({"error": {
+            "code": 5,
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "TASK_NOT_FOUND",
+                "domain": "a2a-protocol.org"
+            }]
+        }});
+        let stream = byte_stream(vec![format!("data: {error}\n\n")]);
+        let mut parsed = parse_sse_stream_rest(stream);
+        let err = parsed.next().await.unwrap().unwrap_err();
+        assert_eq!(err.code, error_code::TASK_NOT_FOUND);
+    }
+
+    /// A 1.1 `StreamError` is an `error` event too, with a string `code`: it
+    /// is delivered, and the stream goes on.
+    #[tokio::test]
+    async fn test_parse_sse_stream_rest_stream_error_is_an_event() {
+        let rejection = serde_json::json!({"error": {
+            "code": "UNAVAILABLE",
+            "message": "not accepting input",
+            "referenceId": "m2"
+        }});
+        let status = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "t1",
+            "c1",
+            TaskStatus::new(TaskState::Working),
+        ));
+        let status = protojson_conv::to_value(&status).unwrap();
+        let stream = byte_stream(vec![format!("data: {rejection}\n\ndata: {status}\n\n")]);
+        let items: Vec<_> = parse_sse_stream_rest(stream).collect().await;
+        let expected = StreamError::new("UNAVAILABLE")
+            .with_message("not accepting input")
+            .with_reference_id("m2");
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(
+            items[0].as_ref().ok(),
+            Some(&StreamResponse::Error(expected))
+        );
+        assert!(
+            matches!(items[1], Ok(StreamResponse::StatusUpdate(_))),
+            "{items:?}"
+        );
     }
 
     #[tokio::test]

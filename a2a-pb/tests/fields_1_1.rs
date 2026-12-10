@@ -1,26 +1,33 @@
 // Copyright AGNTCY Contributors (https://github.com/agntcy)
 // Copyright A2A Contributors (https://github.com/a2aproject)
 // SPDX-License-Identifier: Apache-2.0
-//! The 1.1 fields of the native types cross pbconv and ProtoJSON.
+//! The 1.1 fields of the native types cross pbconv, protobuf and ProtoJSON.
 
 use a2a::*;
+use a2a_pb::protojson_conv::ProtoJsonPayload;
 use a2a_pb::{pbconv, proto, protojson_conv};
 use chrono::{DateTime, Utc};
+use prost::Message as _;
 use serde_json::json;
 
 fn at(text: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(text).unwrap().to_utc()
 }
 
-/// A native value written as ProtoJSON reads back unchanged.
+/// A native value written as ProtoJSON, or as protobuf, reads back
+/// unchanged.
 #[track_caller]
 fn round_trips<T>(native: &T, expected: serde_json::Value)
 where
-    T: protojson_conv::ProtoJsonPayload + PartialEq + std::fmt::Debug,
+    T: ProtoJsonPayload + PartialEq + std::fmt::Debug,
 {
     let value = protojson_conv::to_value(native).unwrap();
     assert_eq!(value, expected);
     assert_eq!(&protojson_conv::from_value::<T>(value).unwrap(), native);
+
+    let bytes = T::to_proto(native).encode_to_vec();
+    let decoded = T::Proto::decode(bytes.as_slice()).unwrap();
+    assert_eq!(&T::try_from_proto(&decoded).unwrap(), native);
 }
 
 #[test]
@@ -265,4 +272,132 @@ fn user_artifacts_capability_round_trips() {
     let proto = pbconv::to_proto_agent_capabilities(&capabilities);
     assert_eq!(proto.user_artifacts, Some(true));
     assert_eq!(pbconv::from_proto_agent_capabilities(&proto), capabilities);
+}
+
+#[test]
+fn stream_events_round_trip() {
+    let message = Message::new(Role::User, vec![Part::text("more")]).with_message_id("m2");
+    round_trips(
+        &StreamResponse::MessageUpdate(
+            TaskMessageUpdateEvent::new("t1", "c1", message)
+                .with_generation(5)
+                .with_timestamp(at("2026-12-01T10:00:00Z")),
+        ),
+        json!({"messageUpdate": {
+            "taskId": "t1",
+            "contextId": "c1",
+            "message": {"messageId": "m2", "role": "ROLE_USER", "parts": [{"text": "more"}]},
+            "generation": "5",
+            "timestamp": "2026-12-01T10:00:00Z"
+        }}),
+    );
+    round_trips(
+        &StreamResponse::Error(
+            StreamError::new("INVALID_ARGUMENT")
+                .with_task_id("t1")
+                .with_message("subscribe after the first request")
+                .with_reference_id("m3"),
+        ),
+        json!({"error": {
+            "taskId": "t1",
+            "code": "INVALID_ARGUMENT",
+            "message": "subscribe after the first request",
+            "referenceId": "m3"
+        }}),
+    );
+    round_trips(
+        &StreamResponse::StatusUpdate(
+            TaskStatusUpdateEvent::new("t1", "c1", TaskStatus::new(TaskState::Working))
+                .with_generation(3)
+                .with_timestamp(at("2026-12-01T10:00:01.250Z")),
+        ),
+        json!({"statusUpdate": {
+            "taskId": "t1",
+            "contextId": "c1",
+            "status": {"state": "TASK_STATE_WORKING"},
+            "generation": "3",
+            "timestamp": "2026-12-01T10:00:01.250Z"
+        }}),
+    );
+    round_trips(
+        &StreamResponse::ArtifactUpdate(
+            TaskArtifactUpdateEvent::new("t1", "c1", Artifact::new("a1", vec![Part::text("x")]))
+                .with_generation(4),
+        ),
+        json!({"artifactUpdate": {
+            "taskId": "t1",
+            "contextId": "c1",
+            "artifact": {"artifactId": "a1", "parts": [{"text": "x"}]},
+            "generation": "4"
+        }}),
+    );
+}
+
+#[test]
+fn stream_requests_round_trip() {
+    round_trips(
+        &StreamRequest::new(StreamRequestPayload::Subscribe(
+            SubscribeToTaskRequest::new("t1").with_last_seen_generation(2),
+        ))
+        .with_tenant("acme"),
+        json!({"tenant": "acme", "subscribe": {"id": "t1", "lastSeenGeneration": "2"}}),
+    );
+    let message = Message::new(Role::User, vec![Part::text("hi")]).with_message_id("m1");
+    round_trips(
+        &StreamRequest::new(StreamRequestPayload::Request(SendMessageRequest::new(
+            message,
+        ))),
+        json!({"request": {
+            "message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]}
+        }}),
+    );
+
+    // A payload this crate does not know is no request.
+    let unknown = proto::StreamRequest {
+        tenant: "acme".into(),
+        payload: None,
+    };
+    assert_eq!(pbconv::from_proto_stream_request(&unknown).unwrap(), None);
+}
+
+/// The native serde writes the events and requests as ProtoJSON does.
+#[test]
+fn native_serde_matches_protojson() {
+    let message = Message::new(Role::User, vec![Part::text("hi")]).with_message_id("m1");
+    let events = [
+        StreamResponse::MessageUpdate(
+            TaskMessageUpdateEvent::new("t1", "c1", message.clone()).with_generation(1),
+        ),
+        StreamResponse::Error(StreamError::new("UNAVAILABLE").with_reference_id("m1")),
+    ];
+    for event in events {
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            protojson_conv::to_value(&event).unwrap()
+        );
+    }
+    let request = StreamRequest::new(StreamRequestPayload::Request(SendMessageRequest::new(
+        message,
+    )));
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        protojson_conv::to_value(&request).unwrap()
+    );
+}
+
+/// It also reads an event generation of 0 as none, as ProtoJSON does.
+#[test]
+fn native_serde_reads_a_zero_event_generation_as_protojson_does() {
+    let message = json!({"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]});
+    let artifact = json!({"artifactId": "a1", "parts": [{"text": "x"}]});
+    let status = json!({"state": "TASK_STATE_WORKING"});
+    for event in [
+        json!({"statusUpdate": {"taskId": "t1", "contextId": "c1", "status": status, "generation": "0"}}),
+        json!({"artifactUpdate": {"taskId": "t1", "contextId": "c1", "artifact": artifact, "generation": "0"}}),
+        json!({"messageUpdate": {"taskId": "t1", "contextId": "c1", "message": message, "generation": "0"}}),
+    ] {
+        let native: StreamResponse = serde_json::from_value(event.clone()).unwrap();
+        let protojson: StreamResponse = protojson_conv::from_value(event).unwrap();
+        assert_eq!(native, protojson);
+    }
 }

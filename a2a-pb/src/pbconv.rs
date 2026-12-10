@@ -6,9 +6,8 @@
 //! These functions handle the mapping between the hand-written serde types
 //! in the `a2a` crate and the prost-generated types from `a2a.proto`.
 //!
-//! The stream events have no 1.1 fields in `a2a` yet (#645): they are written
-//! at their defaults. The 1.0 fields that 1.1 deprecates are still read and
-//! written, beside their replacements.
+//! The 1.0 fields that 1.1 deprecates are still read and written, beside
+//! their replacements.
 #![allow(deprecated)]
 
 use crate::proto;
@@ -959,8 +958,8 @@ pub fn to_proto_task_status_update_event(
         context_id: e.context_id.clone(),
         status: Some(to_proto_task_status(&e.status)),
         metadata: opt_metadata_to_proto(&e.metadata),
-        generation: 0,
-        timestamp: None,
+        generation: e.generation.unwrap_or_default(),
+        timestamp: e.timestamp.as_ref().and_then(to_proto_timestamp),
     }
 }
 
@@ -978,6 +977,8 @@ pub fn from_proto_task_status_update_event(
             .unwrap_or(TaskStatus::new(TaskState::Unspecified)),
     );
     event.metadata = opt_metadata_from_proto(&e.metadata);
+    event.generation = zero_to_none(e.generation);
+    event.timestamp = e.timestamp.as_ref().and_then(from_proto_timestamp);
     Ok(event)
 }
 
@@ -991,7 +992,7 @@ pub fn to_proto_task_artifact_update_event(
         append: e.append.unwrap_or(false),
         last_chunk: e.last_chunk.unwrap_or(false),
         metadata: opt_metadata_to_proto(&e.metadata),
-        generation: 0,
+        generation: e.generation.unwrap_or_default(),
     }
 }
 
@@ -1011,7 +1012,57 @@ pub fn from_proto_task_artifact_update_event(
     event.append = if e.append { Some(true) } else { None };
     event.last_chunk = if e.last_chunk { Some(true) } else { None };
     event.metadata = opt_metadata_from_proto(&e.metadata);
+    event.generation = zero_to_none(e.generation);
     Ok(event)
+}
+
+pub fn to_proto_task_message_update_event(
+    e: &TaskMessageUpdateEvent,
+) -> proto::TaskMessageUpdateEvent {
+    proto::TaskMessageUpdateEvent {
+        task_id: e.task_id.clone(),
+        context_id: e.context_id.clone(),
+        message: Some(to_proto_message(&e.message)),
+        metadata: opt_metadata_to_proto(&e.metadata),
+        generation: e.generation.unwrap_or_default(),
+        timestamp: e.timestamp.as_ref().and_then(to_proto_timestamp),
+    }
+}
+
+pub fn from_proto_task_message_update_event(
+    e: &proto::TaskMessageUpdateEvent,
+) -> Result<TaskMessageUpdateEvent, FieldViolation> {
+    let mut event = TaskMessageUpdateEvent::new(
+        e.task_id.clone(),
+        e.context_id.clone(),
+        e.message
+            .as_ref()
+            .ok_or_else(|| required("message"))
+            .and_then(|message| from_proto_message(message).map_err(|v| within("message", v)))?,
+    );
+    event.metadata = opt_metadata_from_proto(&e.metadata);
+    event.generation = zero_to_none(e.generation);
+    event.timestamp = e.timestamp.as_ref().and_then(from_proto_timestamp);
+    Ok(event)
+}
+
+pub fn to_proto_stream_error(e: &StreamError) -> proto::StreamError {
+    proto::StreamError {
+        task_id: e.task_id.clone().unwrap_or_default(),
+        code: e.code.clone(),
+        message: e.message.clone().unwrap_or_default(),
+        reference_id: e.reference_id.clone().unwrap_or_default(),
+        metadata: opt_metadata_to_proto(&e.metadata),
+    }
+}
+
+pub fn from_proto_stream_error(e: &proto::StreamError) -> StreamError {
+    let mut error = StreamError::new(e.code.clone());
+    error.task_id = empty_to_none(&e.task_id);
+    error.message = empty_to_none(&e.message);
+    error.reference_id = empty_to_none(&e.reference_id);
+    error.metadata = opt_metadata_from_proto(&e.metadata);
+    error
 }
 
 pub fn to_proto_stream_response(r: &StreamResponse) -> proto::StreamResponse {
@@ -1025,6 +1076,12 @@ pub fn to_proto_stream_response(r: &StreamResponse) -> proto::StreamResponse {
         )),
         StreamResponse::ArtifactUpdate(a) => Some(proto::stream_response::Payload::ArtifactUpdate(
             to_proto_task_artifact_update_event(a),
+        )),
+        StreamResponse::MessageUpdate(m) => Some(proto::stream_response::Payload::MessageUpdate(
+            to_proto_task_message_update_event(m),
+        )),
+        StreamResponse::Error(e) => Some(proto::stream_response::Payload::Error(
+            to_proto_stream_error(e),
         )),
         // An event added after this conversion has no proto form yet.
         _ => None,
@@ -1053,11 +1110,57 @@ pub fn from_proto_stream_response(
                     .map_err(|v| within("artifactUpdate", v))?,
             ))
         }
-        // Read as unknown kinds, which clients skip, until `a2a` has them (#645).
-        Some(proto::stream_response::Payload::MessageUpdate(_))
-        | Some(proto::stream_response::Payload::Error(_))
-        | None => None,
+        Some(proto::stream_response::Payload::MessageUpdate(m)) => {
+            Some(StreamResponse::MessageUpdate(
+                from_proto_task_message_update_event(m).map_err(|v| within("messageUpdate", v))?,
+            ))
+        }
+        Some(proto::stream_response::Payload::Error(e)) => {
+            Some(StreamResponse::Error(from_proto_stream_error(e)))
+        }
+        None => None,
     })
+}
+
+// ---------------------------------------------------------------------------
+// StreamRequest
+// ---------------------------------------------------------------------------
+
+pub fn to_proto_stream_request(r: &StreamRequest) -> proto::StreamRequest {
+    let payload = match &r.payload {
+        StreamRequestPayload::Request(request) => Some(proto::stream_request::Payload::Request(
+            to_proto_send_message_request(request),
+        )),
+        StreamRequestPayload::Subscribe(subscribe) => {
+            Some(proto::stream_request::Payload::Subscribe(
+                to_proto_subscribe_to_task_request(subscribe),
+            ))
+        }
+        // A payload added after this conversion has no proto form yet.
+        _ => None,
+    };
+    proto::StreamRequest {
+        tenant: r.tenant.clone().unwrap_or_default(),
+        payload,
+    }
+}
+
+/// `None` for a request without a payload this crate knows.
+pub fn from_proto_stream_request(
+    r: &proto::StreamRequest,
+) -> Result<Option<StreamRequest>, FieldViolation> {
+    let payload = match &r.payload {
+        Some(proto::stream_request::Payload::Request(request)) => StreamRequestPayload::Request(
+            from_proto_send_message_request(request).map_err(|v| within("request", v))?,
+        ),
+        Some(proto::stream_request::Payload::Subscribe(subscribe)) => {
+            StreamRequestPayload::Subscribe(from_proto_subscribe_to_task_request(subscribe))
+        }
+        None => return Ok(None),
+    };
+    let mut request = StreamRequest::new(payload);
+    request.tenant = empty_to_none(&r.tenant);
+    Ok(Some(request))
 }
 
 // ---------------------------------------------------------------------------

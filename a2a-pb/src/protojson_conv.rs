@@ -7,8 +7,8 @@ use a2a::{
     AgentCard, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest, FieldViolation,
     GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
     ListTaskPushNotificationConfigsRequest, ListTaskPushNotificationConfigsResponse,
-    ListTasksRequest, ListTasksResponse, SendMessageRequest, SendMessageResponse, StreamResponse,
-    SubscribeToTaskRequest, Task, TaskPushNotificationConfig,
+    ListTasksRequest, ListTasksResponse, SendMessageRequest, SendMessageResponse, StreamRequest,
+    StreamResponse, SubscribeToTaskRequest, Task, TaskPushNotificationConfig,
 };
 use prost::Message;
 use serde::{Serialize, de::DeserializeOwned};
@@ -278,6 +278,15 @@ impl_protojson_payload!(
     |value| crate::pbconv::from_proto_stream_response(value)
         .map_err(ProtoJsonPayloadError::Invalid)?
         .ok_or(ProtoJsonPayloadError::MissingPayload("StreamResponse"))
+);
+impl_protojson_payload!(
+    StreamRequest,
+    crate::proto::StreamRequest,
+    crate::protojson::StreamRequest,
+    crate::pbconv::to_proto_stream_request,
+    |value| crate::pbconv::from_proto_stream_request(value)
+        .map_err(ProtoJsonPayloadError::Invalid)?
+        .ok_or(ProtoJsonPayloadError::MissingPayload("StreamRequest"))
 );
 
 #[cfg(test)]
