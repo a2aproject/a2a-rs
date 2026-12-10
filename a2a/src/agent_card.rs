@@ -465,6 +465,11 @@ pub struct AgentCapabilities {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extended_agent_card: Option<bool>,
+
+    /// Whether the agent accepts artifacts written by the client. The
+    /// SDK's default request handler does not accept them yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_artifacts: Option<bool>,
 }
 
 impl AgentCapabilities {
@@ -489,6 +494,12 @@ impl AgentCapabilities {
     /// Sets [`extended_agent_card`](Self::extended_agent_card).
     pub fn with_extended_agent_card(mut self, extended_agent_card: bool) -> Self {
         self.extended_agent_card = Some(extended_agent_card);
+        self
+    }
+
+    /// Sets [`user_artifacts`](Self::user_artifacts).
+    pub fn with_user_artifacts(mut self, user_artifacts: bool) -> Self {
+        self.user_artifacts = Some(user_artifacts);
         self
     }
 }
@@ -1124,6 +1135,7 @@ mod tests {
                 push_notifications: Some(false),
                 extensions: None,
                 extended_agent_card: None,
+                user_artifacts: None,
             },
             default_input_modes: vec!["text/plain".to_string()],
             default_output_modes: vec!["text/plain".to_string()],

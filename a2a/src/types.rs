@@ -9,6 +9,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use uuid::Uuid;
 
+use crate::event::TaskArtifactUpdateEvent;
+
 /// Support for the `fuzzing` feature: kept beside the types it services so
 /// the two evolve together, rather than in a separate crate module.
 #[cfg(feature = "fuzzing")]
@@ -42,6 +44,46 @@ mod fuzz_support {
         let secs = u.int_in_range(min.timestamp()..=max.timestamp())?;
         let nanos = u.int_in_range(0u32..=999_999_999u32)?;
         Ok(DateTime::from_timestamp(secs, nanos))
+    }
+}
+
+/// An `int64` as ProtoJSON writes it, a string, read from a string or a
+/// number.
+pub(crate) mod int64 {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(crate) fn serialize<S: Serializer>(
+        value: &Option<i64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(value) => serializer.collect_str(value),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<i64>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Int64 {
+            Number(i64),
+            Text(String),
+        }
+        match Option::<Int64>::deserialize(deserializer)? {
+            None => Ok(None),
+            Some(Int64::Number(value)) => Ok(Some(value)),
+            Some(Int64::Text(text)) => text.parse().map(Some).map_err(D::Error::custom),
+        }
+    }
+
+    /// A task's generation: 0, from a server that does not implement
+    /// generations, reads as none (spec §3.2.7), as pbconv reads it.
+    pub(crate) fn deserialize_generation<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<i64>, D::Error> {
+        Ok(deserialize(deserializer)?.filter(|generation| *generation != 0))
     }
 }
 
@@ -195,6 +237,60 @@ impl<'de> Deserialize<'de> for TaskState {
                     "TASK_STATE_REJECTED",
                     "TASK_STATE_AUTH_REQUIRED",
                     "TASK_STATE_UNSPECIFIED",
+                ],
+            )),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TaskView
+// ---------------------------------------------------------------------------
+
+/// Which `Task` fields a read returns (spec §3.2.9).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
+pub enum TaskView {
+    /// Not set: the request's default applies.
+    #[default]
+    Unspecified,
+    /// All fields.
+    Full,
+    /// All fields except `artifacts`, `history` and `timeline`.
+    Summary,
+}
+
+impl TaskView {
+    /// The wire name, such as `TASK_VIEW_FULL`.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            TaskView::Unspecified => "TASK_VIEW_UNSPECIFIED",
+            TaskView::Full => "TASK_VIEW_FULL",
+            TaskView::Summary => "TASK_VIEW_SUMMARY",
+        }
+    }
+}
+
+impl Serialize for TaskView {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskView {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        match s.as_str() {
+            "TASK_VIEW_FULL" => Ok(TaskView::Full),
+            "TASK_VIEW_SUMMARY" => Ok(TaskView::Summary),
+            "TASK_VIEW_UNSPECIFIED" | "" => Ok(TaskView::Unspecified),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[
+                    "TASK_VIEW_FULL",
+                    "TASK_VIEW_SUMMARY",
+                    "TASK_VIEW_UNSPECIFIED",
                 ],
             )),
         }
@@ -513,6 +609,146 @@ impl TaskStatus {
 }
 
 // ---------------------------------------------------------------------------
+// TimelineEntry
+// ---------------------------------------------------------------------------
+
+/// One entry of a task's timeline (spec §3.2.8).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
+pub struct TimelineEntry {
+    pub entry: TimelineEntryKind,
+
+    /// The task's generation after this entry was appended.
+    pub generation: Option<i64>,
+
+    /// When the entry was recorded.
+    #[cfg_attr(feature = "fuzzing", arbitrary(with = fuzz_support::bounded_timestamp))]
+    pub timestamp: Option<DateTime<Utc>>,
+}
+
+/// What a timeline entry records. Later versions may add kinds; a reader
+/// skips the kinds it does not know.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
+pub enum TimelineEntryKind {
+    /// Client input.
+    Message(Message),
+    /// The agent's state and message at that point.
+    Status(TaskStatus),
+}
+
+impl TimelineEntry {
+    /// An entry with no generation or timestamp.
+    pub fn new(entry: TimelineEntryKind) -> Self {
+        TimelineEntry {
+            entry,
+            generation: None,
+            timestamp: None,
+        }
+    }
+
+    /// An entry recording a client message.
+    pub fn message(message: Message) -> Self {
+        Self::new(TimelineEntryKind::Message(message))
+    }
+
+    /// An entry recording an agent status.
+    pub fn status(status: TaskStatus) -> Self {
+        Self::new(TimelineEntryKind::Status(status))
+    }
+
+    /// Sets [`generation`](Self::generation).
+    pub fn with_generation(mut self, generation: i64) -> Self {
+        self.generation = Some(generation);
+        self
+    }
+
+    /// Sets [`timestamp`](Self::timestamp).
+    pub fn with_timestamp(mut self, timestamp: DateTime<Utc>) -> Self {
+        self.timestamp = Some(timestamp);
+        self
+    }
+}
+
+impl Serialize for TimelineEntry {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        match &self.entry {
+            TimelineEntryKind::Message(message) => map.serialize_entry("message", message)?,
+            TimelineEntryKind::Status(status) => map.serialize_entry("status", status)?,
+        }
+        if let Some(generation) = self.generation {
+            map.serialize_entry("generation", &generation.to_string())?;
+        }
+        if let Some(timestamp) = &self.timestamp {
+            map.serialize_entry("timestamp", timestamp)?;
+        }
+        map.end()
+    }
+}
+
+/// A timeline entry of any kind, as it arrives.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTimelineEntry {
+    #[serde(default)]
+    message: Option<Message>,
+    #[serde(default)]
+    status: Option<TaskStatus>,
+    #[serde(default, deserialize_with = "int64::deserialize_generation")]
+    generation: Option<i64>,
+    #[serde(default)]
+    timestamp: Option<DateTime<Utc>>,
+}
+
+impl RawTimelineEntry {
+    /// `None` for a kind this crate does not know.
+    fn known<E: serde::de::Error>(self) -> Result<Option<TimelineEntry>, E> {
+        let entry = match (self.message, self.status) {
+            (Some(message), None) => TimelineEntryKind::Message(message),
+            (None, Some(status)) => TimelineEntryKind::Status(status),
+            (None, None) => return Ok(None),
+            (Some(_), Some(_)) => {
+                return Err(E::custom(
+                    "a timeline entry is a message or a status, not both",
+                ));
+            }
+        };
+        Ok(Some(TimelineEntry {
+            entry,
+            generation: self.generation,
+            timestamp: self.timestamp,
+        }))
+    }
+}
+
+impl<'de> Deserialize<'de> for TimelineEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        RawTimelineEntry::deserialize(deserializer)?
+            .known()?
+            .ok_or_else(|| serde::de::Error::custom("unknown timeline entry kind"))
+    }
+}
+
+/// `Task.timeline`, without the entries of a kind this crate does not know.
+fn deserialize_timeline<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<TimelineEntry>>, D::Error> {
+    let Some(raw) = Option::<Vec<RawTimelineEntry>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let mut entries = Vec::with_capacity(raw.len());
+    for entry in raw {
+        entries.extend(entry.known()?);
+    }
+    // Empty once unknown entries are skipped is no timeline, as in pbconv.
+    Ok((!entries.is_empty()).then_some(entries))
+}
+
+// ---------------------------------------------------------------------------
 // Task
 // ---------------------------------------------------------------------------
 
@@ -535,6 +771,34 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "fuzzing", arbitrary(default))]
     pub metadata: Option<HashMap<String, Value>>,
+
+    /// Client messages and agent statuses in generation order; 1.1
+    /// replaces `history` with it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_timeline"
+    )]
+    pub timeline: Option<Vec<TimelineEntry>>,
+
+    /// Advances by one on every change to the task. `None` from a server
+    /// that does not implement it, which sends 0.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "int64::serialize",
+        deserialize_with = "int64::deserialize_generation"
+    )]
+    pub generation: Option<i64>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "fuzzing", arbitrary(with = fuzz_support::bounded_timestamp))]
+    pub created_at: Option<DateTime<Utc>>,
+
+    /// The time of the task's latest change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "fuzzing", arbitrary(with = fuzz_support::bounded_timestamp))]
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 impl Task {
@@ -547,6 +811,10 @@ impl Task {
             artifacts: None,
             history: None,
             metadata: None,
+            timeline: None,
+            generation: None,
+            created_at: None,
+            updated_at: None,
         }
     }
 
@@ -562,6 +830,30 @@ impl Task {
         self
     }
 
+    /// Sets [`timeline`](Self::timeline).
+    pub fn with_timeline(mut self, timeline: Vec<TimelineEntry>) -> Self {
+        self.timeline = Some(timeline);
+        self
+    }
+
+    /// Sets [`generation`](Self::generation).
+    pub fn with_generation(mut self, generation: i64) -> Self {
+        self.generation = Some(generation);
+        self
+    }
+
+    /// Sets [`created_at`](Self::created_at).
+    pub fn with_created_at(mut self, created_at: DateTime<Utc>) -> Self {
+        self.created_at = Some(created_at);
+        self
+    }
+
+    /// Sets [`updated_at`](Self::updated_at).
+    pub fn with_updated_at(mut self, updated_at: DateTime<Utc>) -> Self {
+        self.updated_at = Some(updated_at);
+        self
+    }
+
     /// Sets [`metadata`](Self::metadata).
     pub fn with_metadata(mut self, metadata: HashMap<String, Value>) -> Self {
         self.metadata = Some(metadata);
@@ -572,6 +864,13 @@ impl Task {
 // ---------------------------------------------------------------------------
 // Artifact
 // ---------------------------------------------------------------------------
+
+/// An artifact's role: `ROLE_UNSPECIFIED` reads as unset, as in pbconv.
+fn deserialize_artifact_role<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Role>, D::Error> {
+    Ok(Option::<Role>::deserialize(deserializer)?.filter(|role| *role != Role::Unspecified))
+}
 
 /// A resource generated by an agent during a task.
 #[non_exhaustive]
@@ -595,6 +894,36 @@ pub struct Artifact {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Vec<String>>,
+
+    /// Who created the artifact; unset reads as the agent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_artifact_role"
+    )]
+    pub role: Option<Role>,
+
+    /// The task's generation when the artifact was created.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "int64::serialize",
+        deserialize_with = "int64::deserialize_generation"
+    )]
+    pub start_generation: Option<i64>,
+
+    /// The task's generation at the artifact's latest update.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "int64::serialize",
+        deserialize_with = "int64::deserialize_generation"
+    )]
+    pub end_generation: Option<i64>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "fuzzing", arbitrary(with = fuzz_support::bounded_timestamp))]
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 impl Artifact {
@@ -607,6 +936,10 @@ impl Artifact {
             parts,
             metadata: None,
             extensions: None,
+            role: None,
+            start_generation: None,
+            end_generation: None,
+            updated_at: None,
         }
     }
 
@@ -633,6 +966,30 @@ impl Artifact {
         self.extensions = Some(extensions);
         self
     }
+
+    /// Sets [`role`](Self::role).
+    pub fn with_role(mut self, role: Role) -> Self {
+        self.role = Some(role);
+        self
+    }
+
+    /// Sets [`start_generation`](Self::start_generation).
+    pub fn with_start_generation(mut self, start_generation: i64) -> Self {
+        self.start_generation = Some(start_generation);
+        self
+    }
+
+    /// Sets [`end_generation`](Self::end_generation).
+    pub fn with_end_generation(mut self, end_generation: i64) -> Self {
+        self.end_generation = Some(end_generation);
+        self
+    }
+
+    /// Sets [`updated_at`](Self::updated_at).
+    pub fn with_updated_at(mut self, updated_at: DateTime<Utc>) -> Self {
+        self.updated_at = Some(updated_at);
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -657,6 +1014,14 @@ pub struct SendMessageConfiguration {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_immediately: Option<bool>,
+
+    /// Send only if the task is still at this generation.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "int64")]
+    pub if_generation_match: Option<i64>,
+
+    /// The fields of the returned task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_view: Option<TaskView>,
 }
 
 impl SendMessageConfiguration {
@@ -686,6 +1051,18 @@ impl SendMessageConfiguration {
         self.return_immediately = Some(return_immediately);
         self
     }
+
+    /// Sets [`if_generation_match`](Self::if_generation_match).
+    pub fn with_if_generation_match(mut self, if_generation_match: i64) -> Self {
+        self.if_generation_match = Some(if_generation_match);
+        self
+    }
+
+    /// Sets [`task_view`](Self::task_view).
+    pub fn with_task_view(mut self, task_view: TaskView) -> Self {
+        self.task_view = Some(task_view);
+        self
+    }
 }
 
 /// Request to send a message to an agent.
@@ -705,6 +1082,12 @@ pub struct SendMessageRequest {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+
+    /// Artifacts the client writes, for an agent whose card sets
+    /// `userArtifacts`. The SDK's default request handler does not accept
+    /// them yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_updates: Option<Vec<TaskArtifactUpdateEvent>>,
 }
 
 impl SendMessageRequest {
@@ -715,7 +1098,14 @@ impl SendMessageRequest {
             configuration: None,
             metadata: None,
             tenant: None,
+            artifact_updates: None,
         }
+    }
+
+    /// Sets [`artifact_updates`](Self::artifact_updates).
+    pub fn with_artifact_updates(mut self, artifact_updates: Vec<TaskArtifactUpdateEvent>) -> Self {
+        self.artifact_updates = Some(artifact_updates);
+        self
     }
 
     /// Sets [`configuration`](Self::configuration).
@@ -738,6 +1128,8 @@ impl SendMessageRequest {
 }
 
 /// Response from `SendMessage` — either a Task or a Message.
+// One per call: boxing the task would cost every caller for no gain.
+#[allow(clippy::large_enum_variant)]
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
@@ -789,6 +1181,14 @@ pub struct GetTaskRequest {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+
+    /// Wait until the task's generation passes this one (a long-poll).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "int64")]
+    pub current_generation: Option<i64>,
+
+    /// The fields of the returned task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<TaskView>,
 }
 
 impl GetTaskRequest {
@@ -798,7 +1198,21 @@ impl GetTaskRequest {
             id: id.into(),
             history_length: None,
             tenant: None,
+            current_generation: None,
+            view: None,
         }
+    }
+
+    /// Sets [`current_generation`](Self::current_generation).
+    pub fn with_current_generation(mut self, current_generation: i64) -> Self {
+        self.current_generation = Some(current_generation);
+        self
+    }
+
+    /// Sets [`view`](Self::view).
+    pub fn with_view(mut self, view: TaskView) -> Self {
+        self.view = Some(view);
+        self
     }
 
     /// Sets [`history_length`](Self::history_length).
@@ -844,9 +1258,19 @@ pub struct ListTasksRequest {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+
+    /// The fields of each returned task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<TaskView>,
 }
 
 impl ListTasksRequest {
+    /// Sets [`view`](Self::view).
+    pub fn with_view(mut self, view: TaskView) -> Self {
+        self.view = Some(view);
+        self
+    }
+
     /// Sets [`context_id`](Self::context_id).
     pub fn with_context_id(mut self, context_id: impl Into<String>) -> Self {
         self.context_id = Some(context_id.into());
@@ -974,6 +1398,10 @@ pub struct SubscribeToTaskRequest {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+
+    /// The last generation the client saw, to resume a stream.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "int64")]
+    pub last_seen_generation: Option<i64>,
 }
 
 impl SubscribeToTaskRequest {
@@ -982,7 +1410,14 @@ impl SubscribeToTaskRequest {
         SubscribeToTaskRequest {
             id: id.into(),
             tenant: None,
+            last_seen_generation: None,
         }
+    }
+
+    /// Sets [`last_seen_generation`](Self::last_seen_generation).
+    pub fn with_last_seen_generation(mut self, last_seen_generation: i64) -> Self {
+        self.last_seen_generation = Some(last_seen_generation);
+        self
     }
 
     /// Sets [`tenant`](Self::tenant).
@@ -1071,6 +1506,11 @@ pub struct TaskPushNotificationConfig {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+
+    /// The protocol version of the notifications. Unset means the version
+    /// of the request that created the configuration, or 1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
 }
 
 impl TaskPushNotificationConfig {
@@ -1083,7 +1523,14 @@ impl TaskPushNotificationConfig {
             token: None,
             authentication: None,
             tenant: None,
+            protocol_version: None,
         }
+    }
+
+    /// Sets [`protocol_version`](Self::protocol_version).
+    pub fn with_protocol_version(mut self, protocol_version: impl Into<String>) -> Self {
+        self.protocol_version = Some(protocol_version.into());
+        self
     }
 
     /// Sets [`id`](Self::id).
@@ -1270,6 +1717,7 @@ pub type ProtocolVersion = String;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_task_state_serde() {
@@ -1311,18 +1759,8 @@ mod tests {
 
     #[test]
     fn test_send_message_response_serde() {
-        let resp = SendMessageResponse::Task(Task {
-            id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Submitted,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        });
+        let resp =
+            SendMessageResponse::Task(Task::new("t1", "c1", TaskStatus::new(TaskState::Submitted)));
         let json = serde_json::to_string(&resp).unwrap();
         let v: Value = serde_json::from_str(&json).unwrap();
         assert!(v.get("task").is_some());
@@ -1441,25 +1879,16 @@ mod tests {
 
     #[test]
     fn test_task_full_serde() {
-        let task = Task {
-            id: "t1".to_string(),
-            context_id: "c1".to_string(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: Some(Message::new(Role::Agent, vec![Part::text("working")])),
-                timestamp: None,
-            },
-            artifacts: Some(vec![Artifact {
-                artifact_id: "a1".to_string(),
-                name: Some("output".to_string()),
-                description: None,
-                parts: vec![Part::text("result data")],
-                metadata: None,
-                extensions: None,
-            }]),
-            history: Some(vec![Message::new(Role::User, vec![Part::text("do it")])]),
-            metadata: None,
-        };
+        let task = Task::new(
+            "t1",
+            "c1",
+            TaskStatus::new(TaskState::Working)
+                .with_message(Message::new(Role::Agent, vec![Part::text("working")])),
+        )
+        .with_artifacts(vec![
+            Artifact::new("a1", vec![Part::text("result data")]).with_name("output"),
+        ])
+        .with_history(vec![Message::new(Role::User, vec![Part::text("do it")])]);
         let json = serde_json::to_string(&task).unwrap();
         let back: Task = serde_json::from_str(&json).unwrap();
         assert_eq!(task.id, back.id);
@@ -1480,6 +1909,7 @@ mod tests {
                 credentials: Some("secret".to_string()),
             }),
             tenant: None,
+            protocol_version: Some("1.1".to_string()),
         };
         let json = serde_json::to_string(&config).unwrap();
         let back: TaskPushNotificationConfig = serde_json::from_str(&json).unwrap();
@@ -1495,9 +1925,12 @@ mod tests {
                 task_push_notification_config: None,
                 history_length: Some(10),
                 return_immediately: Some(true),
+                if_generation_match: None,
+                task_view: None,
             }),
             metadata: None,
             tenant: Some("tenant-1".to_string()),
+            artifact_updates: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: SendMessageRequest = serde_json::from_str(&json).unwrap();
@@ -1622,6 +2055,7 @@ mod tests {
             status_timestamp_after: None,
             include_artifacts: Some(true),
             tenant: None,
+            view: Some(TaskView::Summary),
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: ListTasksRequest = serde_json::from_str(&json).unwrap();
@@ -1645,9 +2079,191 @@ mod tests {
         let req = SubscribeToTaskRequest {
             id: "t1".to_string(),
             tenant: None,
+            last_seen_generation: Some(7),
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: SubscribeToTaskRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(req, back);
+    }
+
+    fn at(rfc3339: &str) -> DateTime<Utc> {
+        rfc3339.parse().unwrap()
+    }
+
+    fn task_1_1() -> Task {
+        let user = Message::new(Role::User, vec![Part::text("hi")]).with_message_id("m1");
+        Task::new("t1", "c1", TaskStatus::new(TaskState::Working))
+            .with_artifacts(vec![
+                Artifact::new("a1", vec![Part::text("draft")])
+                    .with_role(Role::User)
+                    .with_start_generation(2)
+                    .with_end_generation(4)
+                    .with_updated_at(at("2026-12-01T10:00:03.250Z")),
+            ])
+            .with_timeline(vec![
+                TimelineEntry::message(user)
+                    .with_generation(1)
+                    .with_timestamp(at("2026-12-01T10:00:00Z")),
+                TimelineEntry::status(TaskStatus::new(TaskState::Working)).with_generation(3),
+            ])
+            .with_generation(5)
+            .with_created_at(at("2026-12-01T10:00:00Z"))
+            .with_updated_at(at("2026-12-01T10:00:03.250Z"))
+    }
+
+    #[test]
+    fn test_task_1_1_fields_are_written_as_protojson() {
+        let json = serde_json::to_value(task_1_1()).unwrap();
+        assert_eq!(json["generation"], "5");
+        assert_eq!(json["createdAt"], "2026-12-01T10:00:00Z");
+        assert_eq!(json["updatedAt"], "2026-12-01T10:00:03.250Z");
+        assert_eq!(json["timeline"][0]["message"]["messageId"], "m1");
+        assert_eq!(json["timeline"][0]["generation"], "1");
+        assert_eq!(json["timeline"][1]["status"]["state"], "TASK_STATE_WORKING");
+        assert_eq!(json["artifacts"][0]["role"], "ROLE_USER");
+        assert_eq!(json["artifacts"][0]["startGeneration"], "2");
+        assert_eq!(json["artifacts"][0]["endGeneration"], "4");
+
+        let back: Task = serde_json::from_value(json).unwrap();
+        assert_eq!(back, task_1_1());
+    }
+
+    #[test]
+    fn test_task_without_1_1_fields_writes_none_of_them() {
+        let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Working));
+        let json = serde_json::to_value(task).unwrap();
+        for field in ["timeline", "generation", "createdAt", "updatedAt"] {
+            assert!(json.get(field).is_none(), "{field}");
+        }
+    }
+
+    #[test]
+    fn test_an_int64_is_read_from_a_string_or_a_number() {
+        for generation in [json!("5"), json!(5)] {
+            let task: Task = serde_json::from_value(json!({
+                "id": "t1",
+                "contextId": "c1",
+                "status": {"state": "TASK_STATE_WORKING"},
+                "generation": generation,
+            }))
+            .unwrap();
+            assert_eq!(task.generation, Some(5));
+        }
+        let bad = json!({"id": "t1", "contextId": "c1", "status": {}, "generation": "five"});
+        assert!(serde_json::from_value::<Task>(bad).is_err());
+    }
+
+    /// A task, artifact or timeline generation of 0, an unspecified artifact
+    /// role and an empty timeline read as unset, as pbconv reads them; a
+    /// request generation keeps 0.
+    #[test]
+    fn test_zero_and_unspecified_read_as_unset() {
+        let task: Task = serde_json::from_value(json!({
+            "id": "t1",
+            "contextId": "c1",
+            "status": {"state": "TASK_STATE_WORKING"},
+            "generation": "0",
+            "artifacts": [{
+                "artifactId": "a1",
+                "parts": [{"text": "x"}],
+                "role": "ROLE_UNSPECIFIED",
+                "startGeneration": 0,
+                "endGeneration": "0",
+            }],
+            "timeline": [{"status": {"state": "TASK_STATE_WORKING"}, "generation": "0"}],
+        }))
+        .unwrap();
+        assert_eq!(task.generation, None);
+        let artifact = &task.artifacts.as_ref().unwrap()[0];
+        assert_eq!(artifact.role, None);
+        assert_eq!(artifact.start_generation, None);
+        assert_eq!(artifact.end_generation, None);
+        assert_eq!(task.timeline.as_ref().unwrap()[0].generation, None);
+
+        let empty: Task = serde_json::from_value(json!({
+            "id": "t1",
+            "contextId": "c1",
+            "status": {"state": "TASK_STATE_WORKING"},
+            "timeline": [],
+        }))
+        .unwrap();
+        assert_eq!(empty.timeline, None);
+
+        let request: GetTaskRequest =
+            serde_json::from_value(json!({"id": "t1", "currentGeneration": "0"})).unwrap();
+        assert_eq!(request.current_generation, Some(0));
+    }
+
+    /// Spec §3.2.8: a reader skips a timeline entry of a kind it does not
+    /// know, and keeps the others.
+    #[test]
+    fn test_timeline_skips_unknown_entry_kinds() {
+        let task: Task = serde_json::from_value(json!({
+            "id": "t1",
+            "contextId": "c1",
+            "status": {"state": "TASK_STATE_WORKING"},
+            "timeline": [
+                {"futureKind": {}, "generation": "1"},
+                {"status": {"state": "TASK_STATE_WORKING"}, "generation": "2"},
+            ],
+        }))
+        .unwrap();
+        let timeline = task.timeline.unwrap();
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].generation, Some(2));
+
+        let alone = json!({"futureKind": {}, "generation": "1"});
+        assert!(serde_json::from_value::<TimelineEntry>(alone).is_err());
+    }
+
+    #[test]
+    fn test_timeline_entry_with_two_kinds_is_rejected() {
+        let both = json!({
+            "message": {"messageId": "m1", "role": "ROLE_USER", "parts": []},
+            "status": {"state": "TASK_STATE_WORKING"},
+        });
+        assert!(serde_json::from_value::<TimelineEntry>(both.clone()).is_err());
+        let task = json!({"id": "t1", "contextId": "c1", "status": {}, "timeline": [both]});
+        assert!(serde_json::from_value::<Task>(task).is_err());
+    }
+
+    #[test]
+    fn test_task_view_serde() {
+        for (view, name) in [
+            (TaskView::Unspecified, "TASK_VIEW_UNSPECIFIED"),
+            (TaskView::Full, "TASK_VIEW_FULL"),
+            (TaskView::Summary, "TASK_VIEW_SUMMARY"),
+        ] {
+            assert_eq!(serde_json::to_value(view).unwrap(), name);
+            assert_eq!(
+                serde_json::from_value::<TaskView>(json!(name)).unwrap(),
+                view
+            );
+        }
+        assert!(serde_json::from_value::<TaskView>(json!("TASK_VIEW_BASIC")).is_err());
+    }
+
+    #[test]
+    fn test_1_1_request_fields_serde() {
+        let config = SendMessageConfiguration::default()
+            .with_if_generation_match(3)
+            .with_task_view(TaskView::Summary);
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            json,
+            json!({"ifGenerationMatch": "3", "taskView": "TASK_VIEW_SUMMARY"})
+        );
+        assert_eq!(
+            serde_json::from_value::<SendMessageConfiguration>(json).unwrap(),
+            config
+        );
+
+        let get = GetTaskRequest::new("t1")
+            .with_current_generation(4)
+            .with_view(TaskView::Full);
+        let json = serde_json::to_value(&get).unwrap();
+        assert_eq!(json["currentGeneration"], "4");
+        assert_eq!(json["view"], "TASK_VIEW_FULL");
+        assert_eq!(serde_json::from_value::<GetTaskRequest>(json).unwrap(), get);
     }
 }

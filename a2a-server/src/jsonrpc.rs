@@ -399,6 +399,28 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
     }
 
+    /// `artifactUpdates` reach the handler through JSON-RPC, which refuses
+    /// them rather than dropping them.
+    #[tokio::test]
+    async fn test_artifact_updates_are_an_unsupported_operation_through_jsonrpc() {
+        for method in [methods::SEND_MESSAGE, methods::SEND_STREAMING_MESSAGE] {
+            let params = serde_json::json!({
+                "message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]},
+                "artifactUpdates": [{
+                    "taskId": "t1",
+                    "contextId": "c1",
+                    "artifact": {"artifactId": "a1", "parts": [{"text": "x"}]}
+                }]
+            });
+            let response = post_jsonrpc(make_app(), method, params).await;
+            assert!(response.result.is_none(), "{method}");
+            assert_eq!(
+                response.error.unwrap().code,
+                error_code::UNSUPPORTED_OPERATION
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_client_role_validation_through_jsonrpc() {
         for method in [methods::SEND_MESSAGE, methods::SEND_STREAMING_MESSAGE] {

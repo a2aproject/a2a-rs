@@ -127,6 +127,20 @@ fn this_crate_writes_the_json_go_writes() {
     assert_eq!(serde_json::to_value(go_task()).unwrap(), go);
 }
 
+/// The native `a2a::Task` holds every field of the Go task, on both
+/// encodings.
+#[test]
+fn a_go_task_survives_the_native_types() {
+    let grpc = a2a_pb::Task::decode(GO_PROTOBUF).unwrap();
+    let native = a2a_pb::pbconv::from_proto_task(&grpc).unwrap();
+    assert_eq!(a2a_pb::pbconv::to_proto_task(&native), grpc);
+
+    let go: serde_json::Value = serde_json::from_str(GO_JSON).unwrap();
+    assert_eq!(a2a_pb::protojson_conv::to_value(&native).unwrap(), go);
+    assert_eq!(serde_json::to_value(&native).unwrap(), go);
+    assert_eq!(serde_json::from_value::<a2a::Task>(go).unwrap(), native);
+}
+
 /// Writes this crate's encodings for the Go check in `go_1_1/README.md`.
 #[test]
 fn writes_the_task_for_the_go_check() {

@@ -310,10 +310,36 @@ async fn handle_stream_message<H: RequestHandler>(
     }
 }
 
+/// The query of `GET /tasks/{id}`.
 #[derive(Deserialize)]
 pub struct GetTaskQuery {
     #[serde(default, rename = "historyLength")]
     pub history_length: Option<i32>,
+
+    #[serde(default, rename = "currentGeneration")]
+    pub current_generation: Option<i64>,
+
+    #[serde(default)]
+    pub view: Option<TaskView>,
+}
+
+/// The query of `GET /tasks/{id}:subscribe`.
+#[derive(Deserialize)]
+struct SubscribeQuery {
+    #[serde(default, rename = "lastSeenGeneration")]
+    last_seen_generation: Option<i64>,
+}
+
+/// The query of `uri` as `T`, or why it is malformed.
+fn query_of<T: serde::de::DeserializeOwned>(uri: &axum::http::Uri) -> Result<T, String> {
+    Query::try_from_uri(uri)
+        .map(|Query(query)| query)
+        .map_err(|rejection| rejection.body_text())
+}
+
+/// `TASK_VIEW_UNSPECIFIED` is no view, as the other bindings read it.
+fn view_or_none(view: Option<TaskView>) -> Option<TaskView> {
+    view.filter(|view| *view != TaskView::Unspecified)
 }
 
 async fn handle_get_task_inner<H: RequestHandler>(
@@ -325,6 +351,8 @@ async fn handle_get_task_inner<H: RequestHandler>(
     let req = {
         let mut request = GetTaskRequest::new(id);
         request.history_length = query.history_length;
+        request.current_generation = query.current_generation;
+        request.view = view_or_none(query.view);
         request.tenant = tenant;
         request
     };
@@ -339,21 +367,25 @@ async fn handle_get_task_or_subscribe<H: RequestHandler>(
     State(state): State<RestState<H>>,
     OriginalUri(original_uri): OriginalUri,
     Path(path): Path<TaskPath>,
-    query: Result<Query<GetTaskQuery>, QueryRejection>,
     Extension(ctx): Extension<CallContext>,
 ) -> impl IntoResponse {
-    let Query(query) = match query {
-        Ok(query) => query,
-        Err(rejection) => return rest_payload_error_response(rejection.body_text()),
-    };
     // Check the raw URI before stripping from the decoded ID: an encoded colon
-    // belongs to the ID and is not an action separator.
+    // belongs to the ID and is not an action separator. Each action reads only
+    // its own query parameters.
     if let Some(task_id) = task_id_for_action(&original_uri, &path.id, "subscribe") {
+        let query: SubscribeQuery = match query_of(&original_uri) {
+            Ok(query) => query,
+            Err(error) => return rest_payload_error_response(error),
+        };
         let id = task_id.to_string();
-        return handle_subscribe_to_task_inner(state, ctx, id, path.tenant).await;
+        let last_seen = query.last_seen_generation;
+        return handle_subscribe_to_task_inner(state, ctx, id, path.tenant, last_seen).await;
     }
 
-    handle_get_task_inner(state, ctx, path, query).await
+    match query_of(&original_uri) {
+        Ok(query) => handle_get_task_inner(state, ctx, path, query).await,
+        Err(error) => rest_payload_error_response(error),
+    }
 }
 
 #[derive(Deserialize)]
@@ -374,6 +406,9 @@ pub struct ListTasksQuery {
 
     #[serde(default, rename = "includeArtifacts")]
     pub include_artifacts: Option<bool>,
+
+    #[serde(default)]
+    pub view: Option<TaskView>,
 }
 
 async fn handle_list_tasks<H: RequestHandler>(
@@ -408,6 +443,7 @@ async fn handle_list_tasks<H: RequestHandler>(
         request.history_length = query.history_length;
         request.status_timestamp_after = query.status_timestamp_after;
         request.include_artifacts = query.include_artifacts;
+        request.view = view_or_none(query.view);
         request.tenant = tenant;
         request
     };
@@ -464,7 +500,7 @@ async fn handle_post_task_action<H: RequestHandler>(
         return handle_cancel_task_inner(state, ctx, task_id.to_string(), tenant, body).await;
     }
     if let Some(task_id) = task_id_for_action(&original_uri, &id, "subscribe") {
-        return handle_subscribe_to_task_inner(state, ctx, task_id.to_string(), tenant).await;
+        return handle_subscribe_to_task_inner(state, ctx, task_id.to_string(), tenant, None).await;
     }
 
     rest_error_response(A2AError::invalid_request("unsupported task action"))
@@ -484,10 +520,12 @@ async fn handle_subscribe_to_task_inner<H: RequestHandler>(
     mut ctx: CallContext,
     id: String,
     tenant: Option<String>,
+    last_seen_generation: Option<i64>,
 ) -> axum::response::Response {
     let req = {
         let mut request = SubscribeToTaskRequest::new(id);
         request.tenant = tenant;
+        request.last_seen_generation = last_seen_generation;
         request
     };
     ctx.method = methods::SUBSCRIBE_TO_TASK.to_owned();
@@ -502,7 +540,7 @@ async fn handle_subscribe_to_task_legacy<H: RequestHandler>(
     Path(id): Path<String>,
     Extension(ctx): Extension<CallContext>,
 ) -> impl IntoResponse {
-    handle_subscribe_to_task_inner(state, ctx, id, None).await
+    handle_subscribe_to_task_inner(state, ctx, id, None, None).await
 }
 
 #[derive(Deserialize)]
@@ -1601,6 +1639,68 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// The 1.1 query fields reach the handler; `TASK_VIEW_UNSPECIFIED` is no
+    /// view. GetTask and subscribe share a route, and each ignores the other's
+    /// parameters, even malformed ones.
+    #[tokio::test]
+    async fn test_1_1_query_fields_reach_the_handler() {
+        for (uri, method, expected) in [
+            (
+                "/tasks/t1?currentGeneration=3&view=TASK_VIEW_SUMMARY",
+                "get_task",
+                (Some(3), Some(TaskView::Summary)),
+            ),
+            (
+                "/tasks/t1?view=TASK_VIEW_UNSPECIFIED",
+                "get_task",
+                (None, None),
+            ),
+            (
+                "/tasks?view=TASK_VIEW_FULL",
+                "list_tasks",
+                (None, Some(TaskView::Full)),
+            ),
+            (
+                "/tasks/t1:subscribe?lastSeenGeneration=7&view=TASK_VIEW_PARTIAL&currentGeneration=x",
+                "subscribe_to_task",
+                (Some(7), None),
+            ),
+            ("/tasks/t1?lastSeenGeneration=x", "get_task", (None, None)),
+        ] {
+            let (handler, _) = CapturingHandler::new();
+            let req = Request::builder()
+                .uri(uri)
+                .header("a2a-version", "1.0")
+                .body(Body::empty())
+                .unwrap();
+            let resp = rest_router(handler.clone()).oneshot(req).await.unwrap();
+            let _ = resp.into_body().collect().await.unwrap();
+            assert_eq!(
+                handler.take_generation_and_view(method),
+                Some(expected),
+                "{uri}"
+            );
+        }
+
+        for (uri, method) in [
+            ("/tasks/t1?view=TASK_VIEW_PARTIAL", "get_task"),
+            (
+                "/tasks/t1:subscribe?lastSeenGeneration=x",
+                "subscribe_to_task",
+            ),
+        ] {
+            let (handler, _) = CapturingHandler::new();
+            let req = Request::builder()
+                .uri(uri)
+                .header("a2a-version", "1.0")
+                .body(Body::empty())
+                .unwrap();
+            let resp = rest_router(handler.clone()).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(handler.take_generation_and_view(method), None, "{uri}");
+        }
     }
 
     /// Following `nextPageToken` visits every task once; a token the server

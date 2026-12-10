@@ -234,10 +234,11 @@ impl RestTransport {
         &self,
         path: &str,
         params: &ServiceParams,
+        query: &[(String, String)],
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         let resp = self
             .send(
-                self.build_request(reqwest::Method::GET, path, params)
+                self.build_request_with_query(reqwest::Method::GET, path, params, query)
                     .header("Accept", "text/event-stream"),
             )
             .await?;
@@ -326,6 +327,12 @@ impl Transport for RestTransport {
         if let Some(hl) = req.history_length {
             query_parts.push(("historyLength".to_string(), hl.to_string()));
         }
+        if let Some(generation) = req.current_generation {
+            query_parts.push(("currentGeneration".to_string(), generation.to_string()));
+        }
+        if let Some(view) = req.view {
+            query_parts.push(("view".to_string(), view.as_str().to_string()));
+        }
         self.get_json(&path, params, &query_parts).await
     }
 
@@ -363,6 +370,9 @@ impl Transport for RestTransport {
         if let Some(ia) = req.include_artifacts {
             query_parts.push(("includeArtifacts".to_string(), ia.to_string()));
         }
+        if let Some(view) = req.view {
+            query_parts.push(("view".to_string(), view.as_str().to_string()));
+        }
         let path = tenant_path(req.tenant.as_deref(), "/tasks");
         self.get_json(&path, params, &query_parts).await
     }
@@ -384,11 +394,16 @@ impl Transport for RestTransport {
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         let tenant = req.tenant.as_deref();
         let canonical_path = tenant_path(tenant, &format!("/tasks/{}:subscribe", segment(&req.id)));
-        match self.get_streaming(&canonical_path, params).await {
+        let query: Vec<_> = req
+            .last_seen_generation
+            .map(|generation| ("lastSeenGeneration".to_string(), generation.to_string()))
+            .into_iter()
+            .collect();
+        match self.get_streaming(&canonical_path, params, &query).await {
             Ok(stream) => Ok(stream),
             Err(err) if should_retry_subscribe_with_legacy_path(&err) => {
                 let legacy_path = format!("/tasks/{}/subscribe", segment(&req.id));
-                self.get_streaming(&tenant_path(tenant, &legacy_path), params)
+                self.get_streaming(&tenant_path(tenant, &legacy_path), params, &query)
                     .await
             }
             Err(err) => Err(err),
@@ -737,6 +752,42 @@ mod tests {
         assert_eq!(
             line.await.unwrap(),
             "GET /a2a/tasks?statusTimestampAfter=2025-01-01T00%3A00%3A00.500Z HTTP/1.1"
+        );
+    }
+
+    /// The 1.1 fields of the GET requests travel in the query.
+    #[tokio::test]
+    async fn test_1_1_query_parameters() {
+        let params = ServiceParams::new();
+        let new_transport =
+            |url| RestTransport::new(crate::default_reqwest_client(None).unwrap(), url);
+
+        let (url, line) = spawn_request_line_server().await;
+        let request = GetTaskRequest::new("t1")
+            .with_current_generation(3)
+            .with_view(TaskView::Summary);
+        let _ = new_transport(url).get_task(&params, &request).await;
+        assert_eq!(
+            line.await.unwrap(),
+            "GET /a2a/tasks/t1?currentGeneration=3&view=TASK_VIEW_SUMMARY HTTP/1.1"
+        );
+
+        let (url, line) = spawn_request_line_server().await;
+        let request = ListTasksRequest::default().with_view(TaskView::Full);
+        let _ = new_transport(url).list_tasks(&params, &request).await;
+        assert_eq!(
+            line.await.unwrap(),
+            "GET /a2a/tasks?view=TASK_VIEW_FULL HTTP/1.1"
+        );
+
+        let (url, line) = spawn_request_line_server().await;
+        let request = SubscribeToTaskRequest::new("t1").with_last_seen_generation(7);
+        let _ = new_transport(url)
+            .subscribe_to_task(&params, &request)
+            .await;
+        assert_eq!(
+            line.await.unwrap(),
+            "GET /a2a/tasks/t1:subscribe?lastSeenGeneration=7 HTTP/1.1"
         );
     }
 

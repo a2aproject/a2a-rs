@@ -1277,6 +1277,17 @@ impl DefaultRequestHandler {
         req: SendMessageRequest,
         include_task_snapshot_in_context: bool,
     ) -> Result<StartedExecution, A2AError> {
+        // Client-written artifacts need the user-artifacts work (#656):
+        // refused rather than dropped.
+        if req
+            .artifact_updates
+            .as_ref()
+            .is_some_and(|updates| !updates.is_empty())
+        {
+            return Err(A2AError::unsupported_operation(
+                "this server does not accept client-written artifacts",
+            ));
+        }
         if req.message.role != Role::User {
             let received = req.message.role.as_str();
             return Err(A2AError::invalid_params(format!(
@@ -3179,6 +3190,47 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::INVALID_AGENT_RESPONSE);
+    }
+
+    /// Client-written artifacts are refused, not dropped: the handler cannot
+    /// act on them yet, so the executor never runs. An empty list is no write.
+    #[tokio::test]
+    async fn test_client_written_artifacts_are_an_unsupported_operation() {
+        let runs = Arc::new(AtomicI32::new(0));
+        let handler = DefaultRequestHandler::new(
+            ScriptedExecutor({
+                let runs = runs.clone();
+                move |_: &ExecutorContext| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    let reply = Message::new(Role::Agent, vec![Part::text("ok")]);
+                    vec![(None, Ok(StreamResponse::Message(reply)))]
+                }
+            }),
+            InMemoryTaskStore::new(),
+        );
+        let update =
+            TaskArtifactUpdateEvent::new("t1", "c1", Artifact::new("a1", vec![Part::text("x")]));
+        let refused = send_request().with_artifact_updates(vec![update]);
+        let error = handler
+            .send_message(&CallContext::default(), refused.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
+        let error = handler
+            .send_streaming_message(&CallContext::default(), refused)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        let empty = send_request().with_artifact_updates(Vec::new());
+        let response = handler
+            .send_message(&CallContext::default(), empty)
+            .await
+            .unwrap();
+        assert!(matches!(response, SendMessageResponse::Message(_)));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     /// Nothing may follow a Message that answered the request: the response
