@@ -135,9 +135,9 @@ impl CallerIdentity {
     }
 }
 
-/// Build the service params a server handler sees: the request metadata minus
-/// internal keys and caller-supplied reserved identity keys, plus the caller
-/// identity from the session under those reserved keys.
+/// Build the service params a server handler sees: the request metadata, with
+/// lowercased keys, minus internal keys and caller-supplied reserved identity
+/// keys, plus the caller identity from the session under those reserved keys.
 pub fn context_to_service_params(context: &Context) -> ServiceParamsMap {
     to_service_params(context.metadata(), CallerIdentity::from_context(context))
 }
@@ -146,11 +146,17 @@ fn to_service_params(
     metadata: HashMap<String, String>,
     identity: CallerIdentity,
 ) -> ServiceParamsMap {
-    let mut params: ServiceParamsMap = metadata
-        .into_iter()
-        .filter(|(key, _)| !is_internal_metadata_key(key) && !is_reserved_identity_key(key))
-        .map(|(key, value)| (key, vec![value]))
-        .collect();
+    // Keys are lowercased, as HTTP and gRPC deliver them, so a handler reads
+    // `a2a-version` or `a2a-extensions` the same way on every binding.
+    let mut params = ServiceParamsMap::new();
+    for (key, value) in metadata {
+        if !is_internal_metadata_key(&key) && !is_reserved_identity_key(&key) {
+            params
+                .entry(key.to_ascii_lowercase())
+                .or_default()
+                .push(value);
+        }
+    }
     let identity_params = [
         (SLIM_SRC_METADATA_KEY, identity.slim_src),
         (SLIM_PEER_SUBJECT_METADATA_KEY, identity.peer_subject),
@@ -349,6 +355,21 @@ mod tests {
         assert!(params.contains_key(SLIM_SRC_METADATA_KEY));
         assert!(params.contains_key(SLIM_PEER_SUBJECT_METADATA_KEY));
         assert!(!params.contains_key(SLIM_PEER_ISSUER_METADATA_KEY));
+    }
+
+    #[test]
+    fn test_to_service_params_lowercases_keys() {
+        let metadata = HashMap::from([
+            ("A2A-Version".to_string(), "1.0".to_string()),
+            ("X-Trace".to_string(), "a".to_string()),
+            ("x-trace".to_string(), "b".to_string()),
+        ]);
+        let mut params = to_service_params(metadata, CallerIdentity::default());
+        assert_eq!(params.get("a2a-version"), Some(&vec!["1.0".to_string()]));
+        let trace = params.get_mut("x-trace").unwrap();
+        trace.sort();
+        assert_eq!(trace, &vec!["a".to_string(), "b".to_string()]);
+        assert!(!params.contains_key("A2A-Version"));
     }
 
     #[test]

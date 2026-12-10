@@ -19,10 +19,9 @@ use std::sync::Arc;
 
 use a2a::*;
 use a2a_client::Transport;
-use a2a_client::transport::ServiceParams;
 use a2a_grpc::GrpcHandler;
 use a2a_pb::proto::a2a_service_server::A2aServiceServer;
-use a2a_server::RequestHandler;
+use a2a_server::{CallContext, RequestHandler};
 use a2a_slimrpc::{SlimRpcTransport, parse_slimrpc_target};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -61,111 +60,114 @@ impl<T: Transport + 'static> TransportHandler<T> {
 
 #[async_trait]
 impl<T: Transport + 'static> RequestHandler for TransportHandler<T> {
+    // The upstream agent decides which version it serves.
+    fn supported_versions(&self) -> &[A2AVersion] {
+        A2AVersion::ALL
+    }
+
     async fn send_message(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError> {
         self.transport
-            .send_message(&forward_params(params), &req)
+            .send_message(&forward_params(&ctx.service_params), &req)
             .await
     }
 
     async fn send_streaming_message(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         self.transport
-            .send_streaming_message(&forward_params(params), &req)
+            .send_streaming_message(&forward_params(&ctx.service_params), &req)
             .await
     }
 
-    async fn get_task(
-        &self,
-        params: &ServiceParams,
-        req: GetTaskRequest,
-    ) -> Result<Task, A2AError> {
-        self.transport.get_task(&forward_params(params), &req).await
+    async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
+        self.transport
+            .get_task(&forward_params(&ctx.service_params), &req)
+            .await
     }
 
     async fn list_tasks(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: ListTasksRequest,
     ) -> Result<ListTasksResponse, A2AError> {
         self.transport
-            .list_tasks(&forward_params(params), &req)
+            .list_tasks(&forward_params(&ctx.service_params), &req)
             .await
     }
 
     async fn cancel_task(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: CancelTaskRequest,
     ) -> Result<Task, A2AError> {
         self.transport
-            .cancel_task(&forward_params(params), &req)
+            .cancel_task(&forward_params(&ctx.service_params), &req)
             .await
     }
 
     async fn subscribe_to_task(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: SubscribeToTaskRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         self.transport
-            .subscribe_to_task(&forward_params(params), &req)
+            .subscribe_to_task(&forward_params(&ctx.service_params), &req)
             .await
     }
 
     async fn create_push_config(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         self.transport
-            .create_push_config(&forward_params(params), &req)
+            .create_push_config(&forward_params(&ctx.service_params), &req)
             .await
     }
 
     async fn get_push_config(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: GetTaskPushNotificationConfigRequest,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         self.transport
-            .get_push_config(&forward_params(params), &req)
+            .get_push_config(&forward_params(&ctx.service_params), &req)
             .await
     }
 
     async fn list_push_configs(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: ListTaskPushNotificationConfigsRequest,
     ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
         self.transport
-            .list_push_configs(&forward_params(params), &req)
+            .list_push_configs(&forward_params(&ctx.service_params), &req)
             .await
     }
 
     async fn delete_push_config(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: DeleteTaskPushNotificationConfigRequest,
     ) -> Result<(), A2AError> {
         self.transport
-            .delete_push_config(&forward_params(params), &req)
+            .delete_push_config(&forward_params(&ctx.service_params), &req)
             .await
     }
 
     async fn get_extended_agent_card(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: GetExtendedAgentCardRequest,
     ) -> Result<AgentCard, A2AError> {
         self.transport
-            .get_extended_agent_card(&forward_params(params), &req)
+            .get_extended_agent_card(&forward_params(&ctx.service_params), &req)
             .await
     }
 }
@@ -376,6 +378,7 @@ mod tests {
 
     use super::super::scratch::ScratchFile;
     use super::*;
+    use a2a_client::transport::ServiceParams;
 
     /// A [`Transport`] test double: records the params of the last call it
     /// received (after `TransportHandler` has already applied
@@ -586,6 +589,16 @@ mod tests {
         p
     }
 
+    fn sample_ctx() -> CallContext {
+        CallContext::new("", sample_params())
+    }
+
+    /// The proxy leaves version negotiation to the agent behind it.
+    #[test]
+    fn test_proxy_accepts_every_known_version() {
+        assert_eq!(handler().supported_versions(), A2AVersion::ALL);
+    }
+
     #[tokio::test]
     async fn test_send_message_forwards_stripped_params_and_returns_the_transport_response() {
         let h = handler();
@@ -595,7 +608,7 @@ mod tests {
             metadata: None,
             tenant: None,
         };
-        let resp = h.send_message(&sample_params(), req).await.unwrap();
+        let resp = h.send_message(&sample_ctx(), req).await.unwrap();
         assert!(matches!(resp, SendMessageResponse::Task(t) if t.id == "task-1"));
 
         let seen = h.transport.last_params().expect("transport was called");
@@ -612,10 +625,7 @@ mod tests {
             metadata: None,
             tenant: None,
         };
-        let mut stream = h
-            .send_streaming_message(&sample_params(), req)
-            .await
-            .unwrap();
+        let mut stream = h.send_streaming_message(&sample_ctx(), req).await.unwrap();
         let first = stream.next().await.unwrap().unwrap();
         assert!(matches!(first, StreamResponse::Task(t) if t.id == "task-1"));
     }
@@ -628,7 +638,7 @@ mod tests {
             history_length: None,
             tenant: None,
         };
-        let task = h.get_task(&sample_params(), req).await.unwrap();
+        let task = h.get_task(&sample_ctx(), req).await.unwrap();
         assert_eq!(task.id, "task-1");
         assert!(
             !h.transport
@@ -651,7 +661,7 @@ mod tests {
             include_artifacts: None,
             tenant: None,
         };
-        let resp = h.list_tasks(&sample_params(), req).await.unwrap();
+        let resp = h.list_tasks(&sample_ctx(), req).await.unwrap();
         assert_eq!(resp.total_size, 1);
     }
 
@@ -663,7 +673,7 @@ mod tests {
             metadata: None,
             tenant: None,
         };
-        let task = h.cancel_task(&sample_params(), req).await.unwrap();
+        let task = h.cancel_task(&sample_ctx(), req).await.unwrap();
         assert_eq!(task.status.state, TaskState::Working);
     }
 
@@ -674,7 +684,7 @@ mod tests {
             id: "task-1".into(),
             tenant: None,
         };
-        let mut stream = h.subscribe_to_task(&sample_params(), req).await.unwrap();
+        let mut stream = h.subscribe_to_task(&sample_ctx(), req).await.unwrap();
         let first = stream.next().await.unwrap().unwrap();
         assert!(matches!(first, StreamResponse::Message(_)));
     }
@@ -683,7 +693,7 @@ mod tests {
     async fn test_create_push_config_forwards_and_returns_the_transport_response() {
         let h = handler();
         let cfg = h
-            .create_push_config(&sample_params(), fake_push_config())
+            .create_push_config(&sample_ctx(), fake_push_config())
             .await
             .unwrap();
         assert_eq!(cfg.id, Some("cfg-1".to_string()));
@@ -697,7 +707,7 @@ mod tests {
             id: "cfg-1".into(),
             tenant: None,
         };
-        let cfg = h.get_push_config(&sample_params(), req).await.unwrap();
+        let cfg = h.get_push_config(&sample_ctx(), req).await.unwrap();
         assert_eq!(cfg.id, Some("cfg-1".to_string()));
     }
 
@@ -710,7 +720,7 @@ mod tests {
             page_token: None,
             tenant: None,
         };
-        let resp = h.list_push_configs(&sample_params(), req).await.unwrap();
+        let resp = h.list_push_configs(&sample_ctx(), req).await.unwrap();
         assert_eq!(resp.configs.len(), 1);
     }
 
@@ -722,17 +732,14 @@ mod tests {
             id: "cfg-1".into(),
             tenant: None,
         };
-        assert!(h.delete_push_config(&sample_params(), req).await.is_ok());
+        assert!(h.delete_push_config(&sample_ctx(), req).await.is_ok());
     }
 
     #[tokio::test]
     async fn test_get_extended_agent_card_forwards_and_returns_the_transport_response() {
         let h = handler();
         let req = GetExtendedAgentCardRequest { tenant: None };
-        let card = h
-            .get_extended_agent_card(&sample_params(), req)
-            .await
-            .unwrap();
+        let card = h.get_extended_agent_card(&sample_ctx(), req).await.unwrap();
         assert_eq!(card.name, "fake-agent");
     }
 
