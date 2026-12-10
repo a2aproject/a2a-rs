@@ -105,6 +105,11 @@ usually a good idea to first open an issue describing the change to solicit
 feedback and guidance. This will increase the likelihood of the PR getting
 merged.
 
+A pull request that changes public behaviour, such as an API, a feature flag, a
+CLI command or a default, also updates the page in `docs/` that describes it.
+[Contributing to the docs](docs/contributing/docs.md) explains how to build the
+docs, add a page and include code from the repository.
+
 ## Developer's Certificate of Origin
 
 To improve tracking of who did what, we have introduced a "sign-off" procedure.
