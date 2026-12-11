@@ -7777,6 +7777,14 @@ mod tests {
                 "round {round}: the loser's artifact is not kept"
             );
             assert_eq!(stored.history.map(|history| history.len()), Some(1));
+
+            // The loser's failed write left the task writable.
+            let loser = if winner == "a" { &b } else { &a };
+            let canceled = loser
+                .cancel_task(&ctx, CancelTaskRequest::new(id))
+                .await
+                .unwrap();
+            assert_eq!(canceled.status.state, TaskState::Canceled, "round {round}");
         }
     }
 
