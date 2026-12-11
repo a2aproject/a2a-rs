@@ -11,7 +11,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use a2a::{Artifact, Message, Part, PartContent, SendMessageResponse, StreamResponse, Task};
+use a2a::{Artifact, Message, Part, PartContent, Role, SendMessageResponse, StreamResponse, Task};
 
 /// A file part that could not be written.
 #[derive(Debug)]
@@ -173,6 +173,11 @@ impl FilePartSource for StreamResponse {
             StreamResponse::ArtifactUpdate(event) => {
                 saver.save_artifact(&event.artifact, event.append.unwrap_or(false))
             }
+            // Client input echoed back is the user's own: only the agent's
+            // files are saved.
+            StreamResponse::MessageUpdate(event) if event.message.role == Role::Agent => {
+                saver.save_message(&event.message)
+            }
             _ => Ok(()),
         }
     }
@@ -297,7 +302,7 @@ fn extension_for(media_type: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a2a::event::{TaskArtifactUpdateEvent, TaskStatusUpdateEvent};
+    use a2a::event::{TaskArtifactUpdateEvent, TaskMessageUpdateEvent, TaskStatusUpdateEvent};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A fresh directory per test: runs in parallel, and across processes.
@@ -624,6 +629,15 @@ mod tests {
         ))
         .save_to(&mut saver)
         .unwrap();
+        let message_update = |message: Message| {
+            StreamResponse::MessageUpdate(TaskMessageUpdateEvent::new("t1", "c1", message))
+        };
+        message_update(message("m5", part(b"6", "update.txt")))
+            .save_to(&mut saver)
+            .unwrap();
+        let mut echo = message("m6", part(b"7", "echo.txt"));
+        echo.role = Role::User;
+        message_update(echo).save_to(&mut saver).unwrap();
 
         assert_eq!(
             scratch.files(),
@@ -632,7 +646,8 @@ mod tests {
                 "message.txt",
                 "reply.txt",
                 "status.txt",
-                "streamed.txt"
+                "streamed.txt",
+                "update.txt"
             ]
         );
         assert_eq!(scratch.read("reply.txt"), b"2");

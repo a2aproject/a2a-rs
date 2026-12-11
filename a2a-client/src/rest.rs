@@ -47,8 +47,20 @@ struct RestErrorEnvelope {
     error: RestErrorStatus,
 }
 
+impl RestErrorEnvelope {
+    fn into_error(self) -> A2AError {
+        a2a::a2a_error_from_details(
+            error_code::INTERNAL_ERROR,
+            self.error.message,
+            self.error.details,
+        )
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RestErrorStatus {
+    /// ProtoJSON omits an empty message.
+    #[serde(default)]
     message: String,
 
     #[serde(default)]
@@ -264,18 +276,36 @@ impl RestTransport {
 }
 
 fn parse_rest_error(status: reqwest::StatusCode, body: &str) -> A2AError {
-    rest_error(body).unwrap_or_else(|| A2AError::internal(format!("HTTP {status}: {body}")))
+    let Some(mut error) = rest_error(body) else {
+        return A2AError::internal(format!("HTTP {status}: {body}"));
+    };
+    if error.message.is_empty() {
+        error.message = format!("HTTP {status}");
+    }
+    error
 }
 
-/// The `{"error": google.rpc.Status}` body of an HTTP+JSON error, which a
-/// stream also sends in-band as an event (§11.6).
-pub(crate) fn rest_error(body: &str) -> Option<A2AError> {
-    let envelope = serde_json::from_str::<RestErrorEnvelope>(body).ok()?;
-    Some(a2a::a2a_error_from_details(
-        error_code::INTERNAL_ERROR,
-        envelope.error.message,
-        envelope.error.details,
-    ))
+/// The `{"error": google.rpc.Status}` body of an HTTP+JSON error.
+fn rest_error(body: &str) -> Option<A2AError> {
+    serde_json::from_str::<RestErrorEnvelope>(body)
+        .ok()
+        .map(RestErrorEnvelope::into_error)
+}
+
+/// The error a stream sends in-band as an event (§11.6). A 1.1 `StreamError`
+/// is also an `error` event, but its `code` is a string where
+/// `google.rpc.Status` has a number, and it does not end the stream.
+pub(crate) fn rest_stream_error(event: &Value) -> Option<A2AError> {
+    if event
+        .get("error")?
+        .get("code")
+        .is_some_and(Value::is_string)
+    {
+        return None;
+    }
+    RestErrorEnvelope::deserialize(event)
+        .ok()
+        .map(RestErrorEnvelope::into_error)
 }
 
 fn should_retry_subscribe_with_legacy_path(err: &A2AError) -> bool {
@@ -880,6 +910,23 @@ mod tests {
             details[1].value.get("resource"),
             Some(&Value::String("task".into()))
         );
+    }
+
+    /// A Status without a message keeps its code, and names the HTTP status.
+    #[test]
+    fn test_parse_rest_error_without_a_message_keeps_its_code() {
+        let body = json!({"error": {
+            "code": 404,
+            "details": [{
+                "@type": errordetails::ERROR_INFO_TYPE,
+                "reason": "TASK_NOT_FOUND",
+                "domain": errordetails::PROTOCOL_DOMAIN
+            }]
+        }})
+        .to_string();
+        let err = parse_rest_error(reqwest::StatusCode::NOT_FOUND, &body);
+        assert_eq!(err.code, error_code::TASK_NOT_FOUND);
+        assert_eq!(err.message, "HTTP 404 Not Found");
     }
 
     #[test]

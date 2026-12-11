@@ -21,8 +21,8 @@
 
 use a2a::{
     AgentCard, CancelTaskRequest, GetTaskRequest, ListTasksRequest, ListTasksResponse,
-    SendMessageRequest, SendMessageResponse, StreamResponse, SubscribeToTaskRequest, Task,
-    TaskPushNotificationConfig,
+    SendMessageRequest, SendMessageResponse, StreamRequest, StreamResponse, SubscribeToTaskRequest,
+    Task, TaskPushNotificationConfig,
 };
 use a2a_pb::protojson_conv::{ProtoJsonPayload, from_value, to_value};
 use arbitrary::Arbitrary;
@@ -44,6 +44,7 @@ enum FuzzValue {
     SendMessageResponse(SendMessageResponse),
     StreamResponse(StreamResponse),
     ListTasksResponse(ListTasksResponse),
+    StreamRequest(StreamRequest),
 }
 
 /// Runs one value through the conversion twice and asserts the second round
@@ -82,5 +83,6 @@ fuzz_target!(|value: FuzzValue| {
         FuzzValue::SendMessageResponse(v) => check_idempotent(v),
         FuzzValue::StreamResponse(v) => check_idempotent(v),
         FuzzValue::ListTasksResponse(v) => check_idempotent(v),
+        FuzzValue::StreamRequest(v) => check_idempotent(v),
     }
 });

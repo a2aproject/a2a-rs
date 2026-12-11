@@ -14,7 +14,7 @@ use crate::event::TaskArtifactUpdateEvent;
 /// Support for the `fuzzing` feature: kept beside the types it services so
 /// the two evolve together, rather than in a separate crate module.
 #[cfg(feature = "fuzzing")]
-mod fuzz_support {
+pub(crate) mod fuzz_support {
     use arbitrary::{Arbitrary, Result, Unstructured};
     use chrono::{DateTime, NaiveDate, Utc};
 

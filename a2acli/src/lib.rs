@@ -3115,6 +3115,31 @@ impl TextRender for StreamResponse {
                 }
                 out.finish()
             }
+            StreamResponse::MessageUpdate(event) => {
+                let mut out = TextOutput::default();
+                out.field("Task ID", &event.task_id)
+                    .field("Context ID", &event.context_id)
+                    .field(
+                        "Role",
+                        event.message.role.as_str().trim_start_matches("ROLE_"),
+                    );
+                render_message_parts(&mut out, &event.message);
+                out.finish()
+            }
+            StreamResponse::Error(error) => {
+                let mut out = TextOutput::default();
+                out.field("Stream error", &error.code);
+                if let Some(task_id) = &error.task_id {
+                    out.field("Task ID", task_id);
+                }
+                if let Some(message) = &error.message {
+                    out.field("Message", message);
+                }
+                if let Some(reference_id) = &error.reference_id {
+                    out.field("Reference ID", reference_id);
+                }
+                out.finish()
+            }
             _ => "(an event this a2acli does not know)".to_string(),
         }
     }
@@ -5399,6 +5424,33 @@ mod tests {
         assert_eq!(
             StreamResponse::Message(message.clone()).render_text(),
             message.render_text()
+        );
+
+        // The 1.1 events: a message appended to the task, and a rejection.
+        let update = StreamResponse::MessageUpdate(TaskMessageUpdateEvent::new(
+            "task-s",
+            "ctx-s",
+            Message::new(Role::User, vec![Part::text("more input")]),
+        ));
+        let text = update.render_text();
+        assert!(text.contains("Task ID: task-s"), "{text}");
+        assert!(text.contains("Role: USER"), "{text}");
+        assert!(text.contains("more input"), "{text}");
+
+        let rejection = StreamResponse::Error(
+            StreamError::new("UNAVAILABLE")
+                .with_task_id("task-s")
+                .with_message("not accepting input")
+                .with_reference_id("m2"),
+        );
+        let text = rejection.render_text();
+        assert!(text.contains("Stream error: UNAVAILABLE"), "{text}");
+        assert!(text.contains("Task ID: task-s"), "{text}");
+        assert!(text.contains("Message: not accepting input"), "{text}");
+        assert!(text.contains("Reference ID: m2"), "{text}");
+        assert_eq!(
+            StreamResponse::Error(StreamError::new("UNAVAILABLE")).render_text(),
+            "Stream error: UNAVAILABLE"
         );
     }
 

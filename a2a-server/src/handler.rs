@@ -402,6 +402,18 @@ fn is_terminal_event(event: &StreamResponse) -> bool {
     }
 }
 
+/// An executor yields only agent payloads: a `MessageUpdate` or `Error` is
+/// the server's to send, so one from the executor is an invalid response.
+fn agent_payload(event: StreamResponse) -> Result<StreamResponse, A2AError> {
+    match event {
+        StreamResponse::Task(_)
+        | StreamResponse::Message(_)
+        | StreamResponse::StatusUpdate(_)
+        | StreamResponse::ArtifactUpdate(_) => Ok(event),
+        _ => Err(A2AError::invalid_agent_response()),
+    }
+}
+
 fn task_id_for_event(event: &StreamResponse) -> Option<&str> {
     match event {
         StreamResponse::Task(task) => Some(&task.id),
@@ -743,7 +755,7 @@ async fn drive_execution(
             break;
         }
 
-        match result {
+        match result.and_then(agent_payload) {
             Ok(mut event) => {
                 let message = matches!(event, StreamResponse::Message(_));
                 if answered || (message && tracked) {
@@ -1584,7 +1596,7 @@ impl RequestHandler for DefaultRequestHandler {
         let mut terminal_pushed = false;
 
         while let Some(event) = stream.next().await {
-            match event {
+            match event.and_then(agent_payload) {
                 Ok(mut event) => {
                     backfill_status_timestamp(&mut event);
                     let updated_task = match apply_event_to_task(
@@ -3231,6 +3243,87 @@ mod tests {
             .unwrap();
         assert!(matches!(response, SendMessageResponse::Message(_)));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// A payload only the server sends: a `MessageUpdate`, or with `error`
+    /// a StreamError.
+    fn server_payload(ctx: &ExecutorContext, error: bool) -> StreamResponse {
+        if error {
+            return StreamResponse::Error(
+                StreamError::new("INVALID_ARGUMENT").with_task_id(ctx.task_id.clone()),
+            );
+        }
+        StreamResponse::MessageUpdate(TaskMessageUpdateEvent::new(
+            ctx.task_id.clone(),
+            ctx.context_id.clone(),
+            Message::new(Role::User, vec![Part::text("hi")]),
+        ))
+    }
+
+    /// A `MessageUpdate` or `Error` from the executor is an invalid agent
+    /// response: first, it creates no task; after the task's own events, the
+    /// task fails.
+    #[tokio::test]
+    async fn test_a_server_payload_from_the_executor_is_an_invalid_agent_response() {
+        for (error, after_working) in [(false, false), (true, false), (false, true), (true, true)] {
+            let handler = DefaultRequestHandler::new(
+                ScriptedExecutor(move |ctx: &ExecutorContext| {
+                    let mut steps = Vec::new();
+                    if after_working {
+                        steps.push((None, Ok(status_event(ctx, TaskState::Working, None))));
+                    }
+                    steps.push((None, Ok(server_payload(ctx, error))));
+                    steps
+                }),
+                InMemoryTaskStore::new(),
+            );
+            let response = handler
+                .send_message(&CallContext::default(), send_request())
+                .await;
+            let code = response.map(|_| ()).unwrap_err().code;
+            assert_eq!(
+                code,
+                error_code::INVALID_AGENT_RESPONSE,
+                "{error} {after_working}"
+            );
+
+            let listed = handler
+                .list_tasks(&CallContext::default(), ListTasksRequest::default())
+                .await
+                .unwrap();
+            let states: Vec<_> = listed
+                .tasks
+                .into_iter()
+                .map(|task| task.status.state)
+                .collect();
+            let want = if after_working {
+                vec![TaskState::Failed]
+            } else {
+                vec![]
+            };
+            assert_eq!(states, want, "{error} {after_working}");
+        }
+    }
+
+    /// The same holds for the events of a cancellation.
+    #[tokio::test]
+    async fn test_a_server_payload_from_a_cancellation_is_an_invalid_agent_response() {
+        for error in [false, true] {
+            let handler = DefaultRequestHandler::new(
+                ScriptedExecutor(move |ctx: &ExecutorContext| {
+                    vec![(None, Ok(server_payload(ctx, error)))]
+                }),
+                InMemoryTaskStore::new(),
+            );
+            let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Working));
+            handler.task_store.create(task).await.unwrap();
+            let code = handler
+                .cancel_task(&CallContext::default(), CancelTaskRequest::new("t1"))
+                .await
+                .unwrap_err()
+                .code;
+            assert_eq!(code, error_code::INVALID_AGENT_RESPONSE, "{error}");
+        }
     }
 
     /// Nothing may follow a Message that answered the request: the response
