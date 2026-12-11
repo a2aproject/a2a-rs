@@ -24,6 +24,7 @@ pub fn a2a_error_to_rpc_error(err: &A2AError) -> slim_rpc::RpcError {
         error_code::INVALID_AGENT_RESPONSE | error_code::INTERNAL_ERROR => {
             slim_rpc::RpcError::internal(err.message.clone())
         }
+        error_code::TASK_GENERATION_MISMATCH => slim_rpc::RpcError::aborted(err.message.clone()),
         _ => slim_rpc::RpcError::unknown(err.message.clone()),
     }
 }
@@ -38,6 +39,9 @@ pub fn rpc_error_to_a2a_error(error: &slim_rpc::RpcError) -> A2AError {
         RpcCode::FailedPrecondition => error_code::TASK_NOT_CANCELABLE,
         RpcCode::Unimplemented => error_code::UNSUPPORTED_OPERATION,
         RpcCode::InvalidArgument => error_code::INVALID_PARAMS,
+        // SLIMRPC errors carry no ErrorInfo here, and slim_rpc never raises
+        // ABORTED itself: the code alone names a mismatch.
+        RpcCode::Aborted => error_code::TASK_GENERATION_MISMATCH,
         RpcCode::DeadlineExceeded => error_code::INTERNAL_ERROR,
         RpcCode::Internal => error_code::INTERNAL_ERROR,
         RpcCode::Unavailable => error_code::INTERNAL_ERROR,
@@ -74,6 +78,7 @@ mod tests {
             (error_code::INVALID_AGENT_RESPONSE, RpcCode::Internal),
             (error_code::INVALID_PARAMS, RpcCode::InvalidArgument),
             (error_code::INTERNAL_ERROR, RpcCode::Internal),
+            (error_code::TASK_GENERATION_MISMATCH, RpcCode::Aborted),
         ];
 
         for (code, expected) in cases {
@@ -90,6 +95,7 @@ mod tests {
             (RpcCode::Unimplemented, error_code::UNSUPPORTED_OPERATION),
             (RpcCode::InvalidArgument, error_code::INVALID_PARAMS),
             (RpcCode::Internal, error_code::INTERNAL_ERROR),
+            (RpcCode::Aborted, error_code::TASK_GENERATION_MISMATCH),
         ];
 
         for (rpc_code, expected) in cases {
