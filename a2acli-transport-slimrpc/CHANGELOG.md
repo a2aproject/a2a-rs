@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10](https://github.com/a2aproject/a2a-rs/compare/a2acli-transport-slimrpc-v0.1.9...a2acli-transport-slimrpc-v0.1.10) - 2026-12-11
+
+### Other
+
+- *(release)* ship Windows arm64 binaries ([#675](https://github.com/a2aproject/a2a-rs/pull/675))
+- *(release)* stop building macOS x86_64 binaries ([#673](https://github.com/a2aproject/a2a-rs/pull/673))
+- *(slimrpc)* bump live interop pins and let Renovate track them ([#631](https://github.com/a2aproject/a2a-rs/pull/631))
+- *(slimrpc)* exercise live CLI round trips in CI ([#506](https://github.com/a2aproject/a2a-rs/pull/506))
+- *(slimrpc)* fail the serve test when the gateway connect fails ([#602](https://github.com/a2aproject/a2a-rs/pull/602))
+
 ## [0.1.9](https://github.com/a2aproject/a2a-rs/compare/a2acli-transport-slimrpc-v0.1.8...a2acli-transport-slimrpc-v0.1.9) - 2026-11-26
 
 ### Other
