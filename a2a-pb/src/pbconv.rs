@@ -169,22 +169,19 @@ pub(crate) fn describe(violation: &FieldViolation) -> String {
 }
 
 fn required(field: &str) -> FieldViolation {
-    FieldViolation {
-        field: field.to_string(),
-        description: "is required".to_string(),
-    }
+    FieldViolation::new(field, "is required")
 }
 
 /// Moves a violation found inside `field` under that field's path.
 fn within(field: impl std::fmt::Display, inner: FieldViolation) -> FieldViolation {
-    FieldViolation {
-        field: if inner.field.is_empty() {
+    FieldViolation::new(
+        if inner.field.is_empty() {
             field.to_string()
         } else {
             format!("{field}.{}", inner.field)
         },
-        description: inner.description,
-    }
+        inner.description,
+    )
 }
 
 /// Converts a repeated field, naming the element a violation was found in.
@@ -293,10 +290,10 @@ pub fn from_proto_part(p: &proto::Part) -> Result<Part, FieldViolation> {
         Some(proto::part::Content::Url(u)) => PartContent::Url(u.clone()),
         Some(proto::part::Content::Data(d)) => PartContent::Data(proto_value_to_json_value(d)),
         None => {
-            return Err(FieldViolation {
-                field: String::new(),
-                description: "must have one of: text, raw, url, data".to_string(),
-            });
+            return Err(FieldViolation::new(
+                String::new(),
+                "must have one of: text, raw, url, data".to_string(),
+            ));
         }
     };
     Ok(Part {

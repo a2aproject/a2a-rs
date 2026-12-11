@@ -100,11 +100,7 @@ fn malformed_request_response(body: &[u8], error: serde_json::Error) -> axum::re
     if !error.is_data() {
         return error_response(
             JsonRpcId::Null,
-            A2AError {
-                code: error_code::PARSE_ERROR,
-                message: format!("parse error: {error}"),
-                details: None,
-            },
+            A2AError::new(error_code::PARSE_ERROR, format!("parse error: {error}")),
         );
     }
     let id = serde_json::from_slice::<Value>(body)

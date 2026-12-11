@@ -960,29 +960,25 @@ mod tests {
 
     #[test]
     fn test_should_retry_subscribe_with_legacy_path() {
-        assert!(should_retry_subscribe_with_legacy_path(&A2AError {
-            code: error_code::METHOD_NOT_FOUND,
-            message: "method missing".to_string(),
-            details: None,
-        }));
+        assert!(should_retry_subscribe_with_legacy_path(&A2AError::new(
+            error_code::METHOD_NOT_FOUND,
+            "method missing".to_string()
+        )));
 
-        assert!(!should_retry_subscribe_with_legacy_path(&A2AError {
-            code: error_code::UNSUPPORTED_OPERATION,
-            message: "unsupported".to_string(),
-            details: None,
-        }));
+        assert!(!should_retry_subscribe_with_legacy_path(&A2AError::new(
+            error_code::UNSUPPORTED_OPERATION,
+            "unsupported".to_string()
+        )));
 
-        assert!(should_retry_subscribe_with_legacy_path(&A2AError {
-            code: error_code::INTERNAL_ERROR,
-            message: "HTTP 404: not found".to_string(),
-            details: None,
-        }));
+        assert!(should_retry_subscribe_with_legacy_path(&A2AError::new(
+            error_code::INTERNAL_ERROR,
+            "HTTP 404: not found".to_string()
+        )));
 
-        assert!(!should_retry_subscribe_with_legacy_path(&A2AError {
-            code: error_code::TASK_NOT_FOUND,
-            message: "task not found".to_string(),
-            details: None,
-        }));
+        assert!(!should_retry_subscribe_with_legacy_path(&A2AError::new(
+            error_code::TASK_NOT_FOUND,
+            "task not found".to_string()
+        )));
     }
 
     #[tokio::test]

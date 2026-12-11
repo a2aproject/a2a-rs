@@ -131,9 +131,11 @@ fn typed_details(status: &tonic::Status) -> Vec<TypedDetail> {
                     let violations = bad_request
                         .field_violations
                         .into_iter()
-                        .map(|violation| errordetails::FieldViolation {
-                            field: violation.field,
-                            description: violation.description,
+                        .map(|violation| {
+                            errordetails::FieldViolation::new(
+                                violation.field,
+                                violation.description,
+                            )
                         })
                         .collect();
                     TypedDetail::bad_request(violations)
@@ -291,14 +293,8 @@ mod tests {
                 Some(metadata.clone()),
             ),
             errordetails::TypedDetail::bad_request(vec![
-                errordetails::FieldViolation {
-                    field: "message.parts".to_string(),
-                    description: "at least one part is required".to_string(),
-                },
-                errordetails::FieldViolation {
-                    field: "message.role".to_string(),
-                    description: "must be user or agent".to_string(),
-                },
+                errordetails::FieldViolation::new("message.parts", "at least one part is required"),
+                errordetails::FieldViolation::new("message.role", "must be user or agent"),
             ]),
         ]);
 
@@ -436,10 +432,10 @@ mod tests {
                 errordetails::PROTOCOL_DOMAIN,
                 Some(metadata),
             ),
-            errordetails::TypedDetail::bad_request(vec![errordetails::FieldViolation {
-                field: "message.parts".to_string(),
-                description: "at least one part is required".to_string(),
-            }]),
+            errordetails::TypedDetail::bad_request(vec![errordetails::FieldViolation::new(
+                "message.parts",
+                "at least one part is required",
+            )]),
         ]);
 
         let decoded = status_to_a2a_error(&a2a_error_to_status(&err));
@@ -517,10 +513,10 @@ mod tests {
     fn test_grpc_gives_the_same_error_as_the_jsonrpc_client() {
         // The server puts ErrorInfo first in a gRPC status and last in JSON-RPC `error.data`.
         let err = A2AError::new(error_code::INTERNAL_ERROR, "invalid message").with_details(vec![
-            errordetails::TypedDetail::bad_request(vec![errordetails::FieldViolation {
-                field: "message.parts".to_string(),
-                description: "at least one part is required".to_string(),
-            }]),
+            errordetails::TypedDetail::bad_request(vec![errordetails::FieldViolation::new(
+                "message.parts",
+                "at least one part is required",
+            )]),
         ]);
 
         let over_grpc = status_to_a2a_error(&a2a_error_to_status(&err));
@@ -587,10 +583,7 @@ mod tests {
         assert_eq!(
             decoded.details,
             Some(vec![errordetails::TypedDetail::bad_request(vec![
-                errordetails::FieldViolation {
-                    field: "message.parts".to_string(),
-                    description: "at least one part is required".to_string(),
-                }
+                errordetails::FieldViolation::new("message.parts", "at least one part is required")
             ])])
         );
     }

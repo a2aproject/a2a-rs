@@ -968,11 +968,7 @@ mod tests {
     async fn test_parse_sse_stream_jsonrpc_error() {
         let rpc_resp = JsonRpcResponse::error(
             JsonRpcId::Number(1),
-            JsonRpcError {
-                code: -32600,
-                message: "bad request".into(),
-                data: None,
-            },
+            JsonRpcError::new(-32600, "bad request"),
         );
         let data = serde_json::to_string(&rpc_resp).unwrap();
         let sse_text = format!("data: {}\n\n", data);
@@ -1935,11 +1931,7 @@ mod tests {
 
     #[test]
     fn test_parse_jsonrpc_error_no_data() {
-        let err = JsonRpcError {
-            code: error_code::TASK_NOT_FOUND,
-            message: "task not found".into(),
-            data: None,
-        };
+        let err = JsonRpcError::new(error_code::TASK_NOT_FOUND, "task not found");
         let a2a_err = parse_jsonrpc_error(err);
         assert_eq!(a2a_err.code, error_code::TASK_NOT_FOUND);
         assert_eq!(a2a_err.message, "task not found");
@@ -1948,11 +1940,8 @@ mod tests {
 
     #[test]
     fn test_parse_jsonrpc_error_non_array_data() {
-        let err = JsonRpcError {
-            code: error_code::INTERNAL_ERROR,
-            message: "err".into(),
-            data: Some(json!("just a string")),
-        };
+        let err =
+            JsonRpcError::new(error_code::INTERNAL_ERROR, "err").with_data(json!("just a string"));
         let a2a_err = parse_jsonrpc_error(err);
         assert_eq!(a2a_err.code, error_code::INTERNAL_ERROR);
         assert!(a2a_err.details.is_none());
@@ -1960,18 +1949,15 @@ mod tests {
 
     #[test]
     fn test_parse_jsonrpc_error_with_error_info() {
-        let err = JsonRpcError {
-            code: error_code::INTERNAL_ERROR,
-            message: "task not found: t1".into(),
-            data: Some(json!([
+        let err =
+            JsonRpcError::new(error_code::INTERNAL_ERROR, "task not found: t1").with_data(json!([
                 {
                     "@type": errordetails::ERROR_INFO_TYPE,
                     "reason": "TASK_NOT_FOUND",
                     "domain": errordetails::PROTOCOL_DOMAIN,
                     "metadata": {"taskId": "t1"}
                 }
-            ])),
-        };
+            ]));
         let a2a_err = parse_jsonrpc_error(err);
         assert_eq!(a2a_err.code, error_code::TASK_NOT_FOUND);
         assert_eq!(a2a_err.message, "task not found: t1");
@@ -1982,10 +1968,8 @@ mod tests {
 
     #[test]
     fn test_parse_jsonrpc_error_with_bad_request() {
-        let err = JsonRpcError {
-            code: error_code::INTERNAL_ERROR,
-            message: "invalid params".into(),
-            data: Some(json!([
+        let err =
+            JsonRpcError::new(error_code::INTERNAL_ERROR, "invalid params").with_data(json!([
                 {
                     "@type": errordetails::BAD_REQUEST_TYPE,
                     "fieldViolations": [
@@ -1993,8 +1977,7 @@ mod tests {
                         {"field": "message.role", "description": "must be user or agent"}
                     ]
                 }
-            ])),
-        };
+            ]));
         let a2a_err = parse_jsonrpc_error(err);
         assert_eq!(a2a_err.code, error_code::INVALID_PARAMS);
         assert!(a2a_err.message.contains("message.parts: required"));
@@ -2007,18 +1990,14 @@ mod tests {
 
     #[test]
     fn test_parse_jsonrpc_error_bad_request_does_not_override_explicit_code() {
-        let err = JsonRpcError {
-            code: error_code::PARSE_ERROR,
-            message: "parse error".into(),
-            data: Some(json!([
-                {
-                    "@type": errordetails::BAD_REQUEST_TYPE,
-                    "fieldViolations": [
-                        {"field": "body", "description": "invalid json"}
-                    ]
-                }
-            ])),
-        };
+        let err = JsonRpcError::new(error_code::PARSE_ERROR, "parse error").with_data(json!([
+            {
+                "@type": errordetails::BAD_REQUEST_TYPE,
+                "fieldViolations": [
+                    {"field": "body", "description": "invalid json"}
+                ]
+            }
+        ]));
         let a2a_err = parse_jsonrpc_error(err);
         // BadRequest only overrides INTERNAL_ERROR, not other codes
         assert_eq!(a2a_err.code, error_code::PARSE_ERROR);
@@ -2026,24 +2005,20 @@ mod tests {
 
     #[test]
     fn test_parse_jsonrpc_error_error_info_overrides_bad_request_code() {
-        let err = JsonRpcError {
-            code: error_code::INTERNAL_ERROR,
-            message: "bad params".into(),
-            data: Some(json!([
-                {
-                    "@type": errordetails::BAD_REQUEST_TYPE,
-                    "fieldViolations": [
-                        {"field": "task.id", "description": "required"}
-                    ]
-                },
-                {
-                    "@type": errordetails::ERROR_INFO_TYPE,
-                    "reason": "INVALID_PARAMS",
-                    "domain": errordetails::PROTOCOL_DOMAIN,
-                    "metadata": {}
-                }
-            ])),
-        };
+        let err = JsonRpcError::new(error_code::INTERNAL_ERROR, "bad params").with_data(json!([
+            {
+                "@type": errordetails::BAD_REQUEST_TYPE,
+                "fieldViolations": [
+                    {"field": "task.id", "description": "required"}
+                ]
+            },
+            {
+                "@type": errordetails::ERROR_INFO_TYPE,
+                "reason": "INVALID_PARAMS",
+                "domain": errordetails::PROTOCOL_DOMAIN,
+                "metadata": {}
+            }
+        ]));
         let a2a_err = parse_jsonrpc_error(err);
         // ErrorInfo reason takes precedence
         assert_eq!(a2a_err.code, error_code::INVALID_PARAMS);
@@ -2052,18 +2027,14 @@ mod tests {
 
     #[test]
     fn test_parse_jsonrpc_error_ignores_non_protocol_domain() {
-        let err = JsonRpcError {
-            code: error_code::INTERNAL_ERROR,
-            message: "err".into(),
-            data: Some(json!([
-                {
-                    "@type": errordetails::ERROR_INFO_TYPE,
-                    "reason": "TASK_NOT_FOUND",
-                    "domain": "other.domain.com",
-                    "metadata": {}
-                }
-            ])),
-        };
+        let err = JsonRpcError::new(error_code::INTERNAL_ERROR, "err").with_data(json!([
+            {
+                "@type": errordetails::ERROR_INFO_TYPE,
+                "reason": "TASK_NOT_FOUND",
+                "domain": "other.domain.com",
+                "metadata": {}
+            }
+        ]));
         let a2a_err = parse_jsonrpc_error(err);
         // Should not override code since domain doesn't match
         assert_eq!(a2a_err.code, error_code::INTERNAL_ERROR);
@@ -2071,16 +2042,12 @@ mod tests {
 
     #[test]
     fn test_parse_jsonrpc_error_bad_request_empty_violations() {
-        let err = JsonRpcError {
-            code: error_code::INTERNAL_ERROR,
-            message: "invalid".into(),
-            data: Some(json!([
-                {
-                    "@type": errordetails::BAD_REQUEST_TYPE,
-                    "fieldViolations": []
-                }
-            ])),
-        };
+        let err = JsonRpcError::new(error_code::INTERNAL_ERROR, "invalid").with_data(json!([
+            {
+                "@type": errordetails::BAD_REQUEST_TYPE,
+                "fieldViolations": []
+            }
+        ]));
         let a2a_err = parse_jsonrpc_error(err);
         assert_eq!(a2a_err.code, error_code::INVALID_PARAMS);
         // Message should not be modified when violations are empty
@@ -2100,11 +2067,7 @@ mod tests {
     async fn test_stream_tail_surfaces_a_plain_jsonrpc_error_envelope() {
         let body = serde_json::to_string(&JsonRpcResponse::error(
             JsonRpcId::Number(1),
-            JsonRpcError {
-                code: error_code::UNSUPPORTED_OPERATION,
-                message: "streaming not supported".into(),
-                data: None,
-            },
+            JsonRpcError::new(error_code::UNSUPPORTED_OPERATION, "streaming not supported"),
         ))
         .unwrap();
 
@@ -2122,11 +2085,7 @@ mod tests {
     async fn test_stream_tail_envelope_split_across_chunks() {
         let body = serde_json::to_string(&JsonRpcResponse::error(
             JsonRpcId::Number(1),
-            JsonRpcError {
-                code: error_code::TASK_NOT_FOUND,
-                message: "task not found".into(),
-                data: None,
-            },
+            JsonRpcError::new(error_code::TASK_NOT_FOUND, "task not found"),
         ))
         .unwrap();
         let (head, rest) = body.split_at(body.len() / 2);
