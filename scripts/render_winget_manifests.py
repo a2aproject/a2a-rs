@@ -39,15 +39,38 @@ COMMAND_NAME = "a2acli"
 # WinGet lists both A2A CLIs side by side, and the crate description does not
 # say which implementation it is. Name it, so a search for "a2a" is decidable.
 DESCRIPTION_SUFFIX = " (Rust implementation)"
-# The MSVC-target binary imports VCRUNTIME140.dll, which a clean Windows
-# install does not carry, so WinGet validation cannot start it.
-VCREDIST_DEPENDENCY = "Microsoft.VCRedist.2015+.x64"
-WINDOWS_ARCHITECTURE = "x64"
-WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+
+
+@dataclass(frozen=True)
+class WindowsBuild:
+    architecture: str
+    target: str
+    # The MSVC-target binary imports VCRUNTIME140.dll, which a clean Windows
+    # install does not carry, so WinGet validation cannot start it.
+    vcredist: str
+    # Releases from before this build was added do not carry it.
+    optional: bool = False
+
+
+WINDOWS_BUILDS = (
+    WindowsBuild("x64", "x86_64-pc-windows-msvc", "Microsoft.VCRedist.2015+.x64"),
+    WindowsBuild(
+        "arm64", "aarch64-pc-windows-msvc", "Microsoft.VCRedist.2015+.arm64", optional=True
+    ),
+)
+
+
 TAG_PATTERN = re.compile(r"^a2a-cli-v(?P<version>[0-9A-Za-z.+-]+)$")
 REPOSITORY_PATTERN = re.compile(
     r"^https://github\.com/(?P<owner>[^/]+)/(?P<repo>[^/]+?)(?:\.git)?/?$"
 )
+
+
+@dataclass(frozen=True)
+class Installer:
+    build: WindowsBuild
+    url: str
+    sha256: str
 
 
 @dataclass(frozen=True)
@@ -56,8 +79,7 @@ class ReleaseAssets:
     version: str
     release_date: str
     release_url: str
-    installer_url: str
-    installer_sha256: str
+    installers: tuple[Installer, ...]
 
 
 def parse_args() -> argparse.Namespace:
@@ -168,32 +190,31 @@ def resolve_release_assets(tag: str, repository_slug: str) -> ReleaseAssets:
         f"https://api.github.com/repos/{repository_slug}/releases/tags/{tag}"
     )
 
-    installer_name = f"a2acli-v{version}-{WINDOWS_TARGET}.zip"
-    checksum_name = f"{installer_name}.sha256"
-
-    installer_url = None
-    checksum_url = None
-    for asset in release.get("assets", []):
-        asset_name = asset.get("name")
-        asset_url = asset.get("browser_download_url")
-        if asset_name == installer_name:
-            installer_url = asset_url
-        elif asset_name == checksum_name:
-            checksum_url = asset_url
-
-    if installer_url is None:
-        raise SystemExit(
-            f"release {tag} does not contain the expected Windows asset {installer_name}"
-        )
-
-    if checksum_url is not None:
-        checksum_text = fetch_text(checksum_url)
-        checksum_lines = [line.strip() for line in checksum_text.splitlines() if line.strip()]
-        if not checksum_lines:
-            raise SystemExit(f"checksum asset {checksum_name} is empty")
-        installer_sha256 = checksum_lines[0].split()[0].upper()
-    else:
-        installer_sha256 = sha256_for_url(installer_url)
+    assets = {
+        asset.get("name"): asset.get("browser_download_url")
+        for asset in release.get("assets", [])
+    }
+    installers = []
+    for build in WINDOWS_BUILDS:
+        installer_name = f"a2acli-v{version}-{build.target}.zip"
+        installer_url = assets.get(installer_name)
+        if installer_url is None:
+            if build.optional:
+                continue
+            raise SystemExit(
+                f"release {tag} does not contain the expected Windows asset {installer_name}"
+            )
+        checksum_name = f"{installer_name}.sha256"
+        checksum_url = assets.get(checksum_name)
+        if checksum_url is not None:
+            checksum_text = fetch_text(checksum_url)
+            checksum_lines = [line.strip() for line in checksum_text.splitlines() if line.strip()]
+            if not checksum_lines:
+                raise SystemExit(f"checksum asset {checksum_name} is empty")
+            installer_sha256 = checksum_lines[0].split()[0].upper()
+        else:
+            installer_sha256 = sha256_for_url(installer_url)
+        installers.append(Installer(build=build, url=installer_url, sha256=installer_sha256))
 
     release_date = release.get("published_at") or release.get("created_at")
     if release_date is None:
@@ -204,8 +225,7 @@ def resolve_release_assets(tag: str, repository_slug: str) -> ReleaseAssets:
         version=version,
         release_date=release_date[:10],
         release_url=release["html_url"],
-        installer_url=installer_url,
-        installer_sha256=installer_sha256,
+        installers=tuple(installers),
     )
 
 
@@ -260,9 +280,22 @@ def render_default_locale_manifest(
 
 
 def render_installer_manifest(release_assets: ReleaseAssets) -> str:
-    relative_file_path = (
-        f"a2acli-v{release_assets.version}-{WINDOWS_TARGET}\\{COMMAND_NAME}.exe"
-    )
+    installers = ""
+    for installer in release_assets.installers:
+        relative_file_path = (
+            f"a2acli-v{release_assets.version}-{installer.build.target}\\{COMMAND_NAME}.exe"
+        )
+        installers += (
+            f"- Architecture: {installer.build.architecture}\n"
+            f"  InstallerUrl: {installer.url}\n"
+            f"  InstallerSha256: {installer.sha256}\n"
+            f"  Dependencies:\n"
+            f"    PackageDependencies:\n"
+            f"    - PackageIdentifier: {installer.build.vcredist}\n"
+            f"  NestedInstallerFiles:\n"
+            f"  - RelativeFilePath: {relative_file_path}\n"
+            f"    PortableCommandAlias: {COMMAND_NAME}\n"
+        )
     return (
         f"# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.{MANIFEST_VERSION}.schema.json\n"
         f"\n"
@@ -273,16 +306,8 @@ def render_installer_manifest(release_assets: ReleaseAssets) -> str:
         f"Commands:\n"
         f"- {COMMAND_NAME}\n"
         f"ReleaseDate: {release_assets.release_date}\n"
-        f"Dependencies:\n"
-        f"  PackageDependencies:\n"
-        f"  - PackageIdentifier: {VCREDIST_DEPENDENCY}\n"
         f"Installers:\n"
-        f"- Architecture: {WINDOWS_ARCHITECTURE}\n"
-        f"  InstallerUrl: {release_assets.installer_url}\n"
-        f"  InstallerSha256: {release_assets.installer_sha256}\n"
-        f"  NestedInstallerFiles:\n"
-        f"  - RelativeFilePath: {relative_file_path}\n"
-        f"    PortableCommandAlias: {COMMAND_NAME}\n"
+        f"{installers}"
         f"ManifestType: installer\n"
         f"ManifestVersion: {MANIFEST_VERSION}\n"
     )
