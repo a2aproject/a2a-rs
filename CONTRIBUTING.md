@@ -276,7 +276,10 @@ open a PR that:
 2. Runs `scripts/sync_proto.sh` to re-vendor `a2a-pb/proto/a2a.proto`, then
    rebuilds `a2a-pb` and updates the hand-written conversions the new fields
    need.
-3. Passes `just test`, including the wire snapshots, and the ACTS run
+3. Runs `scripts/sync_card_schema.sh` to regenerate the `a2acli` card schema
+   and sets `SCHEMA_A2A_VERSION` in `a2acli/src/card_schema.rs` to the new
+   commit's `git describe --tags`. A test fails until it names the pin.
+4. Passes `just test`, including the wire snapshots, and the ACTS run
    (`ITK_ACTS_RUN=1 bash run_itk.sh` in `itk/`).
 
 ## Reviewing Pull Requests

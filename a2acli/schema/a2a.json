@@ -3,9 +3,35 @@
   "title": "A2A Protocol Schemas",
   "description": "Non-normative JSON Schema bundle extracted from proto definitions.",
   "version": "v1",
-  "definitions": {
-    "Agent Capabilities": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "APIKeySecurityScheme": {
+      "additionalProperties": false,
+      "description": "Defines a security scheme using an API key.",
+      "properties": {
+        "description": {
+          "default": "",
+          "description": "An optional description for the security scheme.",
+          "type": "string"
+        },
+        "location": {
+          "default": "",
+          "description": "The location of the API key. Valid values are \"query\", \"header\", or \"cookie\".",
+          "type": "string"
+        },
+        "name": {
+          "default": "",
+          "description": "The name of the header, query, or cookie parameter to be used.",
+          "type": "string"
+        }
+      },
+      "title": "API Key Security Scheme",
+      "type": "object"
+    },
+    "Struct": {
+      "title": "Struct",
+      "type": "object"
+    },
+    "AgentCapabilities": {
       "additionalProperties": false,
       "description": "Defines optional capabilities supported by an agent.",
       "patternProperties": {
@@ -15,6 +41,10 @@
         },
         "^(push_notifications)$": {
           "description": "Indicates if the agent supports sending push notifications for asynchronous task updates.",
+          "type": "boolean"
+        },
+        "^(user_artifacts)$": {
+          "description": "Indicates if the agent accepts client-written artifacts (`ROLE_USER`) in\n `SendMessageRequest.artifact_updates`.",
           "type": "boolean"
         }
       },
@@ -26,7 +56,7 @@
         "extensions": {
           "description": "A list of protocol extensions supported by the agent.",
           "items": {
-            "$ref": "a2a.v1.AgentExtension.jsonschema.json"
+            "$ref": "#/$defs/AgentExtension"
           },
           "type": "array"
         },
@@ -37,15 +67,45 @@
         "streaming": {
           "description": "Indicates if the agent supports streaming responses.",
           "type": "boolean"
+        },
+        "userArtifacts": {
+          "description": "Indicates if the agent accepts client-written artifacts (`ROLE_USER`) in\n `SendMessageRequest.artifact_updates`.",
+          "type": "boolean"
         }
       },
       "title": "Agent Capabilities",
       "type": "object"
     },
-    "Agent Card": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "AgentExtension": {
       "additionalProperties": false,
-      "description": "AgentCard is a self-describing manifest for an agent. It provides essential\n metadata including the agent's identity, capabilities, skills, supported\n communication methods, and security requirements.\n Next ID: 20",
+      "description": "A declaration of a protocol extension supported by an Agent.",
+      "properties": {
+        "description": {
+          "default": "",
+          "description": "A human-readable description of how this agent uses the extension.",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/$defs/Struct",
+          "description": "Optional. Extension-specific configuration parameters."
+        },
+        "required": {
+          "default": false,
+          "description": "If true, the client must understand and comply with the extension's requirements.",
+          "type": "boolean"
+        },
+        "uri": {
+          "default": "",
+          "description": "The unique URI identifying the extension.",
+          "type": "string"
+        }
+      },
+      "title": "Agent Extension",
+      "type": "object"
+    },
+    "AgentCard": {
+      "additionalProperties": false,
+      "description": "A self-describing manifest for an agent. It provides essential\n metadata including the agent's identity, capabilities, skills, supported\n communication methods, and security requirements.\n Next ID: 20",
       "patternProperties": {
         "^(default_input_modes)$": {
           "description": "The set of interaction modes that the agent supports across all skills.\n This can be overridden per skill. Defined as media types.",
@@ -62,23 +122,23 @@
           "type": "array"
         },
         "^(documentation_url)$": {
-          "description": "A url to provide additional documentation about the agent.",
+          "description": "A URL providing additional documentation about the agent.",
           "type": "string"
         },
         "^(icon_url)$": {
-          "description": "An optional URL to an icon for the agent.",
+          "description": "Optional. A URL to an icon for the agent.",
           "type": "string"
         },
         "^(security_requirements)$": {
           "description": "Security requirements for contacting the agent.",
           "items": {
-            "$ref": "a2a.v1.SecurityRequirement.jsonschema.json"
+            "$ref": "#/$defs/SecurityRequirement"
           },
           "type": "array"
         },
         "^(security_schemes)$": {
           "additionalProperties": {
-            "$ref": "a2a.v1.SecurityScheme.jsonschema.json"
+            "$ref": "#/$defs/SecurityScheme"
           },
           "description": "The security scheme details used for authenticating with this agent.",
           "propertyNames": {
@@ -87,16 +147,16 @@
           "type": "object"
         },
         "^(supported_interfaces)$": {
-          "description": "Ordered list of supported interfaces. First entry is preferred.",
+          "description": "Ordered list of supported interfaces. The first entry is preferred.",
           "items": {
-            "$ref": "a2a.v1.AgentInterface.jsonschema.json"
+            "$ref": "#/$defs/AgentInterface"
           },
           "type": "array"
         }
       },
       "properties": {
         "capabilities": {
-          "$ref": "a2a.v1.AgentCapabilities.jsonschema.json",
+          "$ref": "#/$defs/AgentCapabilities",
           "description": "A2A Capability set supported by the agent."
         },
         "defaultInputModes": {
@@ -119,11 +179,11 @@
           "type": "string"
         },
         "documentationUrl": {
-          "description": "A url to provide additional documentation about the agent.",
+          "description": "A URL providing additional documentation about the agent.",
           "type": "string"
         },
         "iconUrl": {
-          "description": "An optional URL to an icon for the agent.",
+          "description": "Optional. A URL to an icon for the agent.",
           "type": "string"
         },
         "name": {
@@ -132,19 +192,19 @@
           "type": "string"
         },
         "provider": {
-          "$ref": "a2a.v1.AgentProvider.jsonschema.json",
+          "$ref": "#/$defs/AgentProvider",
           "description": "The service provider of the agent."
         },
         "securityRequirements": {
           "description": "Security requirements for contacting the agent.",
           "items": {
-            "$ref": "a2a.v1.SecurityRequirement.jsonschema.json"
+            "$ref": "#/$defs/SecurityRequirement"
           },
           "type": "array"
         },
         "securitySchemes": {
           "additionalProperties": {
-            "$ref": "a2a.v1.SecurityScheme.jsonschema.json"
+            "$ref": "#/$defs/SecurityScheme"
           },
           "description": "The security scheme details used for authenticating with this agent.",
           "propertyNames": {
@@ -153,23 +213,23 @@
           "type": "object"
         },
         "signatures": {
-          "description": "JSON Web Signatures computed for this AgentCard.",
+          "description": "JSON Web Signatures computed for this `AgentCard`.",
           "items": {
-            "$ref": "a2a.v1.AgentCardSignature.jsonschema.json"
+            "$ref": "#/$defs/AgentCardSignature"
           },
           "type": "array"
         },
         "skills": {
-          "description": "Skills represent an ability of an agent. It is largely\n a descriptive concept but represents a more focused set of behaviors that the\n agent is likely to succeed at.",
+          "description": "Skills represent the abilities of an agent.\n It is largely a descriptive concept but represents a more focused set of behaviors that the\n agent is likely to succeed at.",
           "items": {
-            "$ref": "a2a.v1.AgentSkill.jsonschema.json"
+            "$ref": "#/$defs/AgentSkill"
           },
           "type": "array"
         },
         "supportedInterfaces": {
-          "description": "Ordered list of supported interfaces. First entry is preferred.",
+          "description": "Ordered list of supported interfaces. The first entry is preferred.",
           "items": {
-            "$ref": "a2a.v1.AgentInterface.jsonschema.json"
+            "$ref": "#/$defs/AgentInterface"
           },
           "type": "array"
         },
@@ -182,59 +242,29 @@
       "title": "Agent Card",
       "type": "object"
     },
-    "Agent Card Signature": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "AgentCardSignature": {
       "additionalProperties": false,
       "description": "AgentCardSignature represents a JWS signature of an AgentCard.\n This follows the JSON format of an RFC 7515 JSON Web Signature (JWS).",
       "properties": {
         "header": {
-          "$ref": "google.protobuf.Struct.jsonschema.json",
+          "$ref": "#/$defs/Struct",
           "description": "The unprotected JWS header values."
         },
         "protected": {
           "default": "",
-          "description": "The protected JWS header for the signature. This is always a\n base64url-encoded JSON object. Required.",
+          "description": "(-- api-linter: core::0140::reserved-words=disabled\n     aip.dev/not-precedent: Backwards compatibility --)\n Required. The protected JWS header for the signature. This is always a\n base64url-encoded JSON object.",
           "type": "string"
         },
         "signature": {
           "default": "",
-          "description": "The computed signature, base64url-encoded. Required.",
+          "description": "Required. The computed signature, base64url-encoded.",
           "type": "string"
         }
       },
       "title": "Agent Card Signature",
       "type": "object"
     },
-    "Agent Extension": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "A declaration of a protocol extension supported by an Agent.",
-      "properties": {
-        "description": {
-          "default": "",
-          "description": "A human-readable description of how this agent uses the extension.",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "google.protobuf.Struct.jsonschema.json",
-          "description": "Optional, extension-specific configuration parameters."
-        },
-        "required": {
-          "default": false,
-          "description": "If true, the client must understand and comply with the extension's requirements.",
-          "type": "boolean"
-        },
-        "uri": {
-          "default": "",
-          "description": "The unique URI identifying the extension.",
-          "type": "string"
-        }
-      },
-      "title": "Agent Extension",
-      "type": "object"
-    },
-    "Agent Interface": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "AgentInterface": {
       "additionalProperties": false,
       "description": "Declares a combination of a target URL, transport and protocol version for interacting with the agent.\n This allows agents to expose the same functionality over multiple protocol binding mechanisms.",
       "patternProperties": {
@@ -262,20 +292,19 @@
         },
         "tenant": {
           "default": "",
-          "description": "Tenant to be set in the request when calling the agent.",
+          "description": "Optional. An opaque string used for routing requests to a specific agent\n or tenant when multiple agents are served behind a single A2A endpoint.\n When set, clients MUST include this value in the `tenant` field of all\n request messages sent to this interface. The server is responsible for\n interpreting the value and routing requests accordingly; the protocol\n does not define its format or semantics.",
           "type": "string"
         },
         "url": {
           "default": "",
-          "description": "The URL where this interface is available. Must be a valid absolute HTTPS URL in production.\n Example: \"https://api.example.com/a2a/v1\", \"https://grpc.example.com/a2a\"",
+          "description": "The URL or address where this interface is available. For HTTP-based transports, must be a valid absolute\n HTTPS URL in production. For gRPC, the address should be in the format \"hostname:port\".\n Example: \"https://api.example.com/a2a/v1\", \"grpc.example.com:443\"",
           "type": "string"
         }
       },
       "title": "Agent Interface",
       "type": "object"
     },
-    "Agent Provider": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "AgentProvider": {
       "additionalProperties": false,
       "description": "Represents the service provider of an agent.",
       "properties": {
@@ -293,8 +322,7 @@
       "title": "Agent Provider",
       "type": "object"
     },
-    "Agent Skill": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "AgentSkill": {
       "additionalProperties": false,
       "description": "Represents a distinct capability or function that an agent can perform.",
       "patternProperties": {
@@ -315,7 +343,7 @@
         "^(security_requirements)$": {
           "description": "Security schemes necessary for this skill.",
           "items": {
-            "$ref": "a2a.v1.SecurityRequirement.jsonschema.json"
+            "$ref": "#/$defs/SecurityRequirement"
           },
           "type": "array"
         }
@@ -360,7 +388,7 @@
         "securityRequirements": {
           "description": "Security schemes necessary for this skill.",
           "items": {
-            "$ref": "a2a.v1.SecurityRequirement.jsonschema.json"
+            "$ref": "#/$defs/SecurityRequirement"
           },
           "type": "array"
         },
@@ -375,100 +403,7 @@
       "title": "Agent Skill",
       "type": "object"
     },
-    "API Key Security Scheme": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Defines a security scheme using an API key.",
-      "properties": {
-        "description": {
-          "default": "",
-          "description": "An optional description for the security scheme.",
-          "type": "string"
-        },
-        "location": {
-          "default": "",
-          "description": "The location of the API key. Valid values are \"query\", \"header\", or \"cookie\".",
-          "type": "string"
-        },
-        "name": {
-          "default": "",
-          "description": "The name of the header, query, or cookie parameter to be used.",
-          "type": "string"
-        }
-      },
-      "title": "API Key Security Scheme",
-      "type": "object"
-    },
-    "Artifact": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Artifacts represent task outputs.",
-      "patternProperties": {
-        "^(artifact_id)$": {
-          "default": "",
-          "description": "Unique identifier (e.g. UUID) for the artifact. It must be at least unique\n within a task.",
-          "type": "string"
-        }
-      },
-      "properties": {
-        "artifactId": {
-          "default": "",
-          "description": "Unique identifier (e.g. UUID) for the artifact. It must be at least unique\n within a task.",
-          "type": "string"
-        },
-        "description": {
-          "default": "",
-          "description": "A human readable description of the artifact, optional.",
-          "type": "string"
-        },
-        "extensions": {
-          "description": "The URIs of extensions that are present or contributed to this Artifact.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "metadata": {
-          "$ref": "google.protobuf.Struct.jsonschema.json",
-          "description": "Optional metadata included with the artifact."
-        },
-        "name": {
-          "default": "",
-          "description": "A human readable name for the artifact.",
-          "type": "string"
-        },
-        "parts": {
-          "description": "The content of the artifact. Must contain at least one part.",
-          "items": {
-            "$ref": "a2a.v1.Part.jsonschema.json"
-          },
-          "type": "array"
-        }
-      },
-      "title": "Artifact",
-      "type": "object"
-    },
-    "Authentication Info": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Defines authentication details, used for push notifications.",
-      "properties": {
-        "credentials": {
-          "default": "",
-          "description": "Push Notification credentials. Format depends on the scheme (e.g., token for Bearer).",
-          "type": "string"
-        },
-        "scheme": {
-          "default": "",
-          "description": "HTTP Authentication Scheme from the [IANA registry](https://www.iana.org/assignments/http-authschemes/).\n Common values: `Bearer`, `Basic`, `Digest`. Scheme names are case-insensitive per [RFC 9110 Section 11.1](https://www.rfc-editor.org/rfc/rfc9110#section-11.1).",
-          "type": "string"
-        }
-      },
-      "title": "Authentication Info",
-      "type": "object"
-    },
-    "Authorization CodeO Auth Flow": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "AuthorizationCodeOAuthFlow": {
       "additionalProperties": false,
       "description": "Defines configuration details for the OAuth 2.0 Authorization Code flow.",
       "patternProperties": {
@@ -528,27 +463,7 @@
       "title": "Authorization CodeO Auth Flow",
       "type": "object"
     },
-    "Cancel Task Request": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Represents a request for the `CancelTask` method.",
-      "properties": {
-        "id": {
-          "default": "",
-          "description": "The resource id of the task to cancel.",
-          "type": "string"
-        },
-        "tenant": {
-          "default": "",
-          "description": "Optional tenant, provided as a path parameter.",
-          "type": "string"
-        }
-      },
-      "title": "Cancel Task Request",
-      "type": "object"
-    },
-    "Client CredentialsO Auth Flow": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "ClientCredentialsOAuthFlow": {
       "additionalProperties": false,
       "description": "Defines configuration details for the OAuth 2.0 Client Credentials flow.",
       "patternProperties": {
@@ -588,79 +503,7 @@
       "title": "Client CredentialsO Auth Flow",
       "type": "object"
     },
-    "Create Task Push Notification Config Request": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Represents a request for the `CreateTaskPushNotificationConfig` method.",
-      "patternProperties": {
-        "^(config_id)$": {
-          "default": "",
-          "description": "The ID for the new config.",
-          "type": "string"
-        },
-        "^(task_id)$": {
-          "default": "",
-          "description": "The parent task resource id.",
-          "type": "string"
-        }
-      },
-      "properties": {
-        "config": {
-          "$ref": "a2a.v1.PushNotificationConfig.jsonschema.json",
-          "description": "The configuration to create."
-        },
-        "configId": {
-          "default": "",
-          "description": "The ID for the new config.",
-          "type": "string"
-        },
-        "taskId": {
-          "default": "",
-          "description": "The parent task resource id.",
-          "type": "string"
-        },
-        "tenant": {
-          "default": "",
-          "description": "Optional tenant, provided as a path parameter.",
-          "type": "string"
-        }
-      },
-      "title": "Create Task Push Notification Config Request",
-      "type": "object"
-    },
-    "Delete Task Push Notification Config Request": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Represents a request for the `DeleteTaskPushNotificationConfig` method.",
-      "patternProperties": {
-        "^(task_id)$": {
-          "default": "",
-          "description": "The parent task resource id.",
-          "type": "string"
-        }
-      },
-      "properties": {
-        "id": {
-          "default": "",
-          "description": "The resource id of the config to delete.",
-          "type": "string"
-        },
-        "taskId": {
-          "default": "",
-          "description": "The parent task resource id.",
-          "type": "string"
-        },
-        "tenant": {
-          "default": "",
-          "description": "Optional tenant, provided as a path parameter.",
-          "type": "string"
-        }
-      },
-      "title": "Delete Task Push Notification Config Request",
-      "type": "object"
-    },
-    "Device CodeO Auth Flow": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "DeviceCodeOAuthFlow": {
       "additionalProperties": false,
       "description": "Defines configuration details for the OAuth 2.0 Device Code flow (RFC 8628).\n This flow is designed for input-constrained devices such as IoT devices,\n and CLI tools where the user authenticates on a separate device.",
       "patternProperties": {
@@ -710,113 +553,20 @@
       "title": "Device CodeO Auth Flow",
       "type": "object"
     },
-    "Get Extended Agent Card Request": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "properties": {
-        "tenant": {
-          "default": "",
-          "description": "Optional tenant, provided as a path parameter.",
-          "type": "string"
-        }
-      },
-      "title": "Get Extended Agent Card Request",
-      "type": "object"
-    },
-    "Get Task Push Notification Config Request": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "patternProperties": {
-        "^(task_id)$": {
-          "default": "",
-          "description": "The parent task resource id.",
-          "type": "string"
-        }
-      },
-      "properties": {
-        "id": {
-          "default": "",
-          "description": "The resource id of the config to retrieve.",
-          "type": "string"
-        },
-        "taskId": {
-          "default": "",
-          "description": "The parent task resource id.",
-          "type": "string"
-        },
-        "tenant": {
-          "default": "",
-          "description": "Optional tenant, provided as a path parameter.",
-          "type": "string"
-        }
-      },
-      "title": "Get Task Push Notification Config Request",
-      "type": "object"
-    },
-    "Get Task Request": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Represents a request for the `GetTask` method.",
-      "patternProperties": {
-        "^(history_length)$": {
-          "anyOf": [
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            },
-            {
-              "pattern": "^-?[0-9]+$",
-              "type": "string"
-            }
-          ],
-          "description": "The maximum number of most recent messages from the task's history to retrieve. An\n unset value means the client does not impose any limit. A value of zero is\n a request to not include any messages. The server MUST NOT return more\n messages than the provided value, but MAY apply a lower limit."
-        }
-      },
-      "properties": {
-        "historyLength": {
-          "anyOf": [
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            },
-            {
-              "pattern": "^-?[0-9]+$",
-              "type": "string"
-            }
-          ],
-          "description": "The maximum number of most recent messages from the task's history to retrieve. An\n unset value means the client does not impose any limit. A value of zero is\n a request to not include any messages. The server MUST NOT return more\n messages than the provided value, but MAY apply a lower limit."
-        },
-        "id": {
-          "default": "",
-          "description": "The resource id of the task.",
-          "type": "string"
-        },
-        "tenant": {
-          "default": "",
-          "description": "Optional tenant, provided as a path parameter.",
-          "type": "string"
-        }
-      },
-      "title": "Get Task Request",
-      "type": "object"
-    },
-    "HTTP Auth Security Scheme": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "HTTPAuthSecurityScheme": {
       "additionalProperties": false,
       "description": "Defines a security scheme using HTTP authentication.",
       "patternProperties": {
         "^(bearer_format)$": {
           "default": "",
-          "description": "A hint to the client to identify how the bearer token is formatted (e.g., \"JWT\").\n This is primarily for documentation purposes.",
+          "description": "A hint to the client to identify how the bearer token is formatted (e.g., \"JWT\").\n Primarily for documentation purposes.",
           "type": "string"
         }
       },
       "properties": {
         "bearerFormat": {
           "default": "",
-          "description": "A hint to the client to identify how the bearer token is formatted (e.g., \"JWT\").\n This is primarily for documentation purposes.",
+          "description": "A hint to the client to identify how the bearer token is formatted (e.g., \"JWT\").\n Primarily for documentation purposes.",
           "type": "string"
         },
         "description": {
@@ -833,10 +583,9 @@
       "title": "HTTP Auth Security Scheme",
       "type": "object"
     },
-    "ImplicitO Auth Flow": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "ImplicitOAuthFlow": {
       "additionalProperties": false,
-      "description": "DEPRECATED",
+      "description": "Deprecated: Use Authorization Code + PKCE instead.",
       "patternProperties": {
         "^(authorization_url)$": {
           "default": "",
@@ -874,422 +623,7 @@
       "title": "ImplicitO Auth Flow",
       "type": "object"
     },
-    "List Task Push Notification Config Request": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "patternProperties": {
-        "^(page_size)$": {
-          "anyOf": [
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            },
-            {
-              "pattern": "^-?[0-9]+$",
-              "type": "string"
-            }
-          ],
-          "default": 0,
-          "description": "The maximum number of configurations to return."
-        },
-        "^(page_token)$": {
-          "default": "",
-          "description": "A page token received from a previous ListTaskPushNotificationConfigRequest call.",
-          "type": "string"
-        },
-        "^(task_id)$": {
-          "default": "",
-          "description": "The parent task resource id.",
-          "type": "string"
-        }
-      },
-      "properties": {
-        "pageSize": {
-          "anyOf": [
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            },
-            {
-              "pattern": "^-?[0-9]+$",
-              "type": "string"
-            }
-          ],
-          "default": 0,
-          "description": "The maximum number of configurations to return."
-        },
-        "pageToken": {
-          "default": "",
-          "description": "A page token received from a previous ListTaskPushNotificationConfigRequest call.",
-          "type": "string"
-        },
-        "taskId": {
-          "default": "",
-          "description": "The parent task resource id.",
-          "type": "string"
-        },
-        "tenant": {
-          "default": "",
-          "description": "Optional tenant, provided as a path parameter.",
-          "type": "string"
-        }
-      },
-      "title": "List Task Push Notification Config Request",
-      "type": "object"
-    },
-    "List Task Push Notification Config Response": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Represents a successful response for the `ListTaskPushNotificationConfig`\n method.",
-      "patternProperties": {
-        "^(next_page_token)$": {
-          "default": "",
-          "description": "A token, which can be sent as `page_token` to retrieve the next page.\n If this field is omitted, there are no subsequent pages.",
-          "type": "string"
-        }
-      },
-      "properties": {
-        "configs": {
-          "description": "The list of push notification configurations.",
-          "items": {
-            "$ref": "a2a.v1.TaskPushNotificationConfig.jsonschema.json"
-          },
-          "type": "array"
-        },
-        "nextPageToken": {
-          "default": "",
-          "description": "A token, which can be sent as `page_token` to retrieve the next page.\n If this field is omitted, there are no subsequent pages.",
-          "type": "string"
-        }
-      },
-      "title": "List Task Push Notification Config Response",
-      "type": "object"
-    },
-    "List Tasks Request": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Parameters for listing tasks with optional filtering criteria.",
-      "patternProperties": {
-        "^(context_id)$": {
-          "default": "",
-          "description": "Filter tasks by context ID to get tasks from a specific conversation or session.",
-          "type": "string"
-        },
-        "^(history_length)$": {
-          "anyOf": [
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            },
-            {
-              "pattern": "^-?[0-9]+$",
-              "type": "string"
-            }
-          ],
-          "description": "The maximum number of messages to include in each task's history."
-        },
-        "^(include_artifacts)$": {
-          "description": "Whether to include artifacts in the returned tasks.\n Defaults to false to reduce payload size.",
-          "type": "boolean"
-        },
-        "^(page_size)$": {
-          "anyOf": [
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            },
-            {
-              "pattern": "^-?[0-9]+$",
-              "type": "string"
-            }
-          ],
-          "description": "Maximum number of tasks to return. Must be between 1 and 100.\n Defaults to 50 if not specified."
-        },
-        "^(page_token)$": {
-          "default": "",
-          "description": "Token for pagination. Use the next_page_token from a previous ListTasksResponse.",
-          "type": "string"
-        },
-        "^(status_timestamp_after)$": {
-          "$ref": "google.protobuf.Timestamp.jsonschema.json",
-          "description": "Filter tasks which have a status updated after the provided timestamp in ISO 8601 format (e.g., \"2023-10-27T10:00:00Z\").\n Only tasks with a status timestamp time greater than or equal to this value will be returned."
-        }
-      },
-      "properties": {
-        "contextId": {
-          "default": "",
-          "description": "Filter tasks by context ID to get tasks from a specific conversation or session.",
-          "type": "string"
-        },
-        "historyLength": {
-          "anyOf": [
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            },
-            {
-              "pattern": "^-?[0-9]+$",
-              "type": "string"
-            }
-          ],
-          "description": "The maximum number of messages to include in each task's history."
-        },
-        "includeArtifacts": {
-          "description": "Whether to include artifacts in the returned tasks.\n Defaults to false to reduce payload size.",
-          "type": "boolean"
-        },
-        "pageSize": {
-          "anyOf": [
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            },
-            {
-              "pattern": "^-?[0-9]+$",
-              "type": "string"
-            }
-          ],
-          "description": "Maximum number of tasks to return. Must be between 1 and 100.\n Defaults to 50 if not specified."
-        },
-        "pageToken": {
-          "default": "",
-          "description": "Token for pagination. Use the next_page_token from a previous ListTasksResponse.",
-          "type": "string"
-        },
-        "status": {
-          "anyOf": [
-            {
-              "pattern": "^TASK_STATE_UNSPECIFIED$",
-              "type": "string"
-            },
-            {
-              "enum": [
-                "TASK_STATE_SUBMITTED",
-                "TASK_STATE_WORKING",
-                "TASK_STATE_COMPLETED",
-                "TASK_STATE_FAILED",
-                "TASK_STATE_CANCELED",
-                "TASK_STATE_INPUT_REQUIRED",
-                "TASK_STATE_REJECTED",
-                "TASK_STATE_AUTH_REQUIRED"
-              ],
-              "type": "string"
-            },
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            }
-          ],
-          "default": 0,
-          "description": "Filter tasks by their current status state.",
-          "title": "Task State"
-        },
-        "statusTimestampAfter": {
-          "$ref": "google.protobuf.Timestamp.jsonschema.json",
-          "description": "Filter tasks which have a status updated after the provided timestamp in ISO 8601 format (e.g., \"2023-10-27T10:00:00Z\").\n Only tasks with a status timestamp time greater than or equal to this value will be returned."
-        },
-        "tenant": {
-          "default": "",
-          "description": "Optional tenant, provided as a path parameter.",
-          "type": "string"
-        }
-      },
-      "title": "List Tasks Request",
-      "type": "object"
-    },
-    "List Tasks Response": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Result object for tasks/list method containing an array of tasks and pagination information.",
-      "patternProperties": {
-        "^(next_page_token)$": {
-          "default": "",
-          "description": "Token for retrieving the next page. Empty string if no more results.",
-          "type": "string"
-        },
-        "^(page_size)$": {
-          "anyOf": [
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            },
-            {
-              "pattern": "^-?[0-9]+$",
-              "type": "string"
-            }
-          ],
-          "default": 0,
-          "description": "The size of page requested."
-        },
-        "^(total_size)$": {
-          "anyOf": [
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            },
-            {
-              "pattern": "^-?[0-9]+$",
-              "type": "string"
-            }
-          ],
-          "default": 0,
-          "description": "Total number of tasks available (before pagination)."
-        }
-      },
-      "properties": {
-        "nextPageToken": {
-          "default": "",
-          "description": "Token for retrieving the next page. Empty string if no more results.",
-          "type": "string"
-        },
-        "pageSize": {
-          "anyOf": [
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            },
-            {
-              "pattern": "^-?[0-9]+$",
-              "type": "string"
-            }
-          ],
-          "default": 0,
-          "description": "The size of page requested."
-        },
-        "tasks": {
-          "description": "Array of tasks matching the specified criteria.",
-          "items": {
-            "$ref": "a2a.v1.Task.jsonschema.json"
-          },
-          "type": "array"
-        },
-        "totalSize": {
-          "anyOf": [
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            },
-            {
-              "pattern": "^-?[0-9]+$",
-              "type": "string"
-            }
-          ],
-          "default": 0,
-          "description": "Total number of tasks available (before pagination)."
-        }
-      },
-      "title": "List Tasks Response",
-      "type": "object"
-    },
-    "Message": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Message is one unit of communication between client and server. It can be\n associated with a context and/or a task. For server messages, context_id must\n be provided, and task_id only if a task was created. For client messages, both\n fields are optional, with the caveat that if both are provided, they have to\n match (the context_id has to be the one that is set on the task). If only\n task_id is provided, the server will infer context_id from it.",
-      "patternProperties": {
-        "^(context_id)$": {
-          "default": "",
-          "description": "The context id of the message. This is optional and if set, the message\n will be associated with the given context.",
-          "type": "string"
-        },
-        "^(message_id)$": {
-          "default": "",
-          "description": "The unique identifier (e.g. UUID) of the message. This is required and\n created by the message creator.",
-          "type": "string"
-        },
-        "^(reference_task_ids)$": {
-          "description": "A list of task IDs that this message references for additional context.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "^(task_id)$": {
-          "default": "",
-          "description": "The task id of the message. This is optional and if set, the message\n will be associated with the given task.",
-          "type": "string"
-        }
-      },
-      "properties": {
-        "contextId": {
-          "default": "",
-          "description": "The context id of the message. This is optional and if set, the message\n will be associated with the given context.",
-          "type": "string"
-        },
-        "extensions": {
-          "description": "The URIs of extensions that are present or contributed to this Message.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "messageId": {
-          "default": "",
-          "description": "The unique identifier (e.g. UUID) of the message. This is required and\n created by the message creator.",
-          "type": "string"
-        },
-        "metadata": {
-          "$ref": "google.protobuf.Struct.jsonschema.json",
-          "description": "Any optional metadata to provide along with the message."
-        },
-        "parts": {
-          "description": "Parts is the container of the message content.",
-          "items": {
-            "$ref": "a2a.v1.Part.jsonschema.json"
-          },
-          "type": "array"
-        },
-        "referenceTaskIds": {
-          "description": "A list of task IDs that this message references for additional context.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "role": {
-          "anyOf": [
-            {
-              "pattern": "^ROLE_UNSPECIFIED$",
-              "type": "string"
-            },
-            {
-              "enum": [
-                "ROLE_USER",
-                "ROLE_AGENT"
-              ],
-              "type": "string"
-            },
-            {
-              "maximum": 2147483647,
-              "minimum": -2147483648,
-              "type": "integer"
-            }
-          ],
-          "default": 0,
-          "description": "Identifies the sender of the message.",
-          "title": "Role"
-        },
-        "taskId": {
-          "default": "",
-          "description": "The task id of the message. This is optional and if set, the message\n will be associated with the given task.",
-          "type": "string"
-        }
-      },
-      "title": "Message",
-      "type": "object"
-    },
-    "Mutual Tls Security Scheme": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "MutualTlsSecurityScheme": {
       "additionalProperties": false,
       "description": "Defines a security scheme using mTLS authentication.",
       "properties": {
@@ -1302,14 +636,13 @@
       "title": "Mutual Tls Security Scheme",
       "type": "object"
     },
-    "O Auth2 Security Scheme": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "OAuth2SecurityScheme": {
       "additionalProperties": false,
       "description": "Defines a security scheme using OAuth 2.0.",
       "patternProperties": {
         "^(oauth2_metadata_url)$": {
           "default": "",
-          "description": "URL to the oauth2 authorization server metadata\n RFC8414 (https://datatracker.ietf.org/doc/html/rfc8414). TLS is required.",
+          "description": "URL to the OAuth2 authorization server metadata [RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414).\n TLS is required.",
           "type": "string"
         }
       },
@@ -1320,67 +653,67 @@
           "type": "string"
         },
         "flows": {
-          "$ref": "a2a.v1.OAuthFlows.jsonschema.json",
+          "$ref": "#/$defs/OAuthFlows",
           "description": "An object containing configuration information for the supported OAuth 2.0 flows."
         },
         "oauth2MetadataUrl": {
           "default": "",
-          "description": "URL to the oauth2 authorization server metadata\n RFC8414 (https://datatracker.ietf.org/doc/html/rfc8414). TLS is required.",
+          "description": "URL to the OAuth2 authorization server metadata [RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414).\n TLS is required.",
           "type": "string"
         }
       },
       "title": "O Auth2 Security Scheme",
       "type": "object"
     },
-    "O Auth Flows": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "OAuthFlows": {
       "additionalProperties": false,
       "description": "Defines the configuration for the supported OAuth 2.0 flows.",
       "patternProperties": {
         "^(authorization_code)$": {
-          "$ref": "a2a.v1.AuthorizationCodeOAuthFlow.jsonschema.json",
+          "$ref": "#/$defs/AuthorizationCodeOAuthFlow",
           "description": "Configuration for the OAuth Authorization Code flow."
         },
         "^(client_credentials)$": {
-          "$ref": "a2a.v1.ClientCredentialsOAuthFlow.jsonschema.json",
+          "$ref": "#/$defs/ClientCredentialsOAuthFlow",
           "description": "Configuration for the OAuth Client Credentials flow."
         },
         "^(device_code)$": {
-          "$ref": "a2a.v1.DeviceCodeOAuthFlow.jsonschema.json",
+          "$ref": "#/$defs/DeviceCodeOAuthFlow",
           "description": "Configuration for the OAuth Device Code flow."
         }
       },
       "properties": {
         "authorizationCode": {
-          "$ref": "a2a.v1.AuthorizationCodeOAuthFlow.jsonschema.json",
+          "$ref": "#/$defs/AuthorizationCodeOAuthFlow",
           "description": "Configuration for the OAuth Authorization Code flow."
         },
         "clientCredentials": {
-          "$ref": "a2a.v1.ClientCredentialsOAuthFlow.jsonschema.json",
+          "$ref": "#/$defs/ClientCredentialsOAuthFlow",
           "description": "Configuration for the OAuth Client Credentials flow."
         },
         "deviceCode": {
-          "$ref": "a2a.v1.DeviceCodeOAuthFlow.jsonschema.json",
+          "$ref": "#/$defs/DeviceCodeOAuthFlow",
           "description": "Configuration for the OAuth Device Code flow."
         },
         "implicit": {
-          "$ref": "a2a.v1.ImplicitOAuthFlow.jsonschema.json"
+          "$ref": "#/$defs/ImplicitOAuthFlow",
+          "description": "Deprecated: Use Authorization Code + PKCE instead."
         },
         "password": {
-          "$ref": "a2a.v1.PasswordOAuthFlow.jsonschema.json"
+          "$ref": "#/$defs/PasswordOAuthFlow",
+          "description": "Deprecated: Use Authorization Code + PKCE or Device Code."
         }
       },
       "title": "O Auth Flows",
       "type": "object"
     },
-    "Open Id Connect Security Scheme": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "OpenIdConnectSecurityScheme": {
       "additionalProperties": false,
       "description": "Defines a security scheme using OpenID Connect.",
       "patternProperties": {
         "^(open_id_connect_url)$": {
           "default": "",
-          "description": "The OpenID Connect Discovery URL for the OIDC provider's metadata.\n See: https://openid.net/specs/openid-connect-discovery-1_0.html",
+          "description": "The [OpenID Connect Discovery URL](https://openid.net/specs/openid-connect-discovery-1_0.html) for the OIDC provider's metadata.",
           "type": "string"
         }
       },
@@ -1392,64 +725,16 @@
         },
         "openIdConnectUrl": {
           "default": "",
-          "description": "The OpenID Connect Discovery URL for the OIDC provider's metadata.\n See: https://openid.net/specs/openid-connect-discovery-1_0.html",
+          "description": "The [OpenID Connect Discovery URL](https://openid.net/specs/openid-connect-discovery-1_0.html) for the OIDC provider's metadata.",
           "type": "string"
         }
       },
       "title": "Open Id Connect Security Scheme",
       "type": "object"
     },
-    "Part": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "PasswordOAuthFlow": {
       "additionalProperties": false,
-      "description": "Part represents a container for a section of communication content.\n Parts can be purely textual, some sort of file (image, video, etc) or\n a structured data blob (i.e. JSON).",
-      "patternProperties": {
-        "^(media_type)$": {
-          "default": "",
-          "description": "The media type (MIME type) of the part content (e.g., \"text/plain\", \"application/json\", \"image/png\").\n This field is available for all part types.",
-          "type": "string"
-        }
-      },
-      "properties": {
-        "data": {
-          "$ref": "google.protobuf.Value.jsonschema.json",
-          "description": "Arbitrary structured data as a JSON value (object, array, string, number, boolean, or null)."
-        },
-        "filename": {
-          "default": "",
-          "description": "An optional name for the file (e.g., \"document.pdf\").",
-          "type": "string"
-        },
-        "mediaType": {
-          "default": "",
-          "description": "The media type (MIME type) of the part content (e.g., \"text/plain\", \"application/json\", \"image/png\").\n This field is available for all part types.",
-          "type": "string"
-        },
-        "metadata": {
-          "$ref": "google.protobuf.Struct.jsonschema.json",
-          "description": "Optional metadata associated with this part."
-        },
-        "raw": {
-          "description": "The raw byte content of a file. In JSON serialization, this is encoded as a base64 string.",
-          "pattern": "^[A-Za-z0-9+/]*={0,2}$",
-          "type": "string"
-        },
-        "text": {
-          "description": "The string content of the text part.",
-          "type": "string"
-        },
-        "url": {
-          "description": "A URL pointing to the file's content.",
-          "type": "string"
-        }
-      },
-      "title": "Part",
-      "type": "object"
-    },
-    "PasswordO Auth Flow": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "DEPRECATED",
+      "description": "Deprecated: Use Authorization Code + PKCE or Device Code.",
       "patternProperties": {
         "^(refresh_url)$": {
           "default": "",
@@ -1487,42 +772,15 @@
       "title": "PasswordO Auth Flow",
       "type": "object"
     },
-    "Push Notification Config": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "SecurityRequirement": {
       "additionalProperties": false,
-      "description": "Configuration for setting up push notifications for task updates.",
-      "properties": {
-        "authentication": {
-          "$ref": "a2a.v1.AuthenticationInfo.jsonschema.json",
-          "description": "Authentication information required to send the notification"
-        },
-        "id": {
-          "default": "",
-          "description": "A unique identifier (e.g. UUID) for this push notification.",
-          "type": "string"
-        },
-        "token": {
-          "default": "",
-          "description": "Token unique for this task/session",
-          "type": "string"
-        },
-        "url": {
-          "default": "",
-          "description": "Url to send the notification too",
-          "type": "string"
-        }
-      },
-      "title": "Push Notification Config",
-      "type": "object"
-    },
-    "Security Requirement": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
+      "description": "Defines the security requirements for an agent.",
       "properties": {
         "schemes": {
           "additionalProperties": {
-            "$ref": "a2a.v1.StringList.jsonschema.json"
+            "$ref": "#/$defs/StringList"
           },
+          "description": "A map of security schemes to the required scopes.",
           "propertyNames": {
             "type": "string"
           },
@@ -1532,68 +790,384 @@
       "title": "Security Requirement",
       "type": "object"
     },
-    "Security Scheme": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "SecurityScheme": {
       "additionalProperties": false,
       "description": "Defines a security scheme that can be used to secure an agent's endpoints.\n This is a discriminated union type based on the OpenAPI 3.2 Security Scheme Object.\n See: https://spec.openapis.org/oas/v3.2.0.html#security-scheme-object",
       "patternProperties": {
         "^(api_key_security_scheme)$": {
-          "$ref": "a2a.v1.APIKeySecurityScheme.jsonschema.json",
+          "$ref": "#/$defs/APIKeySecurityScheme",
           "description": "API key-based authentication."
         },
         "^(http_auth_security_scheme)$": {
-          "$ref": "a2a.v1.HTTPAuthSecurityScheme.jsonschema.json",
+          "$ref": "#/$defs/HTTPAuthSecurityScheme",
           "description": "HTTP authentication (Basic, Bearer, etc.)."
         },
         "^(mtls_security_scheme)$": {
-          "$ref": "a2a.v1.MutualTlsSecurityScheme.jsonschema.json",
+          "$ref": "#/$defs/MutualTlsSecurityScheme",
           "description": "Mutual TLS authentication."
         },
         "^(oauth2_security_scheme)$": {
-          "$ref": "a2a.v1.OAuth2SecurityScheme.jsonschema.json",
+          "$ref": "#/$defs/OAuth2SecurityScheme",
           "description": "OAuth 2.0 authentication."
         },
         "^(open_id_connect_security_scheme)$": {
-          "$ref": "a2a.v1.OpenIdConnectSecurityScheme.jsonschema.json",
+          "$ref": "#/$defs/OpenIdConnectSecurityScheme",
           "description": "OpenID Connect authentication."
         }
       },
       "properties": {
         "apiKeySecurityScheme": {
-          "$ref": "a2a.v1.APIKeySecurityScheme.jsonschema.json",
+          "$ref": "#/$defs/APIKeySecurityScheme",
           "description": "API key-based authentication."
         },
         "httpAuthSecurityScheme": {
-          "$ref": "a2a.v1.HTTPAuthSecurityScheme.jsonschema.json",
+          "$ref": "#/$defs/HTTPAuthSecurityScheme",
           "description": "HTTP authentication (Basic, Bearer, etc.)."
         },
         "mtlsSecurityScheme": {
-          "$ref": "a2a.v1.MutualTlsSecurityScheme.jsonschema.json",
+          "$ref": "#/$defs/MutualTlsSecurityScheme",
           "description": "Mutual TLS authentication."
         },
         "oauth2SecurityScheme": {
-          "$ref": "a2a.v1.OAuth2SecurityScheme.jsonschema.json",
+          "$ref": "#/$defs/OAuth2SecurityScheme",
           "description": "OAuth 2.0 authentication."
         },
         "openIdConnectSecurityScheme": {
-          "$ref": "a2a.v1.OpenIdConnectSecurityScheme.jsonschema.json",
+          "$ref": "#/$defs/OpenIdConnectSecurityScheme",
           "description": "OpenID Connect authentication."
         }
       },
       "title": "Security Scheme",
       "type": "object"
     },
-    "Send Message Configuration": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "StringList": {
       "additionalProperties": false,
-      "description": "Configuration of a send message request.",
-      "patternProperties": {
-        "^(accepted_output_modes)$": {
-          "description": "A list of media types the client is prepared to accept for response parts. Agents SHOULD use this to tailor their output.",
+      "description": "A list of strings.",
+      "properties": {
+        "list": {
+          "description": "The individual string values.",
           "items": {
             "type": "string"
           },
           "type": "array"
+        }
+      },
+      "title": "String List",
+      "type": "object"
+    },
+    "Timestamp": {
+      "format": "date-time",
+      "title": "Timestamp",
+      "type": "string"
+    },
+    "Value": {
+      "title": "Value"
+    },
+    "Artifact": {
+      "additionalProperties": false,
+      "description": "Artifacts represent task outputs.",
+      "patternProperties": {
+        "^(artifact_id)$": {
+          "default": "",
+          "description": "Unique identifier (e.g. UUID) for the artifact. It must be unique within a\n task, and identifies the artifact for updates regardless of who wrote it.",
+          "type": "string"
+        },
+        "^(end_generation)$": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "Optional. The task `generation` of the latest update to this artifact. Set\n together with `start_generation` when the artifact is created (the two are\n equal for an artifact written in a single update), then advanced to the\n `generation` of each later `TaskArtifactUpdateEvent` for this artifact. The\n update with `last_chunk` set to true fixes its final value."
+        },
+        "^(start_generation)$": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "Optional. The task `generation` at which this artifact first appeared."
+        },
+        "^(updated_at)$": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ISO 8601 Timestamp when this artifact was last created or updated; the server\n MUST set it, to the time of the latest chunk or revision (including for\n client-written artifacts). Because the whole `Artifact` travels in a\n `TaskArtifactUpdateEvent`, this is also that event's time, which is why the\n event carries no `timestamp` of its own. Informational: it is not an ordering\n key \u2014 `generation` orders artifacts. Example: \"2023-10-27T10:00:00Z\""
+        }
+      },
+      "properties": {
+        "artifactId": {
+          "default": "",
+          "description": "Unique identifier (e.g. UUID) for the artifact. It must be unique within a\n task, and identifies the artifact for updates regardless of who wrote it.",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "description": "Optional. A human readable description of the artifact.",
+          "type": "string"
+        },
+        "endGeneration": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "Optional. The task `generation` of the latest update to this artifact. Set\n together with `start_generation` when the artifact is created (the two are\n equal for an artifact written in a single update), then advanced to the\n `generation` of each later `TaskArtifactUpdateEvent` for this artifact. The\n update with `last_chunk` set to true fixes its final value."
+        },
+        "extensions": {
+          "description": "The URIs of extensions that are present or contributed to this Artifact.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "metadata": {
+          "$ref": "#/$defs/Struct",
+          "description": "Optional. Metadata included with the artifact."
+        },
+        "name": {
+          "default": "",
+          "description": "A human readable name for the artifact.",
+          "type": "string"
+        },
+        "parts": {
+          "description": "The content of the artifact. Must contain at least one part.",
+          "items": {
+            "$ref": "#/$defs/Part"
+          },
+          "type": "array"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "pattern": "^ROLE_UNSPECIFIED$",
+              "type": "string"
+            },
+            {
+              "enum": [
+                "ROLE_USER",
+                "ROLE_AGENT"
+              ],
+              "type": "string"
+            },
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            }
+          ],
+          "default": 0,
+          "description": "Optional. Records who originally created this artifact, rather than acting\n as part of its identity. Servers populate it on stored and emitted\n `Artifact`s: `ROLE_USER` for client-written artifacts and `ROLE_AGENT` for\n agent outputs. Consumers treat `ROLE_UNSPECIFIED` as `ROLE_AGENT` for\n compatibility with artifacts written before 1.1.",
+          "title": "Role"
+        },
+        "startGeneration": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "Optional. The task `generation` at which this artifact first appeared."
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ISO 8601 Timestamp when this artifact was last created or updated; the server\n MUST set it, to the time of the latest chunk or revision (including for\n client-written artifacts). Because the whole `Artifact` travels in a\n `TaskArtifactUpdateEvent`, this is also that event's time, which is why the\n event carries no `timestamp` of its own. Informational: it is not an ordering\n key \u2014 `generation` orders artifacts. Example: \"2023-10-27T10:00:00Z\""
+        }
+      },
+      "title": "Artifact",
+      "type": "object"
+    },
+    "Part": {
+      "additionalProperties": false,
+      "description": "`Part` represents a container for a section of communication content.\n Parts can be purely textual, some sort of file (image, video, etc) or\n a structured data blob (i.e. JSON).",
+      "patternProperties": {
+        "^(media_type)$": {
+          "default": "",
+          "description": "The `media_type` (MIME type) of the part content (e.g., \"text/plain\", \"application/json\", \"image/png\").\n This field is available for all part types.",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/Value",
+          "description": "Arbitrary structured `data` as a JSON value (object, array, string, number, boolean, or null)."
+        },
+        "filename": {
+          "default": "",
+          "description": "An optional `filename` for the file (e.g., \"document.pdf\").",
+          "type": "string"
+        },
+        "mediaType": {
+          "default": "",
+          "description": "The `media_type` (MIME type) of the part content (e.g., \"text/plain\", \"application/json\", \"image/png\").\n This field is available for all part types.",
+          "type": "string"
+        },
+        "metadata": {
+          "$ref": "#/$defs/Struct",
+          "description": "Optional. metadata associated with this part."
+        },
+        "raw": {
+          "description": "The `raw` byte content of a file. In JSON serialization, this is encoded as a base64 string.",
+          "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+          "type": "string"
+        },
+        "text": {
+          "description": "The string content of the `text` part.",
+          "type": "string"
+        },
+        "url": {
+          "description": "A `url` pointing to the file's content.",
+          "type": "string"
+        }
+      },
+      "title": "Part",
+      "type": "object"
+    },
+    "AuthenticationInfo": {
+      "additionalProperties": false,
+      "description": "Defines authentication details, used for push notifications.",
+      "properties": {
+        "credentials": {
+          "default": "",
+          "description": "Push Notification credentials. Format depends on the scheme (e.g., token for Bearer).",
+          "type": "string"
+        },
+        "scheme": {
+          "default": "",
+          "description": "HTTP Authentication Scheme from the [IANA registry](https://www.iana.org/assignments/http-authschemes/).\n Examples: `Bearer`, `Basic`, `Digest`.\n Scheme names are case-insensitive per [RFC 9110 Section 11.1](https://www.rfc-editor.org/rfc/rfc9110#section-11.1).",
+          "type": "string"
+        }
+      },
+      "title": "Authentication Info",
+      "type": "object"
+    },
+    "CancelTaskRequest": {
+      "additionalProperties": false,
+      "description": "Represents a request for the `CancelTask` method.",
+      "properties": {
+        "id": {
+          "default": "",
+          "description": "The resource ID of the task to cancel.",
+          "type": "string"
+        },
+        "metadata": {
+          "$ref": "#/$defs/Struct",
+          "description": "A flexible key-value map for passing additional context or parameters."
+        },
+        "tenant": {
+          "default": "",
+          "description": "Optional. Opaque routing identifier. Must match the `tenant` value from\n the selected `AgentInterface` in the Agent Card when that field is set.",
+          "type": "string"
+        }
+      },
+      "title": "Cancel Task Request",
+      "type": "object"
+    },
+    "DeleteTaskPushNotificationConfigRequest": {
+      "additionalProperties": false,
+      "description": "Represents a request for the `DeleteTaskPushNotificationConfig` method.",
+      "patternProperties": {
+        "^(task_id)$": {
+          "default": "",
+          "description": "The parent task resource ID.",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "id": {
+          "default": "",
+          "description": "The resource ID of the configuration to delete.",
+          "type": "string"
+        },
+        "taskId": {
+          "default": "",
+          "description": "The parent task resource ID.",
+          "type": "string"
+        },
+        "tenant": {
+          "default": "",
+          "description": "Optional. Opaque routing identifier. Must match the `tenant` value from\n the selected `AgentInterface` in the Agent Card when that field is set.",
+          "type": "string"
+        }
+      },
+      "title": "Delete Task Push Notification Config Request",
+      "type": "object"
+    },
+    "GetExtendedAgentCardRequest": {
+      "additionalProperties": false,
+      "description": "Represents a request for the `GetExtendedAgentCard` method.",
+      "properties": {
+        "tenant": {
+          "default": "",
+          "description": "Optional. Opaque routing identifier. Must match the `tenant` value from\n the selected `AgentInterface` in the Agent Card when that field is set.",
+          "type": "string"
+        }
+      },
+      "title": "Get Extended Agent Card Request",
+      "type": "object"
+    },
+    "GetTaskPushNotificationConfigRequest": {
+      "additionalProperties": false,
+      "description": "Represents a request for the `GetTaskPushNotificationConfig` method.",
+      "patternProperties": {
+        "^(task_id)$": {
+          "default": "",
+          "description": "The parent task resource ID.",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "id": {
+          "default": "",
+          "description": "The resource ID of the configuration to retrieve.",
+          "type": "string"
+        },
+        "taskId": {
+          "default": "",
+          "description": "The parent task resource ID.",
+          "type": "string"
+        },
+        "tenant": {
+          "default": "",
+          "description": "Optional. Opaque routing identifier. Must match the `tenant` value from\n the selected `AgentInterface` in the Agent Card when that field is set.",
+          "type": "string"
+        }
+      },
+      "title": "Get Task Push Notification Config Request",
+      "type": "object"
+    },
+    "GetTaskRequest": {
+      "additionalProperties": false,
+      "description": "Represents a request for the `GetTask` method.",
+      "patternProperties": {
+        "^(current_generation)$": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "description": "Optional. If set, the server SHOULD NOT return until the task's generation\n is strictly greater than this value, enabling efficient long-polling.\n The server MAY return earlier (e.g. on timeout) with the current task state.\n If the task's current generation already exceeds this value the server\n MUST return immediately."
         },
         "^(history_length)$": {
           "anyOf": [
@@ -1607,25 +1181,21 @@
               "type": "string"
             }
           ],
-          "description": "The maximum number of most recent messages from the task's history to retrieve in\n the response. An unset value means the client does not impose any limit. A\n value of zero is a request to not include any messages. The server MUST NOT\n return more messages than the provided value, but MAY apply a lower limit."
-        },
-        "^(push_notification_config)$": {
-          "$ref": "a2a.v1.PushNotificationConfig.jsonschema.json",
-          "description": "Configuration for the agent to send push notifications for task updates."
+          "description": "Deprecated: set `view` instead. The maximum number of most recent\n messages from the task's history to retrieve. An unset value means the\n client does not impose any limit. A value of zero is a request to not\n include any messages. The server MUST NOT return more messages than the\n provided value, but MAY apply a lower limit. Removed in 2.0. See ADR-002."
         }
       },
       "properties": {
-        "acceptedOutputModes": {
-          "description": "A list of media types the client is prepared to accept for response parts. Agents SHOULD use this to tailor their output.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "blocking": {
-          "default": false,
-          "description": "If true, the operation waits until the task reaches a terminal or interrupted state before returning. Default is false.",
-          "type": "boolean"
+        "currentGeneration": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "description": "Optional. If set, the server SHOULD NOT return until the task's generation\n is strictly greater than this value, enabling efficient long-polling.\n The server MAY return earlier (e.g. on timeout) with the current task state.\n If the task's current generation already exceeds this value the server\n MUST return immediately."
         },
         "historyLength": {
           "anyOf": [
@@ -1639,152 +1209,584 @@
               "type": "string"
             }
           ],
-          "description": "The maximum number of most recent messages from the task's history to retrieve in\n the response. An unset value means the client does not impose any limit. A\n value of zero is a request to not include any messages. The server MUST NOT\n return more messages than the provided value, but MAY apply a lower limit."
+          "description": "Deprecated: set `view` instead. The maximum number of most recent\n messages from the task's history to retrieve. An unset value means the\n client does not impose any limit. A value of zero is a request to not\n include any messages. The server MUST NOT return more messages than the\n provided value, but MAY apply a lower limit. Removed in 2.0. See ADR-002."
         },
-        "pushNotificationConfig": {
-          "$ref": "a2a.v1.PushNotificationConfig.jsonschema.json",
-          "description": "Configuration for the agent to send push notifications for task updates."
-        }
-      },
-      "title": "Send Message Configuration",
-      "type": "object"
-    },
-    "Send Message Request": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "/////////// Request Messages ///////////\n Represents a request for the `SendMessage` method.",
-      "properties": {
-        "configuration": {
-          "$ref": "a2a.v1.SendMessageConfiguration.jsonschema.json",
-          "description": "Configuration for the send request."
-        },
-        "message": {
-          "$ref": "a2a.v1.Message.jsonschema.json",
-          "description": "The message to send to the agent."
-        },
-        "metadata": {
-          "$ref": "google.protobuf.Struct.jsonschema.json",
-          "description": "A flexible key-value map for passing additional context or parameters."
+        "id": {
+          "default": "",
+          "description": "The resource ID of the task to retrieve.",
+          "type": "string"
         },
         "tenant": {
           "default": "",
-          "description": "Optional tenant, provided as a path parameter.",
+          "description": "Optional. Opaque routing identifier. Must match the `tenant` value from\n the selected `AgentInterface` in the Agent Card when that field is set.",
+          "type": "string"
+        },
+        "view": {
+          "anyOf": [
+            {
+              "pattern": "^TASK_VIEW_UNSPECIFIED$",
+              "type": "string"
+            },
+            {
+              "enum": [
+                "TASK_VIEW_FULL",
+                "TASK_VIEW_SUMMARY"
+              ],
+              "type": "string"
+            },
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            }
+          ],
+          "default": 0,
+          "description": "Optional. Controls which task fields to return. Defaults to `TASK_VIEW_FULL`.",
+          "title": "Task View"
+        }
+      },
+      "title": "Get Task Request",
+      "type": "object"
+    },
+    "ListTaskPushNotificationConfigsRequest": {
+      "additionalProperties": false,
+      "description": "Represents a request for the `ListTaskPushNotificationConfigs` method.",
+      "patternProperties": {
+        "^(page_size)$": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "The maximum number of configurations to return."
+        },
+        "^(page_token)$": {
+          "default": "",
+          "description": "A page token received from a previous `ListTaskPushNotificationConfigsRequest` call.",
+          "type": "string"
+        },
+        "^(task_id)$": {
+          "default": "",
+          "description": "The parent task resource ID.",
           "type": "string"
         }
       },
-      "title": "Send Message Request",
-      "type": "object"
-    },
-    "Send Message Response": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "////// Response Messages ///////////",
       "properties": {
-        "message": {
-          "$ref": "a2a.v1.Message.jsonschema.json"
+        "pageSize": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "The maximum number of configurations to return."
         },
-        "task": {
-          "$ref": "a2a.v1.Task.jsonschema.json"
+        "pageToken": {
+          "default": "",
+          "description": "A page token received from a previous `ListTaskPushNotificationConfigsRequest` call.",
+          "type": "string"
+        },
+        "taskId": {
+          "default": "",
+          "description": "The parent task resource ID.",
+          "type": "string"
+        },
+        "tenant": {
+          "default": "",
+          "description": "Optional. Opaque routing identifier. Must match the `tenant` value from\n the selected `AgentInterface` in the Agent Card when that field is set.",
+          "type": "string"
         }
       },
-      "title": "Send Message Response",
+      "title": "List Task Push Notification Configs Request",
       "type": "object"
     },
-    "Stream Response": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "ListTaskPushNotificationConfigsResponse": {
       "additionalProperties": false,
-      "description": "A wrapper object used in streaming operations to encapsulate different types of response data.",
+      "description": "Represents a successful response for the `ListTaskPushNotificationConfigs`\n method.",
       "patternProperties": {
-        "^(artifact_update)$": {
-          "$ref": "a2a.v1.TaskArtifactUpdateEvent.jsonschema.json",
-          "description": "An event indicating a task artifact update."
-        },
-        "^(status_update)$": {
-          "$ref": "a2a.v1.TaskStatusUpdateEvent.jsonschema.json",
-          "description": "An event indicating a task status update."
+        "^(next_page_token)$": {
+          "default": "",
+          "description": "A token to retrieve the next page of results, or empty if there are no more results in the list.",
+          "type": "string"
         }
       },
       "properties": {
-        "artifactUpdate": {
-          "$ref": "a2a.v1.TaskArtifactUpdateEvent.jsonschema.json",
-          "description": "An event indicating a task artifact update."
+        "configs": {
+          "description": "The list of push notification configurations.",
+          "items": {
+            "$ref": "#/$defs/TaskPushNotificationConfig"
+          },
+          "type": "array"
         },
-        "message": {
-          "$ref": "a2a.v1.Message.jsonschema.json",
-          "description": "A Message object containing a message from the agent."
-        },
-        "statusUpdate": {
-          "$ref": "a2a.v1.TaskStatusUpdateEvent.jsonschema.json",
-          "description": "An event indicating a task status update."
-        },
-        "task": {
-          "$ref": "a2a.v1.Task.jsonschema.json",
-          "description": "A Task object containing the current state of the task."
+        "nextPageToken": {
+          "default": "",
+          "description": "A token to retrieve the next page of results, or empty if there are no more results in the list.",
+          "type": "string"
         }
       },
-      "title": "Stream Response",
+      "title": "List Task Push Notification Configs Response",
       "type": "object"
     },
-    "String List": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "TaskPushNotificationConfig": {
       "additionalProperties": false,
+      "description": "A container associating a push notification configuration with a specific task.",
+      "patternProperties": {
+        "^(protocol_version)$": {
+          "default": "",
+          "description": "Optional. The A2A protocol version to use when delivering the notification.\n Defaults to the version of the request that created the configuration,\n or \"1.0\" if unset.",
+          "type": "string"
+        },
+        "^(task_id)$": {
+          "default": "",
+          "description": "The ID of the task this configuration is associated with.",
+          "type": "string"
+        }
+      },
       "properties": {
-        "list": {
+        "authentication": {
+          "$ref": "#/$defs/AuthenticationInfo",
+          "description": "Authentication information required to send the notification."
+        },
+        "id": {
+          "default": "",
+          "description": "The push notification configuration details.\n A unique identifier (e.g. UUID) for this push notification configuration.",
+          "type": "string"
+        },
+        "protocolVersion": {
+          "default": "",
+          "description": "Optional. The A2A protocol version to use when delivering the notification.\n Defaults to the version of the request that created the configuration,\n or \"1.0\" if unset.",
+          "type": "string"
+        },
+        "taskId": {
+          "default": "",
+          "description": "The ID of the task this configuration is associated with.",
+          "type": "string"
+        },
+        "tenant": {
+          "default": "",
+          "description": "Optional. Opaque routing identifier. Must match the `tenant` value from\n the selected `AgentInterface` in the Agent Card when that field is set.",
+          "type": "string"
+        },
+        "token": {
+          "default": "",
+          "description": "A token unique for this task or session.",
+          "type": "string"
+        },
+        "url": {
+          "default": "",
+          "description": "The URL where the notification should be sent.",
+          "type": "string"
+        }
+      },
+      "title": "Task Push Notification Config",
+      "type": "object"
+    },
+    "ListTasksRequest": {
+      "additionalProperties": false,
+      "description": "Parameters for listing tasks with optional filtering criteria.",
+      "patternProperties": {
+        "^(context_id)$": {
+          "default": "",
+          "description": "Filter tasks by context ID to get tasks from a specific conversation or session.",
+          "type": "string"
+        },
+        "^(history_length)$": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "description": "Deprecated: set `view` instead. The maximum number of messages to\n include in each task's history. Removed in 2.0. See ADR-002."
+        },
+        "^(include_artifacts)$": {
+          "description": "Deprecated: use `view` instead. Whether to include artifacts in the returned tasks.\n Defaults to false to reduce payload size. Ignored when `view` is set.",
+          "type": "boolean"
+        },
+        "^(page_size)$": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "description": "The maximum number of tasks to return. The service may return fewer than this value.\n If unspecified, at most 50 tasks will be returned.\n The minimum value is 1.\n The maximum value is 100."
+        },
+        "^(page_token)$": {
+          "default": "",
+          "description": "A page token, received from a previous `ListTasks` call.\n `ListTasksResponse.next_page_token`.\n Provide this to retrieve the subsequent page.",
+          "type": "string"
+        },
+        "^(status_timestamp_after)$": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Deprecated: this filters on `TaskStatus.timestamp`, which is itself\n deprecated. Servers continue to honour it throughout the v1.x line; both are\n removed in 2.0.\n Filter tasks which have a status updated after the provided timestamp in ISO 8601 format (e.g., \"2023-10-27T10:00:00Z\").\n Only tasks with a status timestamp time greater than or equal to this value will be returned."
+        }
+      },
+      "properties": {
+        "contextId": {
+          "default": "",
+          "description": "Filter tasks by context ID to get tasks from a specific conversation or session.",
+          "type": "string"
+        },
+        "historyLength": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "description": "Deprecated: set `view` instead. The maximum number of messages to\n include in each task's history. Removed in 2.0. See ADR-002."
+        },
+        "includeArtifacts": {
+          "description": "Deprecated: use `view` instead. Whether to include artifacts in the returned tasks.\n Defaults to false to reduce payload size. Ignored when `view` is set.",
+          "type": "boolean"
+        },
+        "pageSize": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "description": "The maximum number of tasks to return. The service may return fewer than this value.\n If unspecified, at most 50 tasks will be returned.\n The minimum value is 1.\n The maximum value is 100."
+        },
+        "pageToken": {
+          "default": "",
+          "description": "A page token, received from a previous `ListTasks` call.\n `ListTasksResponse.next_page_token`.\n Provide this to retrieve the subsequent page.",
+          "type": "string"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "pattern": "^TASK_STATE_UNSPECIFIED$",
+              "type": "string"
+            },
+            {
+              "enum": [
+                "TASK_STATE_SUBMITTED",
+                "TASK_STATE_WORKING",
+                "TASK_STATE_COMPLETED",
+                "TASK_STATE_FAILED",
+                "TASK_STATE_CANCELED",
+                "TASK_STATE_INPUT_REQUIRED",
+                "TASK_STATE_REJECTED",
+                "TASK_STATE_AUTH_REQUIRED"
+              ],
+              "type": "string"
+            },
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            }
+          ],
+          "default": 0,
+          "description": "Filter tasks by their current status state.",
+          "title": "Task State"
+        },
+        "statusTimestampAfter": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Deprecated: this filters on `TaskStatus.timestamp`, which is itself\n deprecated. Servers continue to honour it throughout the v1.x line; both are\n removed in 2.0.\n Filter tasks which have a status updated after the provided timestamp in ISO 8601 format (e.g., \"2023-10-27T10:00:00Z\").\n Only tasks with a status timestamp time greater than or equal to this value will be returned."
+        },
+        "tenant": {
+          "default": "",
+          "description": "Optional. Opaque routing identifier. Must match the `tenant` value from\n the selected `AgentInterface` in the Agent Card when that field is set.",
+          "type": "string"
+        },
+        "view": {
+          "anyOf": [
+            {
+              "pattern": "^TASK_VIEW_UNSPECIFIED$",
+              "type": "string"
+            },
+            {
+              "enum": [
+                "TASK_VIEW_FULL",
+                "TASK_VIEW_SUMMARY"
+              ],
+              "type": "string"
+            },
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            }
+          ],
+          "default": 0,
+          "description": "Optional. Controls which task fields to return. If unset, the server\n defaults to compatibility behavior where artifact and history inclusion\n are controlled by `include_artifacts` and `history_length` respectively,\n and `timeline` is not returned.",
+          "title": "Task View"
+        }
+      },
+      "title": "List Tasks Request",
+      "type": "object"
+    },
+    "ListTasksResponse": {
+      "additionalProperties": false,
+      "description": "Result object for `ListTasks` method containing an array of tasks and pagination information.",
+      "patternProperties": {
+        "^(next_page_token)$": {
+          "default": "",
+          "description": "A token to retrieve the next page of results, or empty if there are no more results in the list.",
+          "type": "string"
+        },
+        "^(page_size)$": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "The page size used for this response."
+        },
+        "^(total_size)$": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "Total number of tasks available (before pagination)."
+        }
+      },
+      "properties": {
+        "nextPageToken": {
+          "default": "",
+          "description": "A token to retrieve the next page of results, or empty if there are no more results in the list.",
+          "type": "string"
+        },
+        "pageSize": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "The page size used for this response."
+        },
+        "tasks": {
+          "description": "Array of tasks matching the specified criteria.",
+          "items": {
+            "$ref": "#/$defs/Task"
+          },
+          "type": "array"
+        },
+        "totalSize": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "Total number of tasks available (before pagination)."
+        }
+      },
+      "title": "List Tasks Response",
+      "type": "object"
+    },
+    "Message": {
+      "additionalProperties": false,
+      "description": "`Message` is one unit of communication between client and server. It can be\n associated with a context and/or a task. For server messages, `context_id` must\n be provided, and `task_id` only if a task was created. For client messages, both\n fields are optional, with the caveat that if both are provided, they have to\n match (the `context_id` has to be the one that is set on the task). If only\n `task_id` is provided, the server will infer `context_id` from it.",
+      "patternProperties": {
+        "^(context_id)$": {
+          "default": "",
+          "description": "Optional. The context id of the message. If set, the message will be associated with the given context.",
+          "type": "string"
+        },
+        "^(message_id)$": {
+          "default": "",
+          "description": "The unique identifier (e.g. UUID) of the message. This is created by the message creator.",
+          "type": "string"
+        },
+        "^(reference_task_ids)$": {
+          "description": "A list of task IDs that this message references for additional context.",
           "items": {
             "type": "string"
           },
           "type": "array"
+        },
+        "^(task_id)$": {
+          "default": "",
+          "description": "Optional. The task id of the message. If set, the message will be associated with the given task.",
+          "type": "string"
         }
       },
-      "title": "String List",
-      "type": "object"
-    },
-    "Subscribe To Task Request": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
       "properties": {
-        "id": {
+        "contextId": {
           "default": "",
-          "description": "The resource id of the task to subscribe to.",
+          "description": "Optional. The context id of the message. If set, the message will be associated with the given context.",
           "type": "string"
         },
-        "tenant": {
+        "extensions": {
+          "description": "The URIs of extensions that are present or contributed to this Message.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "messageId": {
           "default": "",
-          "description": "Optional tenant, provided as a path parameter.",
+          "description": "The unique identifier (e.g. UUID) of the message. This is created by the message creator.",
+          "type": "string"
+        },
+        "metadata": {
+          "$ref": "#/$defs/Struct",
+          "description": "Optional. Any metadata to provide along with the message."
+        },
+        "parts": {
+          "description": "Parts is the container of the message content.",
+          "items": {
+            "$ref": "#/$defs/Part"
+          },
+          "type": "array"
+        },
+        "referenceTaskIds": {
+          "description": "A list of task IDs that this message references for additional context.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "pattern": "^ROLE_UNSPECIFIED$",
+              "type": "string"
+            },
+            {
+              "enum": [
+                "ROLE_USER",
+                "ROLE_AGENT"
+              ],
+              "type": "string"
+            },
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            }
+          ],
+          "default": 0,
+          "description": "Identifies the sender of the message.",
+          "title": "Role"
+        },
+        "taskId": {
+          "default": "",
+          "description": "Optional. The task id of the message. If set, the message will be associated with the given task.",
           "type": "string"
         }
       },
-      "title": "Subscribe To Task Request",
+      "title": "Message",
       "type": "object"
     },
     "Task": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Task is the core unit of action for A2A. It has a current status\n and when results are created for the task they are stored in the\n artifact. If there are multiple turns for a task, these are stored in\n history.",
+      "description": "`Task` is the core unit of action for A2A. It has a current status\n and when results are created for the task they are stored in the\n artifact. If there are multiple turns for a task, these are stored in\n history.",
       "patternProperties": {
         "^(context_id)$": {
           "default": "",
-          "description": "Unique identifier (e.g. UUID) for the contextual collection of interactions\n (tasks and messages). Created by the A2A server.",
+          "description": "Unique identifier (e.g. UUID) for the contextual collection of interactions\n (tasks and messages).",
           "type": "string"
+        },
+        "^(created_at)$": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ISO 8601 Timestamp when this task was created. The server SHOULD set it when\n the task is created, and it never changes afterwards. Being immutable, it is\n the key `ListTasks` orders by: a task cannot move between pages while a client\n is paging through results. Example: \"2023-10-27T10:00:00Z\""
+        },
+        "^(updated_at)$": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ISO 8601 Timestamp when this task was last updated: the task's \"last activity\"\n time. The server MUST set it when the task is created and on every mutation\n that advances `generation`, whether that is a timeline entry or an artifact\n update, and MUST keep it non-decreasing. Informational \u2014 `generation`, not\n this value, orders events and guards concurrency.\n Example: \"2023-10-27T10:00:00Z\""
         }
       },
       "properties": {
         "artifacts": {
-          "description": "A set of output artifacts for a Task.",
+          "description": "A set of output artifacts for a `Task`.",
           "items": {
-            "$ref": "a2a.v1.Artifact.jsonschema.json"
+            "$ref": "#/$defs/Artifact"
           },
           "type": "array"
         },
         "contextId": {
           "default": "",
-          "description": "Unique identifier (e.g. UUID) for the contextual collection of interactions\n (tasks and messages). Created by the A2A server.",
+          "description": "Unique identifier (e.g. UUID) for the contextual collection of interactions\n (tasks and messages).",
           "type": "string"
         },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ISO 8601 Timestamp when this task was created. The server SHOULD set it when\n the task is created, and it never changes afterwards. Being immutable, it is\n the key `ListTasks` orders by: a task cannot move between pages while a client\n is paging through results. Example: \"2023-10-27T10:00:00Z\""
+        },
+        "generation": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "Sequentially increasing counter incremented by exactly 1 by the server on\n every state-changing mutation to this task, with each mutation mapping 1:1\n to one event. Mutations include: a status update recorded as a\n `TimelineEntry` (any `TaskStatusUpdateEvent`, including a progress message\n that does not change `TaskState`); and an `Artifact` addition or update.\n Starts at 1 when the task is created.\n May be used for event ordering, long-polling, and optimistic concurrency."
+        },
         "history": {
-          "description": "The history of interactions from a task.",
+          "description": "Deprecated: read the task `timeline` instead, which records the interaction\n (agent status entries and client messages) in generation order. Servers\n continue to populate `history` throughout the v1.x line for backward\n compatibility; it is removed in 2.0. See ADR-002.",
           "items": {
-            "$ref": "a2a.v1.Message.jsonschema.json"
+            "$ref": "#/$defs/Message"
           },
           "type": "array"
         },
@@ -1794,117 +1796,34 @@
           "type": "string"
         },
         "metadata": {
-          "$ref": "google.protobuf.Struct.jsonschema.json",
+          "$ref": "#/$defs/Struct",
           "description": "A key/value object to store custom metadata about a task."
         },
         "status": {
-          "$ref": "a2a.v1.TaskStatus.jsonschema.json",
-          "description": "The current status of a Task, including state and a message."
+          "$ref": "#/$defs/TaskStatus",
+          "description": "The current status of a `Task`, including `state` and a `message`."
+        },
+        "timeline": {
+          "description": "Optional. The coherent, generation-ordered record of the interaction: agent\n status entries and client messages. Each status entry corresponds to a\n `TaskStatusUpdateEvent` already delivered on the wire, so no new event type\n is required to stream it. See ADR-002.",
+          "items": {
+            "$ref": "#/$defs/TimelineEntry"
+          },
+          "type": "array"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ISO 8601 Timestamp when this task was last updated: the task's \"last activity\"\n time. The server MUST set it when the task is created and on every mutation\n that advances `generation`, whether that is a timeline entry or an artifact\n update, and MUST keep it non-decreasing. Informational \u2014 `generation`, not\n this value, orders events and guards concurrency.\n Example: \"2023-10-27T10:00:00Z\""
         }
       },
       "title": "Task",
       "type": "object"
     },
-    "Task Artifact Update Event": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "TaskArtifactUpdateEvent represents a task delta where an artifact has\n been generated.",
-      "patternProperties": {
-        "^(context_id)$": {
-          "default": "",
-          "description": "The id of the context that this task belongs to.",
-          "type": "string"
-        },
-        "^(last_chunk)$": {
-          "default": false,
-          "description": "If true, this is the final chunk of the artifact.",
-          "type": "boolean"
-        },
-        "^(task_id)$": {
-          "default": "",
-          "description": "The id of the task for this artifact.",
-          "type": "string"
-        }
-      },
-      "properties": {
-        "append": {
-          "default": false,
-          "description": "If true, the content of this artifact should be appended to a previously\n sent artifact with the same ID.",
-          "type": "boolean"
-        },
-        "artifact": {
-          "$ref": "a2a.v1.Artifact.jsonschema.json",
-          "description": "The artifact that was generated or updated."
-        },
-        "contextId": {
-          "default": "",
-          "description": "The id of the context that this task belongs to.",
-          "type": "string"
-        },
-        "lastChunk": {
-          "default": false,
-          "description": "If true, this is the final chunk of the artifact.",
-          "type": "boolean"
-        },
-        "metadata": {
-          "$ref": "google.protobuf.Struct.jsonschema.json",
-          "description": "Optional metadata associated with the artifact update."
-        },
-        "taskId": {
-          "default": "",
-          "description": "The id of the task for this artifact.",
-          "type": "string"
-        }
-      },
-      "title": "Task Artifact Update Event",
-      "type": "object"
-    },
-    "Task Push Notification Config": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "A container associating a push notification configuration with a specific\n task.",
-      "patternProperties": {
-        "^(push_notification_config)$": {
-          "$ref": "a2a.v1.PushNotificationConfig.jsonschema.json",
-          "description": "The push notification configuration details."
-        },
-        "^(task_id)$": {
-          "default": "",
-          "description": "The id of the task this config is associated with.",
-          "type": "string"
-        }
-      },
-      "properties": {
-        "id": {
-          "default": "",
-          "description": "The id of the config.",
-          "type": "string"
-        },
-        "pushNotificationConfig": {
-          "$ref": "a2a.v1.PushNotificationConfig.jsonschema.json",
-          "description": "The push notification configuration details."
-        },
-        "taskId": {
-          "default": "",
-          "description": "The id of the task this config is associated with.",
-          "type": "string"
-        },
-        "tenant": {
-          "default": "",
-          "description": "Optional tenant",
-          "type": "string"
-        }
-      },
-      "title": "Task Push Notification Config",
-      "type": "object"
-    },
-    "Task Status": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "TaskStatus": {
       "additionalProperties": false,
       "description": "A container for the status of a task",
       "properties": {
         "message": {
-          "$ref": "a2a.v1.Message.jsonschema.json",
+          "$ref": "#/$defs/Message",
           "description": "A message associated with the status."
         },
         "state": {
@@ -1937,66 +1856,573 @@
           "title": "Task State"
         },
         "timestamp": {
-          "$ref": "google.protobuf.Timestamp.jsonschema.json",
-          "description": "ISO 8601 Timestamp when the status was recorded.\n Example: \"2023-10-27T10:00:00Z\""
+          "$ref": "#/$defs/Timestamp",
+          "description": "Deprecated: read `TimelineEntry.timestamp` for a timeline entry's time,\n `TaskStatusUpdateEvent.timestamp` for a status event's time, or\n `Task.updated_at` for the task's last activity. Servers continue to populate\n this field throughout the v1.x line for backward compatibility; it is removed\n in 2.0.\n ISO 8601 Timestamp when the status was recorded. Example: \"2023-10-27T10:00:00Z\""
         }
       },
       "title": "Task Status",
       "type": "object"
     },
-    "Task Status Update Event": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "TimelineEntry": {
       "additionalProperties": false,
-      "description": "An event sent by the agent to notify the client of a change in a task's\n status.",
+      "description": "`TimelineEntry` is a single, generation-ordered entry in a task's timeline.\n The timeline is the coherent, replayable record of the interaction on the\n wire: agent status progression (each `TaskStatus` carrying the agent's\n `message` and state) interleaved with client messages, in the order they\n occurred. Agent status entries are delivered on the wire by the existing\n `TaskStatusUpdateEvent`, so the timeline needs no new event type. The `entry`\n is a `oneof` so additional entry kinds can be added later; clients MUST fail\n open and skip an entry whose `entry` kind they do not recognise (its\n `generation` is still accounted for). See ADR-002.",
+      "properties": {
+        "generation": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "The task's `generation` at the point this entry was appended. Entries are\n ordered by this value, establishing a total order independent of wall-clock\n time. These values are monotonic but NOT contiguous: other mutations\n (notably `Artifact` updates) also advance `generation`, so gaps between\n entries are expected, and artifacts are placed relative to entries via their\n `start_generation`/`end_generation` (see `Task.generation`)."
+        },
+        "message": {
+          "$ref": "#/$defs/Message",
+          "description": "A standalone message recorded in the timeline, used for client input\n (`ROLE_USER`). Agent messages are carried by `status` entries."
+        },
+        "status": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "An agent status recorded in the timeline: the state plus the agent's\n `message` at that point. Streamed via `TaskStatusUpdateEvent`."
+        },
+        "timestamp": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ISO 8601 Timestamp when this entry was recorded; the server MUST set it on\n every timeline entry it returns. It equals the `timestamp` on the event that\n delivered this entry, so a timeline assembled from the stream matches one read\n from a snapshot. Informational only: entries are ordered by `generation`,\n never by this value. Replaces the deprecated `TaskStatus.timestamp`.\n Example: \"2023-10-27T10:00:00Z\""
+        }
+      },
+      "title": "Timeline Entry",
+      "type": "object"
+    },
+    "SendMessageConfiguration": {
+      "additionalProperties": false,
+      "description": "Configuration of a send message request.",
+      "patternProperties": {
+        "^(accepted_output_modes)$": {
+          "description": "A list of media types the client is prepared to accept for response parts.\n Agents SHOULD use this to tailor their output.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "^(history_length)$": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "description": "Deprecated: set `task_view` instead. The maximum number of most recent\n messages from the task's history to retrieve in the response. An unset value\n means the client does not impose any limit. A value of zero is a request to\n not include any messages. The server MUST NOT return more messages than the\n provided value, but MAY apply a lower limit. Removed in 2.0. See ADR-002."
+        },
+        "^(if_generation_match)$": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "description": "Optional. If set, the server MUST reject the request with an appropriate\n error (HTTP 409 Conflict / gRPC ABORTED) if the task's\n current generation does not equal this value at the time the message is\n processed. Use this to implement optimistic concurrency control and\n prevent lost-update races when multiple clients interact with the same task."
+        },
+        "^(return_immediately)$": {
+          "default": false,
+          "description": "If `true`, the operation returns immediately after creating the task,\n even if processing is still in progress.\n If `false` (default), the operation MUST wait until the task reaches a\n terminal (`COMPLETED`, `FAILED`, `CANCELED`, `REJECTED`) or interrupted\n (`INPUT_REQUIRED`, `AUTH_REQUIRED`) state before returning.",
+          "type": "boolean"
+        },
+        "^(task_push_notification_config)$": {
+          "$ref": "#/$defs/TaskPushNotificationConfig",
+          "description": "Configuration for the agent to send push notifications for task updates.\n Task id should be empty when sending this configuration in a `SendMessage` request."
+        },
+        "^(task_view)$": {
+          "anyOf": [
+            {
+              "pattern": "^TASK_VIEW_UNSPECIFIED$",
+              "type": "string"
+            },
+            {
+              "enum": [
+                "TASK_VIEW_FULL",
+                "TASK_VIEW_SUMMARY"
+              ],
+              "type": "string"
+            },
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            }
+          ],
+          "default": 0,
+          "description": "Optional. Controls which fields to return when the response includes a\n `Task`. Defaults to `TASK_VIEW_FULL`.",
+          "title": "Task View"
+        }
+      },
+      "properties": {
+        "acceptedOutputModes": {
+          "description": "A list of media types the client is prepared to accept for response parts.\n Agents SHOULD use this to tailor their output.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "historyLength": {
+          "anyOf": [
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "description": "Deprecated: set `task_view` instead. The maximum number of most recent\n messages from the task's history to retrieve in the response. An unset value\n means the client does not impose any limit. A value of zero is a request to\n not include any messages. The server MUST NOT return more messages than the\n provided value, but MAY apply a lower limit. Removed in 2.0. See ADR-002."
+        },
+        "ifGenerationMatch": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "description": "Optional. If set, the server MUST reject the request with an appropriate\n error (HTTP 409 Conflict / gRPC ABORTED) if the task's\n current generation does not equal this value at the time the message is\n processed. Use this to implement optimistic concurrency control and\n prevent lost-update races when multiple clients interact with the same task."
+        },
+        "returnImmediately": {
+          "default": false,
+          "description": "If `true`, the operation returns immediately after creating the task,\n even if processing is still in progress.\n If `false` (default), the operation MUST wait until the task reaches a\n terminal (`COMPLETED`, `FAILED`, `CANCELED`, `REJECTED`) or interrupted\n (`INPUT_REQUIRED`, `AUTH_REQUIRED`) state before returning.",
+          "type": "boolean"
+        },
+        "taskPushNotificationConfig": {
+          "$ref": "#/$defs/TaskPushNotificationConfig",
+          "description": "Configuration for the agent to send push notifications for task updates.\n Task id should be empty when sending this configuration in a `SendMessage` request."
+        },
+        "taskView": {
+          "anyOf": [
+            {
+              "pattern": "^TASK_VIEW_UNSPECIFIED$",
+              "type": "string"
+            },
+            {
+              "enum": [
+                "TASK_VIEW_FULL",
+                "TASK_VIEW_SUMMARY"
+              ],
+              "type": "string"
+            },
+            {
+              "maximum": 2147483647,
+              "minimum": -2147483648,
+              "type": "integer"
+            }
+          ],
+          "default": 0,
+          "description": "Optional. Controls which fields to return when the response includes a\n `Task`. Defaults to `TASK_VIEW_FULL`.",
+          "title": "Task View"
+        }
+      },
+      "title": "Send Message Configuration",
+      "type": "object"
+    },
+    "SendMessageRequest": {
+      "additionalProperties": false,
+      "description": "Represents a request for the `SendMessage` method.",
+      "patternProperties": {
+        "^(artifact_updates)$": {
+          "description": "Optional. Client-written artifact updates to send alongside `message` (for\n example, initial input artifacts when creating a task) or on their own to\n an existing task. Requires `AgentCard.capabilities.user_artifacts` to be\n `true`. The `generation` field on each update is owned by the server:\n clients MUST leave it unset and servers MUST ignore any value sent.",
+          "items": {
+            "$ref": "#/$defs/TaskArtifactUpdateEvent"
+          },
+          "type": "array"
+        }
+      },
+      "properties": {
+        "artifactUpdates": {
+          "description": "Optional. Client-written artifact updates to send alongside `message` (for\n example, initial input artifacts when creating a task) or on their own to\n an existing task. Requires `AgentCard.capabilities.user_artifacts` to be\n `true`. The `generation` field on each update is owned by the server:\n clients MUST leave it unset and servers MUST ignore any value sent.",
+          "items": {
+            "$ref": "#/$defs/TaskArtifactUpdateEvent"
+          },
+          "type": "array"
+        },
+        "configuration": {
+          "$ref": "#/$defs/SendMessageConfiguration",
+          "description": "Configuration for the send request."
+        },
+        "message": {
+          "$ref": "#/$defs/Message",
+          "description": "The message to send to the agent. Required when creating a task (when no\n `task_id` is provided); may be omitted only when sending `artifact_updates`\n to an existing task."
+        },
+        "metadata": {
+          "$ref": "#/$defs/Struct",
+          "description": "A flexible key-value map for passing additional context or parameters."
+        },
+        "tenant": {
+          "default": "",
+          "description": "Optional. Opaque routing identifier. Must match the `tenant` value from\n the selected `AgentInterface` in the Agent Card when that field is set.",
+          "type": "string"
+        }
+      },
+      "title": "Send Message Request",
+      "type": "object"
+    },
+    "TaskArtifactUpdateEvent": {
+      "additionalProperties": false,
+      "description": "A task delta where an artifact has been generated.",
       "patternProperties": {
         "^(context_id)$": {
           "default": "",
-          "description": "The id of the context that the task belongs to",
+          "description": "The ID of the context that this task belongs to.",
+          "type": "string"
+        },
+        "^(last_chunk)$": {
+          "default": false,
+          "description": "If true, this is the final chunk of the artifact.",
+          "type": "boolean"
+        },
+        "^(task_id)$": {
+          "default": "",
+          "description": "The ID of the task for this artifact.",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "append": {
+          "default": false,
+          "description": "If true, the content of this artifact should be appended to a previously\n sent artifact with the same `artifact_id`.",
+          "type": "boolean"
+        },
+        "artifact": {
+          "$ref": "#/$defs/Artifact",
+          "description": "The artifact that was generated or updated."
+        },
+        "contextId": {
+          "default": "",
+          "description": "The ID of the context that this task belongs to.",
+          "type": "string"
+        },
+        "generation": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "The task's generation after this artifact update was applied. Clients can\n use this to detect missed events (a gap in generation values) and to\n correlate events with a specific task snapshot."
+        },
+        "lastChunk": {
+          "default": false,
+          "description": "If true, this is the final chunk of the artifact.",
+          "type": "boolean"
+        },
+        "metadata": {
+          "$ref": "#/$defs/Struct",
+          "description": "Optional. Metadata associated with the artifact update."
+        },
+        "taskId": {
+          "default": "",
+          "description": "The ID of the task for this artifact.",
+          "type": "string"
+        }
+      },
+      "title": "Task Artifact Update Event",
+      "type": "object"
+    },
+    "SendMessageResponse": {
+      "additionalProperties": false,
+      "description": "Represents the response for the `SendMessage` method.",
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/Message",
+          "description": "A message from the agent."
+        },
+        "task": {
+          "$ref": "#/$defs/Task",
+          "description": "The task created or updated by the message."
+        }
+      },
+      "title": "Send Message Response",
+      "type": "object"
+    },
+    "StreamError": {
+      "additionalProperties": false,
+      "description": "A non-fatal, stream-local in-band rejection reported on a live stream. It\n rejects a single client request without terminating the stream, so the client\n can correct and retry. A `StreamError` does not mutate task state: it is\n never recorded in `Task.timeline`, never increments `Task.generation`, and is\n returned only to the caller that sent the rejected request (never delivered\n to other subscribers or push notification webhooks). Conditions that make the\n stream itself unusable remain transport-level errors and close the stream as\n before.",
+      "patternProperties": {
+        "^(reference_id)$": {
+          "default": "",
+          "description": "Optional. The `message_id` of the rejected client `Message`, or the\n `artifact_id` of the rejected artifact update, so the client can correlate\n the rejection with what it sent.",
           "type": "string"
         },
         "^(task_id)$": {
           "default": "",
-          "description": "The id of the task that is changed",
+          "description": "The ID of the task the rejected request applied to, when known.",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "code": {
+          "default": "",
+          "description": "A machine-readable identifier for the rejection, using the same codes as\n the equivalent unary operation (e.g. `INVALID_ARGUMENT` for a malformed\n request, `UNAVAILABLE` when the agent is not accepting input right now).",
+          "type": "string"
+        },
+        "message": {
+          "default": "",
+          "description": "A human readable description of why the request was rejected.",
+          "type": "string"
+        },
+        "metadata": {
+          "$ref": "#/$defs/Struct",
+          "description": "Optional. Metadata associated with the rejection."
+        },
+        "referenceId": {
+          "default": "",
+          "description": "Optional. The `message_id` of the rejected client `Message`, or the\n `artifact_id` of the rejected artifact update, so the client can correlate\n the rejection with what it sent.",
+          "type": "string"
+        },
+        "taskId": {
+          "default": "",
+          "description": "The ID of the task the rejected request applied to, when known.",
+          "type": "string"
+        }
+      },
+      "title": "Stream Error",
+      "type": "object"
+    },
+    "StreamRequest": {
+      "additionalProperties": false,
+      "description": "A wrapper object used in streaming operations to encapsulate different types of client input.\n New `payload` kinds MAY be added in future minor versions. A server that\n receives a request whose payload kind it does not recognise MUST reject that\n request (on a live stream, with a `StreamError`) rather than terminating the\n stream.",
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/SendMessageRequest",
+          "description": "Send a message and/or client-written artifact updates on the stream,\n optionally with per-request configuration."
+        },
+        "subscribe": {
+          "$ref": "#/$defs/SubscribeToTaskRequest",
+          "description": "Attach to an existing task. Only valid as the first request of a stream;\n a server that receives it later MUST reject it with a `StreamError`."
+        },
+        "tenant": {
+          "default": "",
+          "description": "Optional. Opaque routing identifier. Must match the `tenant` value from\n the selected `AgentInterface` in the Agent Card when that field is set.",
+          "type": "string"
+        }
+      },
+      "title": "Stream Request",
+      "type": "object"
+    },
+    "SubscribeToTaskRequest": {
+      "additionalProperties": false,
+      "description": "Represents a request for the `SubscribeToTask` method.",
+      "patternProperties": {
+        "^(last_seen_generation)$": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "description": "Optional. A hint to resume after this `generation`: when set, the server\n MUST either continue the stream from that `generation` or open with a\n `Task` snapshot. When unset, the server MUST open with a `Task` snapshot\n and stream onward from it."
+        }
+      },
+      "properties": {
+        "id": {
+          "default": "",
+          "description": "The resource ID of the task to subscribe to.",
+          "type": "string"
+        },
+        "lastSeenGeneration": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "description": "Optional. A hint to resume after this `generation`: when set, the server\n MUST either continue the stream from that `generation` or open with a\n `Task` snapshot. When unset, the server MUST open with a `Task` snapshot\n and stream onward from it."
+        },
+        "tenant": {
+          "default": "",
+          "description": "Optional. Opaque routing identifier. Must match the `tenant` value from\n the selected `AgentInterface` in the Agent Card when that field is set.",
+          "type": "string"
+        }
+      },
+      "title": "Subscribe To Task Request",
+      "type": "object"
+    },
+    "StreamResponse": {
+      "additionalProperties": false,
+      "description": "A wrapper object used in streaming operations to encapsulate different types of response data.\n New `payload` kinds MAY be added in future minor versions. A client that\n receives a response whose payload kind it does not recognise MUST skip it and\n continue reading the stream, rather than failing or closing the stream.",
+      "patternProperties": {
+        "^(artifact_update)$": {
+          "$ref": "#/$defs/TaskArtifactUpdateEvent",
+          "description": "An event indicating a task artifact update."
+        },
+        "^(message_update)$": {
+          "$ref": "#/$defs/TaskMessageUpdateEvent",
+          "description": "An event indicating a new message was appended to the task (e.g. client input)."
+        },
+        "^(status_update)$": {
+          "$ref": "#/$defs/TaskStatusUpdateEvent",
+          "description": "An event indicating a task status update."
+        }
+      },
+      "properties": {
+        "artifactUpdate": {
+          "$ref": "#/$defs/TaskArtifactUpdateEvent",
+          "description": "An event indicating a task artifact update."
+        },
+        "error": {
+          "$ref": "#/$defs/StreamError",
+          "description": "A non-fatal rejection of a single client request on the uplink."
+        },
+        "message": {
+          "$ref": "#/$defs/Message",
+          "description": "A Message object containing a message from the agent."
+        },
+        "messageUpdate": {
+          "$ref": "#/$defs/TaskMessageUpdateEvent",
+          "description": "An event indicating a new message was appended to the task (e.g. client input)."
+        },
+        "statusUpdate": {
+          "$ref": "#/$defs/TaskStatusUpdateEvent",
+          "description": "An event indicating a task status update."
+        },
+        "task": {
+          "$ref": "#/$defs/Task",
+          "description": "A Task object containing the current state of the task."
+        }
+      },
+      "title": "Stream Response",
+      "type": "object"
+    },
+    "TaskMessageUpdateEvent": {
+      "additionalProperties": false,
+      "description": "An event sent by the server to notify clients of a new message added to the task (e.g. client input).\n Emitted only to clients that negotiated a compatible protocol version (>= 1.1).",
+      "patternProperties": {
+        "^(context_id)$": {
+          "default": "",
+          "description": "The ID of the context that this task belongs to.",
+          "type": "string"
+        },
+        "^(task_id)$": {
+          "default": "",
+          "description": "The ID of the task that the message belongs to.",
           "type": "string"
         }
       },
       "properties": {
         "contextId": {
           "default": "",
-          "description": "The id of the context that the task belongs to",
+          "description": "The ID of the context that this task belongs to.",
           "type": "string"
         },
+        "generation": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "The task's `generation` after this message was appended, allowing clients\n to order it correctly in the timeline and detect missed events."
+        },
+        "message": {
+          "$ref": "#/$defs/Message",
+          "description": "The message that was appended to the task."
+        },
         "metadata": {
-          "$ref": "google.protobuf.Struct.jsonschema.json",
-          "description": "Optional metadata to associate with the task update."
+          "$ref": "#/$defs/Struct",
+          "description": "Optional. Metadata associated with the message update."
+        },
+        "taskId": {
+          "default": "",
+          "description": "The ID of the task that the message belongs to.",
+          "type": "string"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ISO 8601 Timestamp when this mutation occurred; the server MUST set it.\n Informational only: events are ordered by `generation`, never by this value.\n A client folding this event into a local timeline uses it as the resulting\n `TimelineEntry.timestamp`. Example: \"2023-10-27T10:00:00Z\""
+        }
+      },
+      "title": "Task Message Update Event",
+      "type": "object"
+    },
+    "TaskStatusUpdateEvent": {
+      "additionalProperties": false,
+      "description": "An event sent by the agent to notify the client of a change in a task's status.",
+      "patternProperties": {
+        "^(context_id)$": {
+          "default": "",
+          "description": "The ID of the context that the task belongs to.",
+          "type": "string"
+        },
+        "^(task_id)$": {
+          "default": "",
+          "description": "The ID of the task that has changed.",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "contextId": {
+          "default": "",
+          "description": "The ID of the context that the task belongs to.",
+          "type": "string"
+        },
+        "generation": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "pattern": "^-?[0-9]+$",
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "The task's generation after this update was applied. Clients can use this\n to detect missed events (a gap in generation values) and to correlate\n events with a specific task snapshot."
+        },
+        "metadata": {
+          "$ref": "#/$defs/Struct",
+          "description": "Optional. Metadata associated with the task update."
         },
         "status": {
-          "$ref": "a2a.v1.TaskStatus.jsonschema.json",
+          "$ref": "#/$defs/TaskStatus",
           "description": "The new status of the task."
         },
         "taskId": {
           "default": "",
-          "description": "The id of the task that is changed",
+          "description": "The ID of the task that has changed.",
           "type": "string"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ISO 8601 Timestamp when this mutation occurred; the server MUST set it.\n Informational only: events are ordered by `generation`, never by this value.\n A client folding this event into a local timeline uses it as the resulting\n `TimelineEntry.timestamp`. Replaces the deprecated `status.timestamp` as this\n event's time; while both are populated the two MUST be equal.\n Example: \"2023-10-27T10:00:00Z\""
         }
       },
       "title": "Task Status Update Event",
       "type": "object"
-    },
-    "Struct": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "title": "Struct",
-      "type": "object"
-    },
-    "Timestamp": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "format": "date-time",
-      "title": "Timestamp",
-      "type": "string"
-    },
-    "Value": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "title": "Value"
     }
   }
 }

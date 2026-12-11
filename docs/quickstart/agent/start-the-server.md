@@ -11,6 +11,7 @@
 - `InMemoryTaskStore` keeps the tasks in memory, so they are lost when the server stops. Any implementation of the `TaskStore` trait can replace it.
 - `jsonrpc_router` and `rest_router` each serve one binding of the same handler, under their own prefix. The prefixes match the URLs in the agent card.
 - `agent_card_router` serves the card at `/.well-known/agent-card.json`.
+- `agent_card_root_router` also serves it at each binding's own URL, so a client that only knows `http://localhost:9999/jsonrpc` can fetch the card from it.
 - The server listens on `127.0.0.1`, so only your machine can reach it. The base URL in the card is written in `main`; pass the real one to `agent_card` when you serve the agent elsewhere.
 
 ## Run it
