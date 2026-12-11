@@ -1186,6 +1186,13 @@ impl DefaultRequestHandler {
                 "client messages must have role ROLE_USER, got decoded role {received}"
             )));
         }
+        // messageId and parts are REQUIRED in a2a.proto; reject before a task exists.
+        if req.message.message_id.is_empty() {
+            return Err(A2AError::invalid_params("message.messageId is required"));
+        }
+        if req.message.parts.is_empty() {
+            return Err(A2AError::invalid_params("message.parts is required"));
+        }
         self.validate_content_types(&req.message)?;
         let (task, stored_task, context_id) = self.prepare_task_for_execution(&req).await?;
         let task_id = task.id.clone();
@@ -2428,6 +2435,63 @@ mod tests {
                     .await
                     .unwrap();
                 assert!(tasks.tasks.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_required_message_fields_precede_task_creation_and_execution() {
+        for want in ["message.messageId is required", "message.parts is required"] {
+            for streaming in [false, true] {
+                let executions = Arc::new(AtomicI32::new(0));
+                let handler = DefaultRequestHandler::new(
+                    CountingExecutor(executions.clone()),
+                    InMemoryTaskStore::new(),
+                );
+                let mut message = make_message();
+                if want.contains("messageId") {
+                    message.message_id.clear();
+                } else {
+                    message.parts.clear();
+                }
+                let req = SendMessageRequest {
+                    message,
+                    configuration: None,
+                    metadata: None,
+                    tenant: None,
+                };
+                let error = if streaming {
+                    match handler
+                        .send_streaming_message(&ServiceParams::new(), req)
+                        .await
+                    {
+                        Ok(_) => panic!("{want}: request was accepted"),
+                        Err(error) => error,
+                    }
+                } else {
+                    handler
+                        .send_message(&ServiceParams::new(), req)
+                        .await
+                        .unwrap_err()
+                };
+                assert_eq!(error.code, error_code::INVALID_PARAMS);
+                assert_eq!(error.message, want);
+                assert_eq!(executions.load(Ordering::SeqCst), 0);
+                let tasks = handler
+                    .task_store
+                    .list(&ListTasksRequest {
+                        context_id: None,
+                        status: None,
+                        page_size: None,
+                        page_token: None,
+                        history_length: None,
+                        status_timestamp_after: None,
+                        include_artifacts: None,
+                        tenant: None,
+                    })
+                    .await
+                    .unwrap();
+                assert!(tasks.tasks.is_empty(), "{want}: a task was stored");
             }
         }
     }
