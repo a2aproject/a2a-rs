@@ -582,22 +582,9 @@ mod tests {
             let ca_pem = self_signed_ca_pem();
             let config = build_test_tls_config(&ca_pem);
             let f = GrpcTransportFactory::with_rustls_config(config);
-            let card = AgentCard {
-                name: "test".into(),
-                description: "test".into(),
-                version: "1.0".into(),
-                supported_interfaces: vec![],
-                capabilities: AgentCapabilities::default(),
-                default_input_modes: vec!["text".into()],
-                default_output_modes: vec!["text".into()],
-                skills: vec![],
-                provider: None,
-                documentation_url: None,
-                icon_url: None,
-                security_schemes: None,
-                security_requirements: None,
-                signatures: None,
-            };
+            let card = AgentCard::new("test", "test", "1.0")
+                .with_default_input_modes(vec!["text".into()])
+                .with_default_output_modes(vec!["text".into()]);
             let iface = AgentInterface::new("https://127.0.0.1:1", TRANSPORT_PROTOCOL_GRPC);
             let result = f.create(&card, &iface).await;
             assert!(result.is_err());

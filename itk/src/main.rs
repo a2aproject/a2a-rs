@@ -50,51 +50,43 @@ use itk_proto::{Instruction, call_agent::Behavior, instruction::Step};
 // ---------------------------------------------------------------------------
 
 fn build_agent_card(http_port: u16, grpc_port: u16) -> AgentCard {
-    AgentCard {
-        name: "ITK Rust v1.0 Agent".to_string(),
-        description: "Multi-transport Rust agent for ITK traversal verification.".to_string(),
-        version: "1.0.0".to_string(),
-        supported_interfaces: vec![
-            AgentInterface::new(
-                format!("http://127.0.0.1:{http_port}/jsonrpc"),
-                TRANSPORT_PROTOCOL_JSONRPC,
-            ),
-            AgentInterface::new(
-                format!("http://127.0.0.1:{http_port}/rest"),
-                TRANSPORT_PROTOCOL_HTTP_JSON,
-            ),
-            AgentInterface::new(
-                format!("http://127.0.0.1:{grpc_port}"),
-                TRANSPORT_PROTOCOL_GRPC,
-            ),
-        ],
-        capabilities: acts::capabilities(),
-        default_input_modes: vec![
-            "text/plain".to_string(),
-            "application/x-protobuf".to_string(),
-        ],
-        default_output_modes: vec!["text/plain".to_string()],
-        skills: vec![AgentSkill {
-            id: "itk".to_string(),
-            name: "ITK harness".to_string(),
-            description: "Executes ITK traversal instructions and ACTS tck-* behaviours."
-                .to_string(),
-            tags: vec!["itk".to_string(), "acts".to_string()],
-            examples: None,
-            input_modes: None,
-            output_modes: None,
-            security_requirements: None,
-        }],
-        provider: None,
-        documentation_url: None,
-        icon_url: None,
-        // Authentication is not a capability — `AgentCapabilities` has no
-        // member for it — so it is declared here, at the top level, where the
-        // ACTS `authentication` precondition reads both of these.
-        security_schemes: acts_auth::security_schemes(),
-        security_requirements: acts_auth::security_requirements(),
-        signatures: None,
-    }
+    let mut card = AgentCard::new(
+        "ITK Rust v1.0 Agent",
+        "Multi-transport Rust agent for ITK traversal verification.",
+        "1.0.0",
+    )
+    .with_supported_interfaces(vec![
+        AgentInterface::new(
+            format!("http://127.0.0.1:{http_port}/jsonrpc"),
+            TRANSPORT_PROTOCOL_JSONRPC,
+        ),
+        AgentInterface::new(
+            format!("http://127.0.0.1:{http_port}/rest"),
+            TRANSPORT_PROTOCOL_HTTP_JSON,
+        ),
+        AgentInterface::new(
+            format!("http://127.0.0.1:{grpc_port}"),
+            TRANSPORT_PROTOCOL_GRPC,
+        ),
+    ])
+    .with_capabilities(acts::capabilities())
+    .with_default_input_modes(vec![
+        "text/plain".to_string(),
+        "application/x-protobuf".to_string(),
+    ])
+    .with_default_output_modes(vec!["text/plain".to_string()])
+    .with_skills(vec![AgentSkill::new(
+        "itk",
+        "ITK harness",
+        "Executes ITK traversal instructions and ACTS tck-* behaviours.",
+        vec!["itk".to_string(), "acts".to_string()],
+    )]);
+    // Authentication is not a capability — `AgentCapabilities` has no
+    // member for it — so it is declared here, at the top level, where the
+    // ACTS `authentication` precondition reads both of these.
+    card.security_schemes = acts_auth::security_schemes();
+    card.security_requirements = acts_auth::security_requirements();
+    card
 }
 
 // ---------------------------------------------------------------------------

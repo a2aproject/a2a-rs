@@ -6813,22 +6813,18 @@ mod tests {
     }
 
     fn handler_with_extensions(extensions: Vec<(&str, Option<bool>)>) -> DefaultRequestHandler {
-        make_handler().with_capabilities(AgentCapabilities {
-            streaming: None,
-            push_notifications: None,
-            extensions: Some(
+        make_handler().with_capabilities(
+            AgentCapabilities::default().with_extensions(
                 extensions
                     .into_iter()
-                    .map(|(uri, required)| AgentExtension {
-                        uri: uri.into(),
-                        description: None,
-                        required,
-                        params: None,
+                    .map(|(uri, required)| {
+                        let mut extension = AgentExtension::new(uri);
+                        extension.required = required;
+                        extension
                     })
                     .collect(),
             ),
-            extended_agent_card: None,
-        })
+        )
     }
 
     /// §3.3.4: a request that does not activate an extension the card marks
@@ -7916,12 +7912,8 @@ mod tests {
 
     #[test]
     fn test_with_capabilities() {
-        let handler = make_handler().with_capabilities(AgentCapabilities {
-            streaming: Some(true),
-            push_notifications: None,
-            extensions: None,
-            extended_agent_card: None,
-        });
+        let handler =
+            make_handler().with_capabilities(AgentCapabilities::default().with_streaming(true));
         assert_eq!(handler.capabilities.streaming, Some(true));
     }
 
@@ -7935,12 +7927,10 @@ mod tests {
     // §13.3 (#203): a capability the card does not declare is not served.
 
     fn caps(streaming: Option<bool>, push: Option<bool>) -> AgentCapabilities {
-        AgentCapabilities {
-            streaming,
-            push_notifications: push,
-            extensions: None,
-            extended_agent_card: None,
-        }
+        let mut capabilities = AgentCapabilities::default();
+        capabilities.streaming = streaming;
+        capabilities.push_notifications = push;
+        capabilities
     }
 
     fn send_request() -> SendMessageRequest {
@@ -8191,22 +8181,7 @@ mod tests {
     // §12.4 / §10.1 (#204): the extended Agent Card.
 
     fn extended_card(name: &str) -> AgentCard {
-        AgentCard {
-            name: name.into(),
-            description: "extended".into(),
-            version: "1.0".into(),
-            supported_interfaces: vec![],
-            capabilities: AgentCapabilities::default(),
-            default_input_modes: vec![],
-            default_output_modes: vec![],
-            skills: vec![],
-            provider: None,
-            documentation_url: None,
-            icon_url: None,
-            security_schemes: None,
-            security_requirements: None,
-            signatures: None,
-        }
+        AgentCard::new(name, "extended", "1.0")
     }
 
     fn extended_request() -> GetExtendedAgentCardRequest {
@@ -8236,12 +8211,8 @@ mod tests {
     /// cards at all rather than that this deployment has not configured one.
     #[tokio::test]
     async fn test_unconfigured_extended_card_reports_its_own_code() {
-        let handler = make_handler().with_capabilities(AgentCapabilities {
-            streaming: None,
-            push_notifications: None,
-            extensions: None,
-            extended_agent_card: Some(true),
-        });
+        let handler = make_handler()
+            .with_capabilities(AgentCapabilities::default().with_extended_agent_card(true));
         let error = handler
             .get_extended_agent_card(&CallContext::default(), extended_request())
             .await
@@ -8264,12 +8235,11 @@ mod tests {
 
         // The same when other capabilities are declared but this one is not.
         let error = make_handler()
-            .with_capabilities(AgentCapabilities {
-                streaming: Some(true),
-                push_notifications: Some(false),
-                extensions: None,
-                extended_agent_card: None,
-            })
+            .with_capabilities(
+                AgentCapabilities::default()
+                    .with_streaming(true)
+                    .with_push_notifications(false),
+            )
             .get_extended_agent_card(&CallContext::default(), extended_request())
             .await
             .unwrap_err();
@@ -8297,12 +8267,7 @@ mod tests {
     async fn test_capability_gate_precedes_the_not_configured_check() {
         let handler = make_handler()
             .with_extended_agent_card(extended_card("x"))
-            .with_capabilities(AgentCapabilities {
-                streaming: None,
-                push_notifications: None,
-                extensions: None,
-                extended_agent_card: Some(false),
-            });
+            .with_capabilities(AgentCapabilities::default().with_extended_agent_card(false));
         let error = handler
             .get_extended_agent_card(&CallContext::default(), extended_request())
             .await

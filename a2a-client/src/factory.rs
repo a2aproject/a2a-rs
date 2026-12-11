@@ -252,10 +252,9 @@ mod tests {
     }
 
     fn card_with_interfaces(interfaces: Vec<AgentInterface>) -> AgentCard {
-        AgentCard {
-            supported_interfaces: interfaces,
-            ..card_with_tenant(None)
-        }
+        let mut card = card_with_tenant(None);
+        card.supported_interfaces = interfaces;
+        card
     }
 
     /// §8.3.2: the first supported interface the card lists is selected;
@@ -309,22 +308,10 @@ mod tests {
     #[tokio::test]
     async fn test_create_from_card_no_matching_transport() {
         let factory = A2AClientFactory::builder().no_defaults().build();
-        let card = AgentCard {
-            name: "test".into(),
-            description: "test agent".into(),
-            version: "1.0".into(),
-            supported_interfaces: vec![AgentInterface::new("http://localhost", "unknown")],
-            capabilities: AgentCapabilities::default(),
-            default_input_modes: vec!["text".into()],
-            default_output_modes: vec!["text".into()],
-            skills: vec![],
-            provider: None,
-            documentation_url: None,
-            icon_url: None,
-            security_schemes: None,
-            security_requirements: None,
-            signatures: None,
-        };
+        let card = AgentCard::new("test", "test agent", "1.0")
+            .with_supported_interfaces(vec![AgentInterface::new("http://localhost", "unknown")])
+            .with_default_input_modes(vec!["text".into()])
+            .with_default_output_modes(vec!["text".into()]);
         let result = factory.create_from_card(&card).await;
         assert!(result.is_err());
     }
@@ -334,22 +321,10 @@ mod tests {
         let factory = A2AClientFactory::builder().build();
         let mut iface = AgentInterface::new("http://localhost/jsonrpc", TRANSPORT_PROTOCOL_JSONRPC);
         iface.tenant = Some("tenant-42".to_string());
-        let card = AgentCard {
-            name: "test".into(),
-            description: "test agent".into(),
-            version: "1.0".into(),
-            supported_interfaces: vec![iface],
-            capabilities: AgentCapabilities::default(),
-            default_input_modes: vec!["text".into()],
-            default_output_modes: vec!["text".into()],
-            skills: vec![],
-            provider: None,
-            documentation_url: None,
-            icon_url: None,
-            security_schemes: None,
-            security_requirements: None,
-            signatures: None,
-        };
+        let card = AgentCard::new("test", "test agent", "1.0")
+            .with_supported_interfaces(vec![iface])
+            .with_default_input_modes(vec!["text".into()])
+            .with_default_output_modes(vec!["text".into()]);
 
         let (_client, selected) = factory
             .create_from_card_with_interface(&card)
@@ -362,22 +337,10 @@ mod tests {
     fn card_with_tenant(tenant: Option<&str>) -> AgentCard {
         let mut iface = AgentInterface::new("http://localhost/jsonrpc", TRANSPORT_PROTOCOL_JSONRPC);
         iface.tenant = tenant.map(str::to_string);
-        AgentCard {
-            name: "test".into(),
-            description: "test agent".into(),
-            version: "1.0".into(),
-            supported_interfaces: vec![iface],
-            capabilities: AgentCapabilities::default(),
-            default_input_modes: vec!["text".into()],
-            default_output_modes: vec!["text".into()],
-            skills: vec![],
-            provider: None,
-            documentation_url: None,
-            icon_url: None,
-            security_schemes: None,
-            security_requirements: None,
-            signatures: None,
-        }
+        AgentCard::new("test", "test agent", "1.0")
+            .with_supported_interfaces(vec![iface])
+            .with_default_input_modes(vec!["text".into()])
+            .with_default_output_modes(vec!["text".into()])
     }
 
     /// A2A §8.3.2 rule 4: the factory carries the declared tenant onto the

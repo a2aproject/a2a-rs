@@ -12,6 +12,7 @@ use crate::types::{ProtocolVersion, TRANSPORT_PROTOCOL_GRPC, TransportProtocol};
 // ---------------------------------------------------------------------------
 
 /// Self-describing manifest for an agent.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +56,104 @@ pub struct AgentCard {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signatures: Option<Vec<AgentCardSignature>>,
+}
+
+impl AgentCard {
+    /// A card with no interfaces, modes or skills yet, and default capabilities.
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        version: impl Into<String>,
+    ) -> Self {
+        AgentCard {
+            name: name.into(),
+            description: description.into(),
+            version: version.into(),
+            supported_interfaces: Vec::new(),
+            capabilities: AgentCapabilities::default(),
+            default_input_modes: Vec::new(),
+            default_output_modes: Vec::new(),
+            skills: Vec::new(),
+            provider: None,
+            documentation_url: None,
+            icon_url: None,
+            security_schemes: None,
+            security_requirements: None,
+            signatures: None,
+        }
+    }
+
+    /// Sets [`supported_interfaces`](Self::supported_interfaces).
+    pub fn with_supported_interfaces(mut self, supported_interfaces: Vec<AgentInterface>) -> Self {
+        self.supported_interfaces = supported_interfaces;
+        self
+    }
+
+    /// Sets [`capabilities`](Self::capabilities).
+    pub fn with_capabilities(mut self, capabilities: AgentCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Sets [`default_input_modes`](Self::default_input_modes).
+    pub fn with_default_input_modes(mut self, default_input_modes: Vec<String>) -> Self {
+        self.default_input_modes = default_input_modes;
+        self
+    }
+
+    /// Sets [`default_output_modes`](Self::default_output_modes).
+    pub fn with_default_output_modes(mut self, default_output_modes: Vec<String>) -> Self {
+        self.default_output_modes = default_output_modes;
+        self
+    }
+
+    /// Sets [`skills`](Self::skills).
+    pub fn with_skills(mut self, skills: Vec<AgentSkill>) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    /// Sets [`provider`](Self::provider).
+    pub fn with_provider(mut self, provider: AgentProvider) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    /// Sets [`documentation_url`](Self::documentation_url).
+    pub fn with_documentation_url(mut self, documentation_url: impl Into<String>) -> Self {
+        self.documentation_url = Some(documentation_url.into());
+        self
+    }
+
+    /// Sets [`icon_url`](Self::icon_url).
+    pub fn with_icon_url(mut self, icon_url: impl Into<String>) -> Self {
+        self.icon_url = Some(icon_url.into());
+        self
+    }
+
+    /// Sets [`security_schemes`](Self::security_schemes).
+    pub fn with_security_schemes(
+        mut self,
+        security_schemes: HashMap<String, SecurityScheme>,
+    ) -> Self {
+        self.security_schemes = Some(security_schemes);
+        self
+    }
+
+    /// Sets [`security_requirements`](Self::security_requirements).
+    pub fn with_security_requirements(
+        mut self,
+        security_requirements: Vec<SecurityRequirement>,
+    ) -> Self {
+        self.security_requirements = Some(security_requirements);
+        self
+    }
+
+    /// Sets [`signatures`](Self::signatures).
+    pub fn with_signatures(mut self, signatures: Vec<AgentCardSignature>) -> Self {
+        self.signatures = Some(signatures);
+        self
+    }
 }
 
 fn deserialize_vec_null_as_default<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -215,6 +314,7 @@ where
 // ---------------------------------------------------------------------------
 
 /// A URL + protocol binding combination for reaching the agent.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentInterface {
     pub url: String,
@@ -274,6 +374,18 @@ impl AgentInterface {
         }
     }
 
+    /// Sets [`protocol_version`](Self::protocol_version).
+    pub fn with_protocol_version(mut self, protocol_version: impl Into<String>) -> Self {
+        self.protocol_version = protocol_version.into();
+        self
+    }
+
+    /// Sets [`tenant`](Self::tenant).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+
     pub fn wire_url(&self) -> String {
         normalize_agent_interface_url(self.url.clone(), &self.protocol_binding)
     }
@@ -313,6 +425,7 @@ impl<'de> Deserialize<'de> for AgentInterface {
 // ---------------------------------------------------------------------------
 
 /// Information about the agent's service provider.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -321,11 +434,22 @@ pub struct AgentProvider {
     pub url: String,
 }
 
+impl AgentProvider {
+    /// The organization behind the agent, with its website.
+    pub fn new(organization: impl Into<String>, url: impl Into<String>) -> Self {
+        AgentProvider {
+            organization: organization.into(),
+            url: url.into(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AgentCapabilities
 // ---------------------------------------------------------------------------
 
 /// Optional capabilities supported by an agent.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -343,11 +467,38 @@ pub struct AgentCapabilities {
     pub extended_agent_card: Option<bool>,
 }
 
+impl AgentCapabilities {
+    /// Sets [`streaming`](Self::streaming).
+    pub fn with_streaming(mut self, streaming: bool) -> Self {
+        self.streaming = Some(streaming);
+        self
+    }
+
+    /// Sets [`push_notifications`](Self::push_notifications).
+    pub fn with_push_notifications(mut self, push_notifications: bool) -> Self {
+        self.push_notifications = Some(push_notifications);
+        self
+    }
+
+    /// Sets [`extensions`](Self::extensions).
+    pub fn with_extensions(mut self, extensions: Vec<AgentExtension>) -> Self {
+        self.extensions = Some(extensions);
+        self
+    }
+
+    /// Sets [`extended_agent_card`](Self::extended_agent_card).
+    pub fn with_extended_agent_card(mut self, extended_agent_card: bool) -> Self {
+        self.extended_agent_card = Some(extended_agent_card);
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AgentExtension
 // ---------------------------------------------------------------------------
 
 /// A protocol extension supported by the agent.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -369,11 +520,42 @@ pub struct AgentExtension {
     pub params: Option<HashMap<String, Value>>,
 }
 
+impl AgentExtension {
+    /// The extension identified by `uri`.
+    pub fn new(uri: impl Into<String>) -> Self {
+        AgentExtension {
+            uri: uri.into(),
+            description: None,
+            required: None,
+            params: None,
+        }
+    }
+
+    /// Sets [`description`](Self::description).
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Sets [`required`](Self::required).
+    pub fn with_required(mut self, required: bool) -> Self {
+        self.required = Some(required);
+        self
+    }
+
+    /// Sets [`params`](Self::params).
+    pub fn with_params(mut self, params: HashMap<String, Value>) -> Self {
+        self.params = Some(params);
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AgentSkill
 // ---------------------------------------------------------------------------
 
 /// A distinct capability or function that an agent can perform.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -401,11 +583,60 @@ pub struct AgentSkill {
     pub security_requirements: Option<Vec<SecurityRequirement>>,
 }
 
+impl AgentSkill {
+    /// A skill without examples, modes or security requirements of its own.
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        tags: Vec<String>,
+    ) -> Self {
+        AgentSkill {
+            id: id.into(),
+            name: name.into(),
+            description: description.into(),
+            tags,
+            examples: None,
+            input_modes: None,
+            output_modes: None,
+            security_requirements: None,
+        }
+    }
+
+    /// Sets [`examples`](Self::examples).
+    pub fn with_examples(mut self, examples: Vec<String>) -> Self {
+        self.examples = Some(examples);
+        self
+    }
+
+    /// Sets [`input_modes`](Self::input_modes).
+    pub fn with_input_modes(mut self, input_modes: Vec<String>) -> Self {
+        self.input_modes = Some(input_modes);
+        self
+    }
+
+    /// Sets [`output_modes`](Self::output_modes).
+    pub fn with_output_modes(mut self, output_modes: Vec<String>) -> Self {
+        self.output_modes = Some(output_modes);
+        self
+    }
+
+    /// Sets [`security_requirements`](Self::security_requirements).
+    pub fn with_security_requirements(
+        mut self,
+        security_requirements: Vec<SecurityRequirement>,
+    ) -> Self {
+        self.security_requirements = Some(security_requirements);
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SecurityScheme (field-presence union)
 // ---------------------------------------------------------------------------
 
 /// A security scheme for authorizing requests, following OpenAPI 3.0.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub enum SecurityScheme {
@@ -466,6 +697,7 @@ impl<'de> Deserialize<'de> for SecurityScheme {
 // Security scheme types
 // ---------------------------------------------------------------------------
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -476,6 +708,24 @@ pub struct ApiKeySecurityScheme {
     pub description: Option<String>,
 }
 
+impl ApiKeySecurityScheme {
+    /// An API key sent in `location` under `name`.
+    pub fn new(location: impl Into<String>, name: impl Into<String>) -> Self {
+        ApiKeySecurityScheme {
+            location: location.into(),
+            name: name.into(),
+            description: None,
+        }
+    }
+
+    /// Sets [`description`](Self::description).
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
+
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -487,6 +737,30 @@ pub struct HttpAuthSecurityScheme {
     pub bearer_format: Option<String>,
 }
 
+impl HttpAuthSecurityScheme {
+    /// HTTP authentication with `scheme`, such as `Bearer`.
+    pub fn new(scheme: impl Into<String>) -> Self {
+        HttpAuthSecurityScheme {
+            scheme: scheme.into(),
+            description: None,
+            bearer_format: None,
+        }
+    }
+
+    /// Sets [`description`](Self::description).
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Sets [`bearer_format`](Self::bearer_format).
+    pub fn with_bearer_format(mut self, bearer_format: impl Into<String>) -> Self {
+        self.bearer_format = Some(bearer_format.into());
+        self
+    }
+}
+
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -498,6 +772,30 @@ pub struct OAuth2SecurityScheme {
     pub oauth2_metadata_url: Option<String>,
 }
 
+impl OAuth2SecurityScheme {
+    /// OAuth 2.0 with the given flows.
+    pub fn new(flows: OAuthFlows) -> Self {
+        OAuth2SecurityScheme {
+            flows,
+            description: None,
+            oauth2_metadata_url: None,
+        }
+    }
+
+    /// Sets [`description`](Self::description).
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Sets [`oauth2_metadata_url`](Self::oauth2_metadata_url).
+    pub fn with_oauth2_metadata_url(mut self, oauth2_metadata_url: impl Into<String>) -> Self {
+        self.oauth2_metadata_url = Some(oauth2_metadata_url.into());
+        self
+    }
+}
+
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -507,7 +805,24 @@ pub struct OpenIdConnectSecurityScheme {
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl OpenIdConnectSecurityScheme {
+    /// OpenID Connect discovered at `open_id_connect_url`.
+    pub fn new(open_id_connect_url: impl Into<String>) -> Self {
+        OpenIdConnectSecurityScheme {
+            open_id_connect_url: open_id_connect_url.into(),
+            description: None,
+        }
+    }
+
+    /// Sets [`description`](Self::description).
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
 pub struct MutualTlsSecurityScheme {
@@ -515,10 +830,19 @@ pub struct MutualTlsSecurityScheme {
     pub description: Option<String>,
 }
 
+impl MutualTlsSecurityScheme {
+    /// Sets [`description`](Self::description).
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // OAuth flows (field-presence union)
 // ---------------------------------------------------------------------------
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub enum OAuthFlows {
@@ -573,6 +897,7 @@ impl<'de> Deserialize<'de> for OAuthFlows {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -587,6 +912,36 @@ pub struct AuthorizationCodeOAuthFlow {
     pub pkce_required: Option<bool>,
 }
 
+impl AuthorizationCodeOAuthFlow {
+    /// The authorization code flow.
+    pub fn new(
+        authorization_url: impl Into<String>,
+        token_url: impl Into<String>,
+        scopes: HashMap<String, String>,
+    ) -> Self {
+        AuthorizationCodeOAuthFlow {
+            authorization_url: authorization_url.into(),
+            token_url: token_url.into(),
+            scopes,
+            refresh_url: None,
+            pkce_required: None,
+        }
+    }
+
+    /// Sets [`refresh_url`](Self::refresh_url).
+    pub fn with_refresh_url(mut self, refresh_url: impl Into<String>) -> Self {
+        self.refresh_url = Some(refresh_url.into());
+        self
+    }
+
+    /// Sets [`pkce_required`](Self::pkce_required).
+    pub fn with_pkce_required(mut self, pkce_required: bool) -> Self {
+        self.pkce_required = Some(pkce_required);
+        self
+    }
+}
+
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -598,6 +953,24 @@ pub struct ClientCredentialsOAuthFlow {
     pub refresh_url: Option<String>,
 }
 
+impl ClientCredentialsOAuthFlow {
+    /// The client credentials flow.
+    pub fn new(token_url: impl Into<String>, scopes: HashMap<String, String>) -> Self {
+        ClientCredentialsOAuthFlow {
+            token_url: token_url.into(),
+            scopes,
+            refresh_url: None,
+        }
+    }
+
+    /// Sets [`refresh_url`](Self::refresh_url).
+    pub fn with_refresh_url(mut self, refresh_url: impl Into<String>) -> Self {
+        self.refresh_url = Some(refresh_url.into());
+        self
+    }
+}
+
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -610,6 +983,29 @@ pub struct DeviceCodeOAuthFlow {
     pub refresh_url: Option<String>,
 }
 
+impl DeviceCodeOAuthFlow {
+    /// The device code flow.
+    pub fn new(
+        device_authorization_url: impl Into<String>,
+        token_url: impl Into<String>,
+        scopes: HashMap<String, String>,
+    ) -> Self {
+        DeviceCodeOAuthFlow {
+            device_authorization_url: device_authorization_url.into(),
+            token_url: token_url.into(),
+            scopes,
+            refresh_url: None,
+        }
+    }
+
+    /// Sets [`refresh_url`](Self::refresh_url).
+    pub fn with_refresh_url(mut self, refresh_url: impl Into<String>) -> Self {
+        self.refresh_url = Some(refresh_url.into());
+        self
+    }
+}
+
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -621,6 +1017,24 @@ pub struct ImplicitOAuthFlow {
     pub refresh_url: Option<String>,
 }
 
+impl ImplicitOAuthFlow {
+    /// The implicit flow.
+    pub fn new(authorization_url: impl Into<String>, scopes: HashMap<String, String>) -> Self {
+        ImplicitOAuthFlow {
+            authorization_url: authorization_url.into(),
+            scopes,
+            refresh_url: None,
+        }
+    }
+
+    /// Sets [`refresh_url`](Self::refresh_url).
+    pub fn with_refresh_url(mut self, refresh_url: impl Into<String>) -> Self {
+        self.refresh_url = Some(refresh_url.into());
+        self
+    }
+}
+
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -630,6 +1044,23 @@ pub struct PasswordOAuthFlow {
     pub scopes: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
+}
+
+impl PasswordOAuthFlow {
+    /// The resource owner password flow.
+    pub fn new(token_url: impl Into<String>, scopes: HashMap<String, String>) -> Self {
+        PasswordOAuthFlow {
+            token_url: token_url.into(),
+            scopes,
+            refresh_url: None,
+        }
+    }
+
+    /// Sets [`refresh_url`](Self::refresh_url).
+    pub fn with_refresh_url(mut self, refresh_url: impl Into<String>) -> Self {
+        self.refresh_url = Some(refresh_url.into());
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -644,6 +1075,7 @@ pub type SecurityRequirement = HashMap<String, Vec<String>>;
 // ---------------------------------------------------------------------------
 
 /// JWS signature for an AgentCard (RFC 7515).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -657,6 +1089,23 @@ pub struct AgentCardSignature {
     )]
     #[cfg_attr(feature = "fuzzing", arbitrary(default))]
     pub header: Option<HashMap<String, Value>>,
+}
+
+impl AgentCardSignature {
+    /// A JWS signature: the protected header and the signature, both base64url.
+    pub fn new(protected: impl Into<String>, signature: impl Into<String>) -> Self {
+        AgentCardSignature {
+            protected: protected.into(),
+            signature: signature.into(),
+            header: None,
+        }
+    }
+
+    /// Sets [`header`](Self::header).
+    pub fn with_header(mut self, header: HashMap<String, Value>) -> Self {
+        self.header = Some(header);
+        self
+    }
 }
 
 #[cfg(test)]
@@ -946,6 +1395,33 @@ mod tests {
             let json = serde_json::to_string(&flow).unwrap();
             let back: OAuthFlows = serde_json::from_str(&json).unwrap();
             assert_eq!(flow, back);
+        }
+    }
+
+    #[test]
+    fn test_security_scheme_optional_setters() {
+        let oidc = OpenIdConnectSecurityScheme::new("https://auth.example.com/.well-known")
+            .with_description("sign in");
+        assert_eq!(oidc.description.as_deref(), Some("sign in"));
+
+        let token = "https://auth.example.com/token";
+        let refresh = "https://auth.example.com/refresh";
+        let refresh_urls = [
+            ClientCredentialsOAuthFlow::new(token, HashMap::new())
+                .with_refresh_url(refresh)
+                .refresh_url,
+            DeviceCodeOAuthFlow::new("https://auth.example.com/device", token, HashMap::new())
+                .with_refresh_url(refresh)
+                .refresh_url,
+            ImplicitOAuthFlow::new("https://auth.example.com/authorize", HashMap::new())
+                .with_refresh_url(refresh)
+                .refresh_url,
+            PasswordOAuthFlow::new(token, HashMap::new())
+                .with_refresh_url(refresh)
+                .refresh_url,
+        ];
+        for url in refresh_urls {
+            assert_eq!(url.as_deref(), Some(refresh));
         }
     }
 

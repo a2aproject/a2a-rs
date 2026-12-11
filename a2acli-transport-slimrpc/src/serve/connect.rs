@@ -545,22 +545,7 @@ mod tests {
             _req: &GetExtendedAgentCardRequest,
         ) -> Result<AgentCard, A2AError> {
             self.record(params);
-            Ok(AgentCard {
-                name: "fake-agent".into(),
-                description: "fake".into(),
-                version: "0.0.0".into(),
-                supported_interfaces: vec![],
-                capabilities: AgentCapabilities::default(),
-                default_input_modes: vec![],
-                default_output_modes: vec![],
-                skills: vec![],
-                provider: None,
-                documentation_url: None,
-                icon_url: None,
-                security_schemes: None,
-                security_requirements: None,
-                signatures: None,
-            })
+            Ok(AgentCard::new("fake-agent", "fake", "0.0.0"))
         }
 
         async fn destroy(&self) -> Result<(), A2AError> {

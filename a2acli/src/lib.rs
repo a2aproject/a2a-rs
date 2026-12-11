@@ -2381,22 +2381,12 @@ fn resolve_agent_selection(cli: &Cli, matches: &ArgMatches) -> Result<AgentSelec
 /// Synthesizing keeps transport selection, tenant handling and credential
 /// attachment on a single path rather than growing a second card-less one.
 fn synthesized_endpoint_card(url: &str, binding: Binding) -> AgentCard {
-    AgentCard {
-        name: url.to_string(),
-        description: "synthesized from --endpoint; no agent card was resolved".to_string(),
-        version: VERSION.to_string(),
-        supported_interfaces: vec![AgentInterface::new(url, binding.protocol())],
-        capabilities: AgentCapabilities::default(),
-        default_input_modes: vec![],
-        default_output_modes: vec![],
-        skills: vec![],
-        provider: None,
-        documentation_url: None,
-        icon_url: None,
-        security_schemes: None,
-        security_requirements: None,
-        signatures: None,
-    }
+    AgentCard::new(
+        url.to_string(),
+        "synthesized from --endpoint; no agent card was resolved",
+        VERSION.to_string(),
+    )
+    .with_supported_interfaces(vec![AgentInterface::new(url, binding.protocol())])
 }
 
 async fn resolve_client(cli: &Cli, matches: &ArgMatches) -> Result<ResolvedClient, CliError> {
@@ -3892,30 +3882,23 @@ mod tests {
     }
 
     fn make_fixture_card(base_url: &str, name: &str) -> AgentCard {
-        AgentCard {
-            name: name.to_string(),
-            description: "CLI unit-test fixture".to_string(),
-            version: VERSION.to_string(),
-            supported_interfaces: vec![
-                AgentInterface::new(format!("{base_url}/jsonrpc"), TRANSPORT_PROTOCOL_JSONRPC),
-                AgentInterface::new(format!("{base_url}/rest"), TRANSPORT_PROTOCOL_HTTP_JSON),
-            ],
-            capabilities: AgentCapabilities {
-                streaming: Some(true),
-                push_notifications: Some(true),
-                extensions: None,
-                extended_agent_card: Some(true),
-            },
-            default_input_modes: vec!["text/plain".to_string()],
-            default_output_modes: vec!["text/plain".to_string()],
-            skills: vec![],
-            provider: None,
-            documentation_url: None,
-            icon_url: None,
-            security_schemes: None,
-            security_requirements: None,
-            signatures: None,
-        }
+        AgentCard::new(
+            name.to_string(),
+            "CLI unit-test fixture",
+            VERSION.to_string(),
+        )
+        .with_supported_interfaces(vec![
+            AgentInterface::new(format!("{base_url}/jsonrpc"), TRANSPORT_PROTOCOL_JSONRPC),
+            AgentInterface::new(format!("{base_url}/rest"), TRANSPORT_PROTOCOL_HTTP_JSON),
+        ])
+        .with_capabilities(
+            AgentCapabilities::default()
+                .with_streaming(true)
+                .with_push_notifications(true)
+                .with_extended_agent_card(true),
+        )
+        .with_default_input_modes(vec!["text/plain".to_string()])
+        .with_default_output_modes(vec!["text/plain".to_string()])
     }
 
     fn make_fixture_task(task_id: &str, context_id: &str, state: TaskState, text: &str) -> Task {
@@ -5197,30 +5180,16 @@ mod tests {
 
     #[test]
     fn test_agent_card_render_text() {
-        let card = AgentCard {
-            name: "Fixture".to_string(),
-            description: "desc".to_string(),
-            version: VERSION.to_string(),
-            supported_interfaces: vec![AgentInterface::new(
+        let card = AgentCard::new("Fixture", "desc", VERSION.to_string())
+            .with_supported_interfaces(vec![AgentInterface::new(
                 "http://host/jsonrpc",
                 TRANSPORT_PROTOCOL_JSONRPC,
-            )],
-            capabilities: AgentCapabilities {
-                streaming: Some(true),
-                push_notifications: Some(false),
-                extensions: None,
-                extended_agent_card: None,
-            },
-            default_input_modes: vec![],
-            default_output_modes: vec![],
-            skills: vec![],
-            provider: None,
-            documentation_url: None,
-            icon_url: None,
-            security_schemes: None,
-            security_requirements: None,
-            signatures: None,
-        };
+            )])
+            .with_capabilities(
+                AgentCapabilities::default()
+                    .with_streaming(true)
+                    .with_push_notifications(false),
+            );
 
         let text = card.render_text();
         assert!(text.contains("Name: Fixture"));
@@ -5324,27 +5293,8 @@ mod tests {
     /// the case it most needs to state plainly.
     #[test]
     fn test_agent_card_render_text_marks_an_empty_interface_list() {
-        let card = AgentCard {
-            name: "Bare".to_string(),
-            description: "no interfaces".to_string(),
-            version: VERSION.to_string(),
-            supported_interfaces: vec![],
-            capabilities: AgentCapabilities {
-                streaming: None,
-                push_notifications: None,
-                extensions: None,
-                extended_agent_card: None,
-            },
-            default_input_modes: vec![],
-            default_output_modes: vec![],
-            skills: vec![],
-            provider: None,
-            documentation_url: None,
-            icon_url: None,
-            security_schemes: None,
-            security_requirements: None,
-            signatures: None,
-        };
+        let card = AgentCard::new("Bare", "no interfaces", VERSION.to_string())
+            .with_capabilities(AgentCapabilities::default());
 
         let text = card.render_text();
         assert!(text.contains("Interfaces:\n  (none)"), "{text}");
