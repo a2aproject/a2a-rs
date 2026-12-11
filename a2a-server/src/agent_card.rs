@@ -25,6 +25,11 @@ pub struct StaticAgentCard {
 }
 
 impl StaticAgentCard {
+    /// Wrap a static [`AgentCard`] for serving via [`agent_card_router`].
+    ///
+    /// Pass the same card to [`crate::DefaultRequestHandler::with_agent_card`]
+    /// so the request handler enforces the capabilities and `defaultInputModes`
+    /// this card advertises.
     pub fn new(card: AgentCard) -> Self {
         StaticAgentCard { card }
     }
