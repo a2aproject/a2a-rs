@@ -62,7 +62,8 @@ The list should include `slimrpc`. Then continue with
 ## Install A Prebuilt Binary
 
 Each GitHub release tagged `a2acli-transport-slimrpc-v<version>` carries signed
-archives for macOS (arm64, x86_64), Linux (x86_64, arm64) and Windows (x86_64).
+archives for macOS (arm64), Linux (x86_64, arm64) and Windows (x86_64, arm64).
+On an Intel Mac, build it with `cargo install a2acli-transport-slimrpc`.
 The Go CLI (`a2a`) must already be installed; it is what discovers and launches
 the plugin. The sections below install the plugin on its own.
 
@@ -97,11 +98,11 @@ Windows build is x86_64 only. Read the
 [script](../scripts/install-slimrpc-plugin.ps1) first if you would rather not
 pipe it into a shell.
 
-Without the script, download
-`a2a-transport-slimrpc-v<version>-x86_64-pc-windows-msvc.zip` and its `.sha256`
-file from the release page, compare `(Get-FileHash <zip>).Hash` with the
-`.sha256` file, unzip, and copy `a2a-transport-slimrpc.exe` to a folder on your
-`PATH`.
+Without the script, download `a2a-transport-slimrpc-v<version>-<target>.zip`
+and its `.sha256` file from the release page. The target is
+`x86_64-pc-windows-msvc`, or `aarch64-pc-windows-msvc` on Arm. Compare
+`(Get-FileHash <zip>).Hash` with the `.sha256` file, unzip, and copy
+`a2a-transport-slimrpc.exe` to a folder on your `PATH`.
 
 **Linux** — download the archive from the
 [releases page](https://github.com/a2aproject/a2a-rs/releases) and put the
