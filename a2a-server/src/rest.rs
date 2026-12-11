@@ -1131,6 +1131,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_empty_page_token_is_the_first_page_over_rest() {
+        for (app, path) in [
+            (make_app as fn() -> axum::Router, "/tasks"),
+            (make_push_app, "/tasks/t1/pushNotificationConfigs"),
+        ] {
+            for (query, expected) in [
+                ("?pageToken=", StatusCode::OK),
+                ("?pageToken=nope", StatusCode::BAD_REQUEST),
+            ] {
+                let req = Request::builder()
+                    .header("a2a-version", "1.0")
+                    .uri(format!("{path}{query}"))
+                    .method("GET")
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = app().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), expected, "{path}{query}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_cancel_task_not_found() {
         let app = make_app();
         let req = Request::builder()

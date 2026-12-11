@@ -653,6 +653,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_list_empty_page_token_is_the_first_page() {
+        let store = InMemoryTaskStore::new();
+        for i in 0..3 {
+            store
+                .create(&make_task(&format!("t{i}"), "c1", TaskState::Submitted))
+                .await
+                .unwrap();
+        }
+        let first = store.list(&list_request(Some(2), None)).await.unwrap();
+        let empty = store
+            .list(&list_request(Some(2), Some(String::new())))
+            .await
+            .unwrap();
+
+        assert_eq!(ids(&empty), ids(&first));
+        assert_eq!(empty.next_page_token, first.next_page_token);
+        assert!(!empty.next_page_token.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_list_out_of_range_page_token_returns_empty_page() {
         let store = InMemoryTaskStore::new();
         for i in 0..3 {
