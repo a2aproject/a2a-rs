@@ -14,6 +14,24 @@ library also keeps its own: [a2a](a2a/CHANGELOG.md),
 
 ## [Unreleased]
 
+## [0.5.1](https://github.com/a2aproject/a2a-rs/compare/a2a-cli-v0.5.0...a2a-cli-v0.5.1) - 2026-12-11
+
+### Fixed
+
+- *(deps)* update patch and minor ([#608](https://github.com/a2aproject/a2a-rs/pull/608))
+- *(a2a-server)* close the TOCTOU race on a pending input (admit a continuation under a per-task lock) ([#620](https://github.com/a2aproject/a2a-rs/pull/620))
+- *(a2a-server)* treat an empty page token as the first page ([#605](https://github.com/a2aproject/a2a-rs/pull/605))
+- *(a2a-server)* broadcast a cancel between turns to the waiting subscriptions ([#618](https://github.com/a2aproject/a2a-rs/pull/618))
+- *(server)* pass a2a-tck CORE-CAP-003 and HTTP_JSON-SVC-001 (spec 1.0.1) ([#613](https://github.com/a2aproject/a2a-rs/pull/613))
+- *(a2a-server)* begin a task stream with the task object ([#587](https://github.com/a2aproject/a2a-rs/pull/587))
+
+### Other
+
+- *(guides)* add the server guide ([#568](https://github.com/a2aproject/a2a-rs/pull/568))
+- *(slimrpc)* pin the e2e caller identity to the client's did:key ([#603](https://github.com/a2aproject/a2a-rs/pull/603))
+- *(slimrpc)* name the SLIM 3.5 line in the README ([#600](https://github.com/a2aproject/a2a-rs/pull/600))
+- *(slimrpc)* mark the SLIM 3.5 move as breaking in the 0.4.0 notes ([#601](https://github.com/a2aproject/a2a-rs/pull/601))
+
 ## [0.5.0](https://github.com/a2aproject/a2a-rs/compare/a2a-cli-v0.4.5...a2a-cli-v0.5.0) - 2026-11-26
 
 ### Added

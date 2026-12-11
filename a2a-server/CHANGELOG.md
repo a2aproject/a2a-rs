@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/a2aproject/a2a-rs/compare/a2a-server-lf-v0.6.0...a2a-server-lf-v0.6.1) - 2026-12-11
+
+### Fixed
+
+- *(a2a-server)* close the TOCTOU race on a pending input (admit a continuation under a per-task lock) ([#620](https://github.com/a2aproject/a2a-rs/pull/620))
+- *(a2a-server)* treat an empty page token as the first page ([#605](https://github.com/a2aproject/a2a-rs/pull/605))
+- *(a2a-server)* broadcast a cancel between turns to the waiting subscriptions ([#618](https://github.com/a2aproject/a2a-rs/pull/618))
+- *(server)* pass a2a-tck CORE-CAP-003 and HTTP_JSON-SVC-001 (spec 1.0.1) ([#613](https://github.com/a2aproject/a2a-rs/pull/613))
+- *(a2a-server)* begin a task stream with the task object ([#587](https://github.com/a2aproject/a2a-rs/pull/587))
+
+### Other
+
+- *(guides)* add the server guide ([#568](https://github.com/a2aproject/a2a-rs/pull/568))
+
 ## [0.6.0](https://github.com/a2aproject/a2a-rs/compare/a2a-server-lf-v0.5.3...a2a-server-lf-v0.6.0) - 2026-11-26
 
 ### Added
