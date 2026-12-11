@@ -26,6 +26,19 @@ let message = Message::new(Role::User, vec![Part::text("hello")]);
 assert_eq!(message.text(), Some("hello"));
 ```
 
+The protocol types are `#[non_exhaustive]`, so a field or variant that a
+later protocol version adds is not a breaking change. Build a type with its
+`new` (or `Default`) and set optional fields with `with_*`; match its enums
+with a wildcard arm.
+
+```rust
+use a2a::{Task, TaskState, TaskStatus};
+
+let task = Task::new("task-1", "context-1", TaskStatus::new(TaskState::Working))
+    .with_metadata(Default::default());
+assert!(task.history.is_none());
+```
+
 ## Workspace
 
 This crate is part of the `a2a-rs` workspace.

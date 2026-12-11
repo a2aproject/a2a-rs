@@ -93,14 +93,7 @@ fn handler() -> DefaultRequestHandler {
 fn request(url: String) -> SendMessageRequest {
     SendMessageRequest::new(Message::new(Role::User, vec![Part::text("hi")])).with_configuration(
         SendMessageConfiguration::default().with_task_push_notification_config(
-            TaskPushNotificationConfig {
-                task_id: String::new(),
-                url,
-                id: None,
-                token: None,
-                authentication: None,
-                tenant: None,
-            },
+            TaskPushNotificationConfig::new(String::new(), url),
         ),
     )
 }

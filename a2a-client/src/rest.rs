@@ -689,10 +689,10 @@ mod tests {
 
         let (url, line) = spawn_request_line_server().await;
         let transport = RestTransport::new(crate::default_reqwest_client(None).unwrap(), url);
-        let req = DeleteTaskPushNotificationConfigRequest {
-            task_id: "t1".into(),
-            id: "c1".into(),
-            tenant: tenant.clone(),
+        let req = {
+            let mut request = DeleteTaskPushNotificationConfigRequest::new("t1", "c1");
+            request.tenant = tenant.clone();
+            request
         };
         let _ = transport.delete_push_config(&params, &req).await;
         assert_eq!(

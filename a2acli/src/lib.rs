@@ -1600,21 +1600,18 @@ fn build_push_notification_config(
         ));
     }
 
-    let authentication = command
-        .auth_scheme
-        .clone()
-        .map(|scheme| AuthenticationInfo {
-            scheme,
-            credentials: command.auth_credentials.clone(),
-        });
+    let authentication = command.auth_scheme.clone().map(|scheme| {
+        let mut auth = AuthenticationInfo::new(scheme);
+        auth.credentials = command.auth_credentials.clone();
+        auth
+    });
 
-    Ok(TaskPushNotificationConfig {
-        task_id: String::new(),
-        url: command.url.clone(),
-        id: command.config_id.clone(),
-        token: command.token.clone(),
-        authentication,
-        tenant: None,
+    Ok({
+        let mut config = TaskPushNotificationConfig::new(String::new(), command.url.clone());
+        config.id = command.config_id.clone();
+        config.token = command.token.clone();
+        config.authentication = authentication;
+        config
     })
 }
 
@@ -1650,10 +1647,13 @@ async fn run_push_config_command(
             } = resolve_client(cli, matches).await?;
             capabilities.require(Capability::PushNotifications)?;
             let result = client
-                .get_push_config(&GetTaskPushNotificationConfigRequest {
-                    task_id: command.task_id.clone(),
-                    id: command.id.clone(),
-                    tenant,
+                .get_push_config(&{
+                    let mut request = GetTaskPushNotificationConfigRequest::new(
+                        command.task_id.clone(),
+                        command.id.clone(),
+                    );
+                    request.tenant = tenant;
+                    request
                 })
                 .await;
             let response = finish_client_call(client, result).await?;
@@ -1667,11 +1667,13 @@ async fn run_push_config_command(
             } = resolve_client(cli, matches).await?;
             capabilities.require(Capability::PushNotifications)?;
             let result = client
-                .list_push_configs(&ListTaskPushNotificationConfigsRequest {
-                    task_id: command.task_id.clone(),
-                    page_size: command.page_size,
-                    page_token: command.page_token.clone(),
-                    tenant,
+                .list_push_configs(&{
+                    let mut request =
+                        ListTaskPushNotificationConfigsRequest::new(command.task_id.clone());
+                    request.page_size = command.page_size;
+                    request.page_token = command.page_token.clone();
+                    request.tenant = tenant;
+                    request
                 })
                 .await;
             let response = finish_client_call(client, result).await?;
@@ -1685,10 +1687,13 @@ async fn run_push_config_command(
             } = resolve_client(cli, matches).await?;
             capabilities.require(Capability::PushNotifications)?;
             let result = client
-                .delete_push_config(&DeleteTaskPushNotificationConfigRequest {
-                    task_id: command.task_id.clone(),
-                    id: command.id.clone(),
-                    tenant,
+                .delete_push_config(&{
+                    let mut request = DeleteTaskPushNotificationConfigRequest::new(
+                        command.task_id.clone(),
+                        command.id.clone(),
+                    );
+                    request.tenant = tenant;
+                    request
                 })
                 .await;
             finish_client_call(client, result).await?;
@@ -3845,10 +3850,7 @@ mod tests {
                 .cloned()
                 .collect();
 
-            Ok(ListTaskPushNotificationConfigsResponse {
-                configs,
-                next_page_token: None,
-            })
+            Ok(ListTaskPushNotificationConfigsResponse::new(configs))
         }
 
         async fn delete_push_config(
@@ -4660,14 +4662,8 @@ mod tests {
             transport
                 .create_push_config(
                     &params,
-                    &TaskPushNotificationConfig {
-                        task_id: "task-1".to_string(),
-                        url: "https://example.com/callback".to_string(),
-                        id: Some("cfg-1".to_string()),
-                        token: None,
-                        authentication: None,
-                        tenant: None,
-                    },
+                    &TaskPushNotificationConfig::new("task-1", "https://example.com/callback")
+                        .with_id("cfg-1"),
                 )
                 .await,
         );
@@ -4675,11 +4671,7 @@ mod tests {
             transport
                 .get_push_config(
                     &params,
-                    &GetTaskPushNotificationConfigRequest {
-                        task_id: "task-1".to_string(),
-                        id: "cfg-1".to_string(),
-                        tenant: None,
-                    },
+                    &GetTaskPushNotificationConfigRequest::new("task-1", "cfg-1"),
                 )
                 .await,
         );
@@ -4687,12 +4679,7 @@ mod tests {
             transport
                 .list_push_configs(
                     &params,
-                    &ListTaskPushNotificationConfigsRequest {
-                        task_id: "task-1".to_string(),
-                        page_size: None,
-                        page_token: None,
-                        tenant: None,
-                    },
+                    &ListTaskPushNotificationConfigsRequest::new("task-1"),
                 )
                 .await,
         );
@@ -4700,11 +4687,7 @@ mod tests {
             transport
                 .delete_push_config(
                     &params,
-                    &DeleteTaskPushNotificationConfigRequest {
-                        task_id: "task-1".to_string(),
-                        id: "cfg-1".to_string(),
-                        tenant: None,
-                    },
+                    &DeleteTaskPushNotificationConfigRequest::new("task-1", "cfg-1"),
                 )
                 .await,
         );
@@ -5315,17 +5298,12 @@ mod tests {
 
     #[test]
     fn test_push_config_render_text_includes_token_and_auth_scheme() {
-        let config = TaskPushNotificationConfig {
-            url: "https://example.com/hook".to_string(),
-            id: Some("cfg-1".to_string()),
-            task_id: "task-1".to_string(),
-            token: Some("tok-1".to_string()),
-            authentication: Some(AuthenticationInfo {
-                scheme: "Bearer".to_string(),
-                credentials: Some("super-secret".to_string()),
-            }),
-            tenant: None,
-        };
+        let config = TaskPushNotificationConfig::new("task-1", "https://example.com/hook")
+            .with_id("cfg-1")
+            .with_token("tok-1")
+            .with_authentication(
+                AuthenticationInfo::new("Bearer").with_credentials("super-secret"),
+            );
 
         let text = config.render_text();
         assert!(text.contains("Config ID: cfg-1"), "{text}");
@@ -5339,26 +5317,16 @@ mod tests {
 
     #[test]
     fn test_list_push_configs_render_text_empty_and_paged() {
-        let empty = ListTaskPushNotificationConfigsResponse {
-            configs: vec![],
-            next_page_token: Some("next-token".to_string()),
-        };
+        let empty =
+            ListTaskPushNotificationConfigsResponse::new(vec![]).with_next_page_token("next-token");
 
         let text = empty.render_text();
         assert!(text.contains("Next Page Token: next-token"), "{text}");
         assert!(text.contains("Configs: (none)"), "{text}");
 
-        let populated = ListTaskPushNotificationConfigsResponse {
-            configs: vec![TaskPushNotificationConfig {
-                url: "https://example.com/hook".to_string(),
-                id: Some("cfg-1".to_string()),
-                task_id: "task-1".to_string(),
-                token: None,
-                authentication: None,
-                tenant: None,
-            }],
-            next_page_token: None,
-        };
+        let populated = ListTaskPushNotificationConfigsResponse::new(vec![
+            TaskPushNotificationConfig::new("task-1", "https://example.com/hook").with_id("cfg-1"),
+        ]);
 
         let text = populated.render_text();
         assert!(!text.contains("Next Page Token"), "{text}");

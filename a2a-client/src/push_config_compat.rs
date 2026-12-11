@@ -33,10 +33,7 @@ pub(crate) fn deserialize_list_task_push_notification_configs_response(
     serde_json::from_value::<ListTaskPushNotificationConfigsResponse>(payload.clone()).or_else(
         |serde_error| {
             serde_json::from_value::<Vec<TaskPushNotificationConfig>>(payload.clone())
-                .map(|configs| ListTaskPushNotificationConfigsResponse {
-                    configs,
-                    next_page_token: None,
-                })
+                .map(ListTaskPushNotificationConfigsResponse::new)
                 .or_else(|array_error| {
                     protojson_conv::from_value(payload).map_err(|protojson_error| {
                         A2AError::internal(format!(
@@ -54,17 +51,11 @@ mod tests {
     use serde_json::json;
 
     fn sample_task_push_config() -> TaskPushNotificationConfig {
-        TaskPushNotificationConfig {
-            task_id: "t1".into(),
-            url: "https://example.invalid/webhook".into(),
-            id: Some("cfg1".into()),
-            token: Some("token-1".into()),
-            authentication: Some(AuthenticationInfo {
-                scheme: "Bearer".into(),
-                credentials: Some("secret".into()),
-            }),
-            tenant: Some("tenant-1".into()),
-        }
+        TaskPushNotificationConfig::new("t1", "https://example.invalid/webhook")
+            .with_id("cfg1")
+            .with_token("token-1")
+            .with_authentication(AuthenticationInfo::new("Bearer").with_credentials("secret"))
+            .with_tenant("tenant-1")
     }
 
     #[test]
@@ -105,10 +96,9 @@ mod tests {
 
     #[test]
     fn parses_nested_list_task_push_configs_shape() {
-        let response = ListTaskPushNotificationConfigsResponse {
-            configs: vec![sample_task_push_config()],
-            next_page_token: Some("next".into()),
-        };
+        let response =
+            ListTaskPushNotificationConfigsResponse::new(vec![sample_task_push_config()])
+                .with_next_page_token("next");
         let payload = serde_json::to_value(response.clone()).unwrap();
         let parsed = deserialize_list_task_push_notification_configs_response(payload).unwrap();
         assert_eq!(parsed, response);
@@ -116,10 +106,9 @@ mod tests {
 
     #[test]
     fn falls_back_to_flattened_protojson_list_task_push_configs_shape() {
-        let response = ListTaskPushNotificationConfigsResponse {
-            configs: vec![sample_task_push_config()],
-            next_page_token: Some("next".into()),
-        };
+        let response =
+            ListTaskPushNotificationConfigsResponse::new(vec![sample_task_push_config()])
+                .with_next_page_token("next");
         let payload = protojson_conv::to_value(&response).unwrap();
         let parsed = deserialize_list_task_push_notification_configs_response(payload).unwrap();
         assert_eq!(parsed, response);

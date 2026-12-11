@@ -37,14 +37,9 @@ fn sample_task(id: &str, state: TaskState) -> Task {
 }
 
 fn sample_push_config(id: &str) -> TaskPushNotificationConfig {
-    TaskPushNotificationConfig {
-        task_id: "task-1".to_string(),
-        tenant: None,
-        url: "https://example.com/callback".to_string(),
-        id: Some(id.to_string()),
-        token: Some("tok-1".to_string()),
-        authentication: None,
-    }
+    TaskPushNotificationConfig::new("task-1", "https://example.com/callback")
+        .with_id(id.to_string())
+        .with_token("tok-1")
 }
 
 fn sample_agent_card() -> AgentCard {
@@ -174,13 +169,13 @@ impl RequestHandler for TestHandler {
         if req.id == "missing" {
             return Err(A2AError::task_not_found(&req.id));
         }
-        Ok(TaskPushNotificationConfig {
-            task_id: req.task_id,
-            tenant: req.tenant,
-            url: "https://example.com/callback".to_string(),
-            id: Some(req.id),
-            token: Some("tok-1".to_string()),
-            authentication: None,
+        Ok({
+            let mut config =
+                TaskPushNotificationConfig::new(req.task_id, "https://example.com/callback")
+                    .with_id(req.id)
+                    .with_token("tok-1");
+            config.tenant = req.tenant;
+            config
         })
     }
 
@@ -189,14 +184,13 @@ impl RequestHandler for TestHandler {
         _ctx: &CallContext,
         req: ListTaskPushNotificationConfigsRequest,
     ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
-        Ok(ListTaskPushNotificationConfigsResponse {
-            configs: vec![TaskPushNotificationConfig {
-                task_id: req.task_id,
-                tenant: req.tenant,
-                ..sample_push_config("cfg-1")
-            }],
-            next_page_token: Some("next".to_string()),
-        })
+        Ok(ListTaskPushNotificationConfigsResponse::new(vec![{
+            let mut config = sample_push_config("cfg-1");
+            config.task_id = req.task_id;
+            config.tenant = req.tenant;
+            config
+        }])
+        .with_next_page_token("next"))
     }
 
     async fn delete_push_config(
@@ -359,11 +353,7 @@ async fn grpc_transport_end_to_end() {
     let fetched = transport
         .get_push_config(
             &versioned_params(),
-            &GetTaskPushNotificationConfigRequest {
-                task_id: "task-1".to_string(),
-                id: "cfg-1".to_string(),
-                tenant: None,
-            },
+            &GetTaskPushNotificationConfigRequest::new("task-1", "cfg-1"),
         )
         .await
         .unwrap();
@@ -372,12 +362,9 @@ async fn grpc_transport_end_to_end() {
     let configs = transport
         .list_push_configs(
             &versioned_params(),
-            &ListTaskPushNotificationConfigsRequest {
-                task_id: "task-1".to_string(),
-                page_size: Some(10),
-                page_token: Some("token-1".to_string()),
-                tenant: None,
-            },
+            &ListTaskPushNotificationConfigsRequest::new("task-1")
+                .with_page_size(10)
+                .with_page_token("token-1"),
         )
         .await
         .unwrap();
@@ -386,11 +373,7 @@ async fn grpc_transport_end_to_end() {
     transport
         .delete_push_config(
             &versioned_params(),
-            &DeleteTaskPushNotificationConfigRequest {
-                task_id: "task-1".to_string(),
-                id: "cfg-1".to_string(),
-                tenant: None,
-            },
+            &DeleteTaskPushNotificationConfigRequest::new("task-1", "cfg-1"),
         )
         .await
         .unwrap();
@@ -437,11 +420,7 @@ async fn grpc_transport_streaming_and_error_paths() {
     let err = transport
         .delete_push_config(
             &versioned_params(),
-            &DeleteTaskPushNotificationConfigRequest {
-                task_id: "task-1".to_string(),
-                id: "missing".to_string(),
-                tenant: None,
-            },
+            &DeleteTaskPushNotificationConfigRequest::new("task-1", "missing"),
         )
         .await
         .unwrap_err();

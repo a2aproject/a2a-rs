@@ -471,14 +471,7 @@ mod tests {
     }
 
     fn sample_config(url: &str) -> TaskPushNotificationConfig {
-        TaskPushNotificationConfig {
-            task_id: String::new(),
-            url: url.to_string(),
-            id: None,
-            token: None,
-            authentication: None,
-            tenant: None,
-        }
+        TaskPushNotificationConfig::new(String::new(), url.to_string())
     }
 
     #[tokio::test]
@@ -489,13 +482,12 @@ mod tests {
             validate_urls: false,
             ..Default::default()
         }));
-        let config = TaskPushNotificationConfig {
-            token: Some("tok".to_string()),
-            authentication: Some(AuthenticationInfo {
-                scheme: "bearer".to_string(),
-                credentials: Some("secret".to_string()),
-            }),
-            ..sample_config("http://127.0.0.1:1/callback")
+        let config = {
+            let mut config = sample_config("http://127.0.0.1:1/callback");
+            config.token = Some("tok".to_string());
+            config.authentication =
+                Some(AuthenticationInfo::new("bearer").with_credentials("secret"));
+            config
         };
         let result = sender.send_push(&config, sample_status_update()).await;
         assert!(result.is_err());
@@ -508,17 +500,8 @@ mod tests {
             validate_urls: false,
             ..Default::default()
         }));
-        let config = TaskPushNotificationConfig {
-            task_id: String::new(),
-            url: "http://127.0.0.1:1/callback".to_string(),
-            id: None,
-            token: None,
-            authentication: Some(AuthenticationInfo {
-                scheme: "basic".to_string(),
-                credentials: Some("dXNlcjpwYXNz".to_string()),
-            }),
-            tenant: None,
-        };
+        let config = TaskPushNotificationConfig::new(String::new(), "http://127.0.0.1:1/callback")
+            .with_authentication(AuthenticationInfo::new("basic").with_credentials("dXNlcjpwYXNz"));
         let result = sender.send_push(&config, sample_status_update()).await;
         // Will fail to connect but exercises basic auth header path
         assert!(result.is_err());
@@ -560,12 +543,11 @@ mod tests {
             ("Basic", "Basic tok"),
             ("DPoP", "DPoP tok"),
         ] {
-            let config = TaskPushNotificationConfig {
-                authentication: Some(AuthenticationInfo {
-                    scheme: scheme.to_string(),
-                    credentials: Some("tok".to_string()),
-                }),
-                ..sample_config(&url)
+            let config = {
+                let mut config = sample_config(&url);
+                config.authentication =
+                    Some(AuthenticationInfo::new(scheme.to_string()).with_credentials("tok"));
+                config
             };
             sender
                 .send_push(&config, sample_status_update())
@@ -584,12 +566,11 @@ mod tests {
         install_crypto_provider();
         let sender = HttpPushSender::new(None);
         for scheme in ["", "Bearer x", "Bearer\r\nX-Injected: 1"] {
-            let config = TaskPushNotificationConfig {
-                authentication: Some(AuthenticationInfo {
-                    scheme: scheme.to_string(),
-                    credentials: Some("tok".to_string()),
-                }),
-                ..sample_config("https://example.com/callback")
+            let config = {
+                let mut config = sample_config("https://example.com/callback");
+                config.authentication =
+                    Some(AuthenticationInfo::new(scheme.to_string()).with_credentials("tok"));
+                config
             };
             let error = sender
                 .send_push(&config, sample_status_update())
@@ -753,17 +734,10 @@ mod tests {
     async fn test_send_push_rejects_crlf_credentials() {
         install_crypto_provider();
         let sender = HttpPushSender::new(None);
-        let config = TaskPushNotificationConfig {
-            task_id: String::new(),
-            url: "https://example.com/callback".to_string(),
-            id: None,
-            token: None,
-            authentication: Some(AuthenticationInfo {
-                scheme: "bearer".to_string(),
-                credentials: Some("secret\r\nX-Injected: 1".to_string()),
-            }),
-            tenant: None,
-        };
+        let config = TaskPushNotificationConfig::new(String::new(), "https://example.com/callback")
+            .with_authentication(
+                AuthenticationInfo::new("bearer").with_credentials("secret\r\nX-Injected: 1"),
+            );
         let result = sender.send_push(&config, sample_status_update()).await;
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().code, error_code::INVALID_PARAMS);
@@ -773,14 +747,8 @@ mod tests {
     async fn test_send_push_rejects_crlf_token() {
         install_crypto_provider();
         let sender = HttpPushSender::new(None);
-        let config = TaskPushNotificationConfig {
-            task_id: String::new(),
-            url: "https://example.com/callback".to_string(),
-            id: None,
-            token: Some("tok\nX-Injected: 1".to_string()),
-            authentication: None,
-            tenant: None,
-        };
+        let config = TaskPushNotificationConfig::new(String::new(), "https://example.com/callback")
+            .with_token("tok\nX-Injected: 1");
         let result = sender.send_push(&config, sample_status_update()).await;
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().code, error_code::INVALID_PARAMS);

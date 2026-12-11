@@ -463,10 +463,9 @@ pub fn to_proto_authentication_info(a: &AuthenticationInfo) -> proto::Authentica
 }
 
 pub fn from_proto_authentication_info(a: &proto::AuthenticationInfo) -> AuthenticationInfo {
-    AuthenticationInfo {
-        scheme: a.scheme.clone(),
-        credentials: empty_to_none(&a.credentials),
-    }
+    let mut auth = AuthenticationInfo::new(a.scheme.clone());
+    auth.credentials = empty_to_none(&a.credentials);
+    auth
 }
 
 // ---------------------------------------------------------------------------
@@ -489,17 +488,15 @@ pub fn to_proto_task_push_notification_config(
 pub fn from_proto_task_push_notification_config(
     c: &proto::TaskPushNotificationConfig,
 ) -> TaskPushNotificationConfig {
-    TaskPushNotificationConfig {
-        url: c.url.clone(),
-        id: empty_to_none(&c.id),
-        task_id: c.task_id.clone(),
-        token: empty_to_none(&c.token),
-        authentication: c
-            .authentication
-            .as_ref()
-            .map(from_proto_authentication_info),
-        tenant: empty_to_none(&c.tenant),
-    }
+    let mut config = TaskPushNotificationConfig::new(c.task_id.clone(), c.url.clone());
+    config.id = empty_to_none(&c.id);
+    config.token = empty_to_none(&c.token);
+    config.authentication = c
+        .authentication
+        .as_ref()
+        .map(from_proto_authentication_info);
+    config.tenant = empty_to_none(&c.tenant);
+    config
 }
 
 // ---------------------------------------------------------------------------
@@ -563,23 +560,19 @@ pub fn to_proto_send_message_request(r: &SendMessageRequest) -> proto::SendMessa
 pub fn from_proto_send_message_request(
     r: &proto::SendMessageRequest,
 ) -> Result<SendMessageRequest, FieldViolation> {
-    Ok({
-        let mut request = SendMessageRequest::new(
-            r.message
-                .as_ref()
-                .ok_or_else(|| required("message"))
-                .and_then(|message| {
-                    from_proto_message(message).map_err(|v| within("message", v))
-                })?,
-        );
-        request.tenant = empty_to_none(&r.tenant);
-        request.configuration = r
-            .configuration
+    let mut request = SendMessageRequest::new(
+        r.message
             .as_ref()
-            .map(from_proto_send_message_configuration);
-        request.metadata = opt_metadata_from_proto(&r.metadata);
-        request
-    })
+            .ok_or_else(|| required("message"))
+            .and_then(|message| from_proto_message(message).map_err(|v| within("message", v)))?,
+    );
+    request.tenant = empty_to_none(&r.tenant);
+    request.configuration = r
+        .configuration
+        .as_ref()
+        .map(from_proto_send_message_configuration);
+    request.metadata = opt_metadata_from_proto(&r.metadata);
+    Ok(request)
 }
 
 pub fn to_proto_get_task_request(r: &GetTaskRequest) -> proto::GetTaskRequest {
@@ -718,11 +711,9 @@ pub fn to_proto_get_task_push_notification_config_request(
 pub fn from_proto_get_task_push_notification_config_request(
     r: &proto::GetTaskPushNotificationConfigRequest,
 ) -> GetTaskPushNotificationConfigRequest {
-    GetTaskPushNotificationConfigRequest {
-        tenant: empty_to_none(&r.tenant),
-        task_id: r.task_id.clone(),
-        id: r.id.clone(),
-    }
+    let mut request = GetTaskPushNotificationConfigRequest::new(r.task_id.clone(), r.id.clone());
+    request.tenant = empty_to_none(&r.tenant);
+    request
 }
 
 pub fn to_proto_delete_task_push_notification_config_request(
@@ -738,11 +729,9 @@ pub fn to_proto_delete_task_push_notification_config_request(
 pub fn from_proto_delete_task_push_notification_config_request(
     r: &proto::DeleteTaskPushNotificationConfigRequest,
 ) -> DeleteTaskPushNotificationConfigRequest {
-    DeleteTaskPushNotificationConfigRequest {
-        tenant: empty_to_none(&r.tenant),
-        task_id: r.task_id.clone(),
-        id: r.id.clone(),
-    }
+    let mut request = DeleteTaskPushNotificationConfigRequest::new(r.task_id.clone(), r.id.clone());
+    request.tenant = empty_to_none(&r.tenant);
+    request
 }
 
 pub fn to_proto_list_task_push_notification_configs_request(
@@ -759,16 +748,15 @@ pub fn to_proto_list_task_push_notification_configs_request(
 pub fn from_proto_list_task_push_notification_configs_request(
     r: &proto::ListTaskPushNotificationConfigsRequest,
 ) -> ListTaskPushNotificationConfigsRequest {
-    ListTaskPushNotificationConfigsRequest {
-        tenant: empty_to_none(&r.tenant),
-        task_id: r.task_id.clone(),
-        page_size: if r.page_size == 0 {
-            None
-        } else {
-            Some(r.page_size)
-        },
-        page_token: empty_to_none(&r.page_token),
-    }
+    let mut request = ListTaskPushNotificationConfigsRequest::new(r.task_id.clone());
+    request.tenant = empty_to_none(&r.tenant);
+    request.page_size = if r.page_size == 0 {
+        None
+    } else {
+        Some(r.page_size)
+    };
+    request.page_token = empty_to_none(&r.page_token);
+    request
 }
 
 pub fn to_proto_list_task_push_notification_configs_response(
@@ -787,14 +775,14 @@ pub fn to_proto_list_task_push_notification_configs_response(
 pub fn from_proto_list_task_push_notification_configs_response(
     r: &proto::ListTaskPushNotificationConfigsResponse,
 ) -> ListTaskPushNotificationConfigsResponse {
-    ListTaskPushNotificationConfigsResponse {
-        configs: r
-            .configs
+    let mut response = ListTaskPushNotificationConfigsResponse::new(
+        r.configs
             .iter()
             .map(from_proto_task_push_notification_config)
             .collect(),
-        next_page_token: empty_to_none(&r.next_page_token),
-    }
+    );
+    response.next_page_token = empty_to_none(&r.next_page_token);
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -1570,17 +1558,11 @@ mod tests {
 
     #[test]
     fn test_push_notification_config_roundtrip() {
-        let tpnc = TaskPushNotificationConfig {
-            task_id: "task-1".to_string(),
-            tenant: Some("tenant-1".to_string()),
-            url: "https://example.com/webhook".to_string(),
-            id: Some("config-1".to_string()),
-            token: Some("tok-123".to_string()),
-            authentication: Some(AuthenticationInfo {
-                scheme: "Bearer".to_string(),
-                credentials: Some("secret".to_string()),
-            }),
-        };
+        let tpnc = TaskPushNotificationConfig::new("task-1", "https://example.com/webhook")
+            .with_tenant("tenant-1")
+            .with_id("config-1")
+            .with_token("tok-123")
+            .with_authentication(AuthenticationInfo::new("Bearer").with_credentials("secret"));
         let proto_tpnc = to_proto_task_push_notification_config(&tpnc);
         let back = from_proto_task_push_notification_config(&proto_tpnc);
         assert_eq!(tpnc, back);
@@ -1598,17 +1580,14 @@ mod tests {
         .with_configuration(
             SendMessageConfiguration::default()
                 .with_accepted_output_modes(vec!["text/plain".to_string()])
-                .with_task_push_notification_config(TaskPushNotificationConfig {
-                    url: "http://push.example.com".to_string(),
-                    id: Some("pnc-1".to_string()),
-                    task_id: String::new(),
-                    token: Some("tok".to_string()),
-                    authentication: Some(AuthenticationInfo {
-                        scheme: "Bearer".to_string(),
-                        credentials: Some("secret".to_string()),
-                    }),
-                    tenant: None,
-                })
+                .with_task_push_notification_config(
+                    TaskPushNotificationConfig::new(String::new(), "http://push.example.com")
+                        .with_id("pnc-1")
+                        .with_token("tok")
+                        .with_authentication(
+                            AuthenticationInfo::new("Bearer").with_credentials("secret"),
+                        ),
+                )
                 .with_history_length(5)
                 .with_return_immediately(true),
         )
@@ -1748,11 +1727,7 @@ mod tests {
 
     #[test]
     fn test_get_push_notification_config_request_roundtrip() {
-        let req = GetTaskPushNotificationConfigRequest {
-            task_id: "t1".to_string(),
-            id: "cfg1".to_string(),
-            tenant: Some("ten".to_string()),
-        };
+        let req = GetTaskPushNotificationConfigRequest::new("t1", "cfg1").with_tenant("ten");
         let proto = to_proto_get_task_push_notification_config_request(&req);
         let back = from_proto_get_task_push_notification_config_request(&proto);
         assert_eq!(req, back);
@@ -1760,11 +1735,7 @@ mod tests {
 
     #[test]
     fn test_delete_push_notification_config_request_roundtrip() {
-        let req = DeleteTaskPushNotificationConfigRequest {
-            task_id: "t1".to_string(),
-            id: "cfg1".to_string(),
-            tenant: Some("ten".to_string()),
-        };
+        let req = DeleteTaskPushNotificationConfigRequest::new("t1", "cfg1").with_tenant("ten");
         let proto = to_proto_delete_task_push_notification_config_request(&req);
         let back = from_proto_delete_task_push_notification_config_request(&proto);
         assert_eq!(req, back);
@@ -1772,12 +1743,10 @@ mod tests {
 
     #[test]
     fn test_list_push_notification_configs_request_roundtrip() {
-        let req = ListTaskPushNotificationConfigsRequest {
-            task_id: "t1".to_string(),
-            page_size: Some(5),
-            page_token: Some("tok".to_string()),
-            tenant: Some("ten".to_string()),
-        };
+        let req = ListTaskPushNotificationConfigsRequest::new("t1")
+            .with_page_size(5)
+            .with_page_token("tok")
+            .with_tenant("ten");
         let proto = to_proto_list_task_push_notification_configs_request(&req);
         let back = from_proto_list_task_push_notification_configs_request(&proto);
         assert_eq!(req, back);
@@ -1785,17 +1754,10 @@ mod tests {
 
     #[test]
     fn test_list_push_notification_configs_response_roundtrip() {
-        let resp = ListTaskPushNotificationConfigsResponse {
-            configs: vec![TaskPushNotificationConfig {
-                task_id: "t1".to_string(),
-                tenant: None,
-                url: "http://x.com".to_string(),
-                id: Some("c1".to_string()),
-                token: None,
-                authentication: None,
-            }],
-            next_page_token: Some("next".to_string()),
-        };
+        let resp = ListTaskPushNotificationConfigsResponse::new(vec![
+            TaskPushNotificationConfig::new("t1", "http://x.com").with_id("c1"),
+        ])
+        .with_next_page_token("next");
         let proto = to_proto_list_task_push_notification_configs_response(&resp);
         let back = from_proto_list_task_push_notification_configs_response(&proto);
         assert_eq!(resp.configs.len(), back.configs.len());
@@ -2338,14 +2300,10 @@ mod tests {
 
     #[test]
     fn test_create_push_notification_config_request_roundtrip() {
-        let req = TaskPushNotificationConfig {
-            url: "http://cb.example.com".to_string(),
-            id: Some("c1".to_string()),
-            task_id: "t1".to_string(),
-            token: Some("tok".to_string()),
-            authentication: None,
-            tenant: Some("ten".to_string()),
-        };
+        let req = TaskPushNotificationConfig::new("t1", "http://cb.example.com")
+            .with_id("c1")
+            .with_token("tok")
+            .with_tenant("ten");
         let proto = to_proto_create_task_push_notification_config_request(&req);
         let back = from_proto_create_task_push_notification_config_request(&proto);
         assert_eq!(req.task_id, back.task_id);
@@ -2354,10 +2312,7 @@ mod tests {
 
     #[test]
     fn test_authentication_info_roundtrip() {
-        let auth = AuthenticationInfo {
-            scheme: "Bearer".to_string(),
-            credentials: Some("token123".to_string()),
-        };
+        let auth = AuthenticationInfo::new("Bearer").with_credentials("token123");
         let proto = to_proto_authentication_info(&auth);
         let back = from_proto_authentication_info(&proto);
         assert_eq!(auth, back);
@@ -2365,10 +2320,7 @@ mod tests {
 
     #[test]
     fn test_authentication_info_no_credentials() {
-        let auth = AuthenticationInfo {
-            scheme: "Bearer".to_string(),
-            credentials: None,
-        };
+        let auth = AuthenticationInfo::new("Bearer");
         let proto = to_proto_authentication_info(&auth);
         let back = from_proto_authentication_info(&proto);
         assert_eq!(auth, back);

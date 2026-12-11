@@ -286,14 +286,11 @@ impl ItkExecutor {
         push_url: &str,
         streaming: bool,
     ) -> Result<Vec<String>, String> {
-        let push_config = TaskPushNotificationConfig {
-            task_id: String::new(), // will be filled by the server
-            url: format!("{push_url}/notifications"),
-            id: Some("itk-push".to_string()),
-            token: Some("itk-token".to_string()),
-            authentication: None,
-            tenant: None,
-        };
+        // The server fills in the task id.
+        let push_config =
+            TaskPushNotificationConfig::new(String::new(), format!("{push_url}/notifications"))
+                .with_id("itk-push")
+                .with_token("itk-token");
 
         let req = SendMessageRequest::new(msg).with_configuration(
             SendMessageConfiguration::default().with_task_push_notification_config(push_config),

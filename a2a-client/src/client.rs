@@ -385,14 +385,10 @@ mod tests {
             req: &GetTaskPushNotificationConfigRequest,
         ) -> Result<TaskPushNotificationConfig, A2AError> {
             self.record(methods::GET_PUSH_CONFIG, params);
-            Ok(TaskPushNotificationConfig {
-                task_id: req.task_id.clone(),
-                url: "http://example.com".into(),
-                id: Some(req.id.clone()),
-                token: None,
-                authentication: None,
-                tenant: None,
-            })
+            Ok(
+                TaskPushNotificationConfig::new(req.task_id.clone(), "http://example.com")
+                    .with_id(req.id.clone()),
+            )
         }
 
         async fn list_push_configs(
@@ -401,10 +397,7 @@ mod tests {
             _req: &ListTaskPushNotificationConfigsRequest,
         ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
             self.record(methods::LIST_PUSH_CONFIGS, params);
-            Ok(ListTaskPushNotificationConfigsResponse {
-                configs: vec![],
-                next_page_token: None,
-            })
+            Ok(ListTaskPushNotificationConfigsResponse::new(vec![]))
         }
 
         async fn delete_push_config(
@@ -596,14 +589,7 @@ mod tests {
     #[tokio::test]
     async fn test_create_push_config() {
         let client = make_client();
-        let req = TaskPushNotificationConfig {
-            task_id: "t1".into(),
-            url: "http://example.com".into(),
-            id: None,
-            token: None,
-            authentication: None,
-            tenant: None,
-        };
+        let req = TaskPushNotificationConfig::new("t1", "http://example.com");
         let resp = client.create_push_config(&req).await.unwrap();
         assert_eq!(resp.task_id, "t1");
     }
@@ -611,11 +597,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_push_config() {
         let client = make_client();
-        let req = GetTaskPushNotificationConfigRequest {
-            task_id: "t1".into(),
-            id: "cfg1".into(),
-            tenant: None,
-        };
+        let req = GetTaskPushNotificationConfigRequest::new("t1", "cfg1");
         let resp = client.get_push_config(&req).await.unwrap();
         assert_eq!(resp.id, Some("cfg1".into()));
     }
@@ -623,12 +605,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_push_configs() {
         let client = make_client();
-        let req = ListTaskPushNotificationConfigsRequest {
-            task_id: "t1".into(),
-            page_size: None,
-            page_token: None,
-            tenant: None,
-        };
+        let req = ListTaskPushNotificationConfigsRequest::new("t1");
         let resp = client.list_push_configs(&req).await.unwrap();
         assert!(resp.configs.is_empty());
     }
@@ -636,11 +613,7 @@ mod tests {
     #[tokio::test]
     async fn test_delete_push_config() {
         let client = make_client();
-        let req = DeleteTaskPushNotificationConfigRequest {
-            task_id: "t1".into(),
-            id: "cfg1".into(),
-            tenant: None,
-        };
+        let req = DeleteTaskPushNotificationConfigRequest::new("t1", "cfg1");
         client.delete_push_config(&req).await.unwrap();
     }
 

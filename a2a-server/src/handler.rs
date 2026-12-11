@@ -1735,9 +1735,11 @@ impl RequestHandler for DefaultRequestHandler {
         let end = (start + page_size).min(configs.len());
         let next_page_token = (end < configs.len()).then(|| end.to_string());
 
-        Ok(ListTaskPushNotificationConfigsResponse {
-            configs: configs[start..end].to_vec(),
-            next_page_token,
+        Ok({
+            let mut response =
+                ListTaskPushNotificationConfigsResponse::new(configs[start..end].to_vec());
+            response.next_page_token = next_page_token;
+            response
         })
     }
 
@@ -2180,13 +2182,12 @@ mod tests {
 
         async fn list(&self, task_id: &str) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
             Ok((0..self.count)
-                .map(|i| TaskPushNotificationConfig {
-                    task_id: task_id.to_string(),
-                    url: format!("https://example.com/hook/{i}"),
-                    id: Some(format!("cfg-{i:04}")),
-                    token: None,
-                    authentication: None,
-                    tenant: None,
+                .map(|i| {
+                    TaskPushNotificationConfig::new(
+                        task_id.to_string(),
+                        format!("https://example.com/hook/{i}"),
+                    )
+                    .with_id(format!("cfg-{i:04}"))
                 })
                 .collect())
         }
@@ -2886,12 +2887,11 @@ mod tests {
         let mut request = send_request();
         // A loopback webhook is refused by the default URL validation.
         request.configuration = Some(
-            SendMessageConfiguration::default().with_task_push_notification_config(
-                TaskPushNotificationConfig {
-                    url: "http://127.0.0.1:9/callback".into(),
-                    ..push_config("")
-                },
-            ),
+            SendMessageConfiguration::default().with_task_push_notification_config({
+                let mut config = push_config("");
+                config.url = "http://127.0.0.1:9/callback".into();
+                config
+            }),
         );
         handler
             .send_message(&CallContext::default(), request)
@@ -4330,42 +4330,20 @@ mod tests {
             handler
                 .create_push_config(
                     &ctx,
-                    TaskPushNotificationConfig {
-                        url: "https://example.com/push".into(),
-                        id: None,
-                        task_id: "t".into(),
-                        token: None,
-                        authentication: None,
-                        tenant: None,
-                    },
+                    TaskPushNotificationConfig::new("t", "https://example.com/push"),
                 )
                 .await
                 .is_err()
         );
         assert!(
             handler
-                .get_push_config(
-                    &ctx,
-                    GetTaskPushNotificationConfigRequest {
-                        task_id: "t".into(),
-                        id: "cfg".into(),
-                        tenant: None,
-                    },
-                )
+                .get_push_config(&ctx, GetTaskPushNotificationConfigRequest::new("t", "cfg"),)
                 .await
                 .is_err()
         );
         assert!(
             handler
-                .list_push_configs(
-                    &ctx,
-                    ListTaskPushNotificationConfigsRequest {
-                        task_id: "t".into(),
-                        page_size: None,
-                        page_token: None,
-                        tenant: None,
-                    },
-                )
+                .list_push_configs(&ctx, ListTaskPushNotificationConfigsRequest::new("t"),)
                 .await
                 .is_err()
         );
@@ -4373,11 +4351,7 @@ mod tests {
             handler
                 .delete_push_config(
                     &ctx,
-                    DeleteTaskPushNotificationConfigRequest {
-                        task_id: "t".into(),
-                        id: "cfg".into(),
-                        tenant: None,
-                    },
+                    DeleteTaskPushNotificationConfigRequest::new("t", "cfg"),
                 )
                 .await
                 .is_err()
@@ -5004,9 +4978,10 @@ mod tests {
             {
                 return Ok(Vec::new());
             }
-            Ok(vec![TaskPushNotificationConfig {
-                url: "http://127.0.0.1:9/callback".into(),
-                ..push_config(task_id)
+            Ok(vec![{
+                let mut config = push_config(task_id);
+                config.url = "http://127.0.0.1:9/callback".into();
+                config
             }])
         }
 
@@ -5033,9 +5008,10 @@ mod tests {
     async fn test_second_push_fails_store_passes_save_get_and_deletes_through() {
         let store = second_push_fails_store(Default::default());
         let one = push_config("t1");
-        let two = TaskPushNotificationConfig {
-            id: Some("cfg-2".into()),
-            ..push_config("t1")
+        let two = {
+            let mut config = push_config("t1");
+            config.id = Some("cfg-2".into());
+            config
         };
         assert_eq!(store.save(one.clone()).await.unwrap(), one);
         assert_eq!(store.save(two.clone()).await.unwrap(), two);
@@ -5061,9 +5037,10 @@ mod tests {
         assert!(store.list("t1").await.unwrap().is_empty());
         armed.store(true, Ordering::SeqCst);
         assert!(store.list("t1").await.unwrap().is_empty());
-        let loopback = vec![TaskPushNotificationConfig {
-            url: "http://127.0.0.1:9/callback".into(),
-            ..push_config("t1")
+        let loopback = vec![{
+            let mut config = push_config("t1");
+            config.url = "http://127.0.0.1:9/callback".into();
+            config
         }];
         assert_eq!(store.list("t1").await.unwrap(), loopback);
         assert_eq!(store.list("t1").await.unwrap(), loopback);
@@ -5408,14 +5385,7 @@ mod tests {
         let result = handler
             .create_push_config(
                 &ctx,
-                TaskPushNotificationConfig {
-                    task_id: "t1".into(),
-                    url: "http://example.com".into(),
-                    id: None,
-                    token: None,
-                    authentication: None,
-                    tenant: None,
-                },
+                TaskPushNotificationConfig::new("t1", "http://example.com"),
             )
             .await;
         assert!(result.is_err());
@@ -5442,14 +5412,8 @@ mod tests {
         handler
             .create_push_config(
                 &ctx,
-                TaskPushNotificationConfig {
-                    task_id: "t1".into(),
-                    url: "https://example.com/callback".into(),
-                    id: Some("cfg-1".into()),
-                    token: None,
-                    authentication: None,
-                    tenant: None,
-                },
+                TaskPushNotificationConfig::new("t1", "https://example.com/callback")
+                    .with_id("cfg-1"),
             )
             .await
             .unwrap();
@@ -5457,12 +5421,7 @@ mod tests {
         let result = handler
             .list_push_configs(
                 &ctx,
-                ListTaskPushNotificationConfigsRequest {
-                    task_id: "t1".into(),
-                    page_size: None,
-                    page_token: Some("not-a-number".into()),
-                    tenant: None,
-                },
+                ListTaskPushNotificationConfigsRequest::new("t1").with_page_token("not-a-number"),
             )
             .await;
         assert!(result.is_err());
@@ -5542,14 +5501,10 @@ mod tests {
 
         let configs = PagingPushConfigStore::new(0);
         configs
-            .save(TaskPushNotificationConfig {
-                task_id: "t1".into(),
-                url: "https://example.com/callback".into(),
-                id: Some("cfg-1".into()),
-                token: None,
-                authentication: None,
-                tenant: None,
-            })
+            .save(
+                TaskPushNotificationConfig::new("t1", "https://example.com/callback")
+                    .with_id("cfg-1"),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -5641,12 +5596,7 @@ mod tests {
         let resp = handler
             .list_push_configs(
                 &CallContext::default(),
-                ListTaskPushNotificationConfigsRequest {
-                    task_id: "t1".into(),
-                    page_size: Some(1_000_000),
-                    page_token: None,
-                    tenant: None,
-                },
+                ListTaskPushNotificationConfigsRequest::new("t1").with_page_size(1_000_000),
             )
             .await
             .unwrap();
@@ -5667,14 +5617,11 @@ mod tests {
             handler
                 .create_push_config(
                     &ctx,
-                    TaskPushNotificationConfig {
-                        task_id: "t1".into(),
-                        url: format!("https://example.com/callback/{i}"),
-                        id: Some(format!("cfg-{i:03}")),
-                        token: None,
-                        authentication: None,
-                        tenant: None,
-                    },
+                    TaskPushNotificationConfig::new(
+                        "t1",
+                        format!("https://example.com/callback/{i}"),
+                    )
+                    .with_id(format!("cfg-{i:03}")),
                 )
                 .await
                 .unwrap();
@@ -5688,12 +5635,7 @@ mod tests {
         let resp = handler
             .list_push_configs(
                 &ctx,
-                ListTaskPushNotificationConfigsRequest {
-                    task_id: "t1".into(),
-                    page_size: Some(1000),
-                    page_token: None,
-                    tenant: None,
-                },
+                ListTaskPushNotificationConfigsRequest::new("t1").with_page_size(1000),
             )
             .await
             .unwrap();
@@ -5709,14 +5651,9 @@ mod tests {
         let created = handler
             .create_push_config(
                 &ctx,
-                TaskPushNotificationConfig {
-                    task_id: "t1".into(),
-                    url: "https://example.com/first".into(),
-                    id: Some("cfg-1".into()),
-                    token: None,
-                    authentication: None,
-                    tenant: Some("tenant-a".into()),
-                },
+                TaskPushNotificationConfig::new("t1", "https://example.com/first")
+                    .with_id("cfg-1")
+                    .with_tenant("tenant-a"),
             )
             .await
             .unwrap();
@@ -5725,14 +5662,9 @@ mod tests {
         handler
             .create_push_config(
                 &ctx,
-                TaskPushNotificationConfig {
-                    task_id: "t1".into(),
-                    url: "https://example.com/second".into(),
-                    id: Some("cfg-2".into()),
-                    token: None,
-                    authentication: None,
-                    tenant: Some("tenant-a".into()),
-                },
+                TaskPushNotificationConfig::new("t1", "https://example.com/second")
+                    .with_id("cfg-2")
+                    .with_tenant("tenant-a"),
             )
             .await
             .unwrap();
@@ -5740,11 +5672,7 @@ mod tests {
         let fetched = handler
             .get_push_config(
                 &ctx,
-                GetTaskPushNotificationConfigRequest {
-                    task_id: "t1".into(),
-                    id: "cfg-1".into(),
-                    tenant: Some("tenant-a".into()),
-                },
+                GetTaskPushNotificationConfigRequest::new("t1", "cfg-1").with_tenant("tenant-a"),
             )
             .await
             .unwrap();
@@ -5753,12 +5681,10 @@ mod tests {
         let first_page = handler
             .list_push_configs(
                 &ctx,
-                ListTaskPushNotificationConfigsRequest {
-                    task_id: "t1".into(),
-                    page_size: Some(1),
-                    page_token: Some("0".into()),
-                    tenant: Some("tenant-a".into()),
-                },
+                ListTaskPushNotificationConfigsRequest::new("t1")
+                    .with_page_size(1)
+                    .with_page_token("0")
+                    .with_tenant("tenant-a"),
             )
             .await
             .unwrap();
@@ -5769,12 +5695,9 @@ mod tests {
         let default_page = handler
             .list_push_configs(
                 &ctx,
-                ListTaskPushNotificationConfigsRequest {
-                    task_id: "t1".into(),
-                    page_size: Some(0),
-                    page_token: None,
-                    tenant: Some("tenant-a".into()),
-                },
+                ListTaskPushNotificationConfigsRequest::new("t1")
+                    .with_page_size(0)
+                    .with_tenant("tenant-a"),
             )
             .await
             .unwrap();
@@ -5784,11 +5707,7 @@ mod tests {
         handler
             .delete_push_config(
                 &ctx,
-                DeleteTaskPushNotificationConfigRequest {
-                    task_id: "t1".into(),
-                    id: "cfg-1".into(),
-                    tenant: Some("tenant-a".into()),
-                },
+                DeleteTaskPushNotificationConfigRequest::new("t1", "cfg-1").with_tenant("tenant-a"),
             )
             .await
             .unwrap();
@@ -5796,12 +5715,7 @@ mod tests {
         let remaining = handler
             .list_push_configs(
                 &ctx,
-                ListTaskPushNotificationConfigsRequest {
-                    task_id: "t1".into(),
-                    page_size: None,
-                    page_token: None,
-                    tenant: Some("tenant-a".into()),
-                },
+                ListTaskPushNotificationConfigsRequest::new("t1").with_tenant("tenant-a"),
             )
             .await
             .unwrap();
@@ -5825,17 +5739,12 @@ mod tests {
                 &ctx,
                 SendMessageRequest::new(message).with_configuration(
                     SendMessageConfiguration::default().with_task_push_notification_config(
-                        TaskPushNotificationConfig {
-                            task_id: String::new(),
-                            url: url.clone(),
-                            id: Some("cfg-request".into()),
-                            token: Some("notify-token".into()),
-                            authentication: Some(AuthenticationInfo {
-                                scheme: "bearer".into(),
-                                credentials: Some("secret-token".into()),
-                            }),
-                            tenant: None,
-                        },
+                        TaskPushNotificationConfig::new(String::new(), url.clone())
+                            .with_id("cfg-request")
+                            .with_token("notify-token")
+                            .with_authentication(
+                                AuthenticationInfo::new("bearer").with_credentials("secret-token"),
+                            ),
                     ),
                 ),
             )
@@ -5850,11 +5759,7 @@ mod tests {
         let saved = handler
             .get_push_config(
                 &ctx,
-                GetTaskPushNotificationConfigRequest {
-                    task_id: "t-push-request".into(),
-                    id: "cfg-request".into(),
-                    tenant: None,
-                },
+                GetTaskPushNotificationConfigRequest::new("t-push-request", "cfg-request"),
             )
             .await
             .unwrap();
@@ -5896,14 +5801,9 @@ mod tests {
         handler
             .create_push_config(
                 &ctx,
-                TaskPushNotificationConfig {
-                    task_id: "t-push-stored".into(),
-                    url: url.clone(),
-                    id: Some("cfg-stored".into()),
-                    token: Some("stored-token".into()),
-                    authentication: None,
-                    tenant: None,
-                },
+                TaskPushNotificationConfig::new("t-push-stored", url.clone())
+                    .with_id("cfg-stored")
+                    .with_token("stored-token"),
             )
             .await
             .unwrap();
@@ -6042,12 +5942,11 @@ mod tests {
         }));
         let mut request = send_request();
         request.configuration = Some(
-            SendMessageConfiguration::default().with_task_push_notification_config(
-                TaskPushNotificationConfig {
-                    url: url.clone(),
-                    ..push_config("")
-                },
-            ),
+            SendMessageConfiguration::default().with_task_push_notification_config({
+                let mut config = push_config("");
+                config.url = url.clone();
+                config
+            }),
         );
         handler
             .send_message(&CallContext::default(), request)
@@ -6146,13 +6045,11 @@ mod tests {
         // removing the task's push configurations.
         for id in ["cfg-1", "cfg-2"] {
             handler
-                .create_push_config(
-                    &ctx,
-                    TaskPushNotificationConfig {
-                        id: Some(id.into()),
-                        ..push_config("t-push-race")
-                    },
-                )
+                .create_push_config(&ctx, {
+                    let mut config = push_config("t-push-race");
+                    config.id = Some(id.into());
+                    config
+                })
                 .await
                 .unwrap();
         }
@@ -6176,11 +6073,7 @@ mod tests {
             subscriber.recv().await.unwrap().result,
             Ok(StreamResponse::StatusUpdate(ref update)) if update.status.state == TaskState::Canceled
         ));
-        let get_config = |id: &str| GetTaskPushNotificationConfigRequest {
-            task_id: "t-push-race".into(),
-            id: id.into(),
-            tenant: None,
-        };
+        let get_config = |id: &str| GetTaskPushNotificationConfigRequest::new("t-push-race", id);
         assert_eq!(
             handler
                 .get_push_config(&ctx, get_config("cfg-1"))
@@ -6193,11 +6086,7 @@ mod tests {
         handler
             .delete_push_config(
                 &ctx,
-                DeleteTaskPushNotificationConfigRequest {
-                    task_id: "t-push-race".into(),
-                    id: "cfg-1".into(),
-                    tenant: None,
-                },
+                DeleteTaskPushNotificationConfigRequest::new("t-push-race", "cfg-1"),
             )
             .await
             .unwrap();
@@ -6262,13 +6151,11 @@ mod tests {
             .unwrap();
         let mut subscriber = active.subscribe();
         handler
-            .create_push_config(
-                &ctx,
-                TaskPushNotificationConfig {
-                    url: "http://127.0.0.1:9/callback".into(),
-                    ..push_config("t-cancel-push-error")
-                },
-            )
+            .create_push_config(&ctx, {
+                let mut config = push_config("t-cancel-push-error");
+                config.url = "http://127.0.0.1:9/callback".into();
+                config
+            })
             .await
             .unwrap();
 
@@ -6359,13 +6246,11 @@ mod tests {
             event => panic!("expected working status, got {event:?}"),
         }
         handler
-            .create_push_config(
-                &ctx,
-                TaskPushNotificationConfig {
-                    url: "http://127.0.0.1:9/callback".into(),
-                    ..push_config(&task_id)
-                },
-            )
+            .create_push_config(&ctx, {
+                let mut config = push_config(&task_id);
+                config.url = "http://127.0.0.1:9/callback".into();
+                config
+            })
             .await
             .unwrap();
 
@@ -6890,13 +6775,11 @@ mod tests {
             let ctx = CallContext::default();
             seed_task(&handler, "t-cancel-push", "c-cancel-push").await;
             handler
-                .create_push_config(
-                    &ctx,
-                    TaskPushNotificationConfig {
-                        url: url.clone(),
-                        ..push_config("t-cancel-push")
-                    },
-                )
+                .create_push_config(&ctx, {
+                    let mut config = push_config("t-cancel-push");
+                    config.url = url.clone();
+                    config
+                })
                 .await
                 .unwrap();
 
@@ -6939,13 +6822,11 @@ mod tests {
         let ctx = CallContext::default();
         seed_task(&handler, "t-cancel-error", "c-cancel-error").await;
         handler
-            .create_push_config(
-                &ctx,
-                TaskPushNotificationConfig {
-                    url: url.clone(),
-                    ..push_config("t-cancel-error")
-                },
-            )
+            .create_push_config(&ctx, {
+                let mut config = push_config("t-cancel-error");
+                config.url = url.clone();
+                config
+            })
             .await
             .unwrap();
 
@@ -7006,14 +6887,7 @@ mod tests {
     }
 
     fn push_config(task_id: &str) -> TaskPushNotificationConfig {
-        TaskPushNotificationConfig {
-            task_id: task_id.into(),
-            url: "https://example.com/callback".into(),
-            id: Some("cfg-1".into()),
-            token: None,
-            authentication: None,
-            tenant: None,
-        }
+        TaskPushNotificationConfig::new(task_id, "https://example.com/callback").with_id("cfg-1")
     }
 
     #[tokio::test]
@@ -7051,15 +6925,7 @@ mod tests {
         assert_eq!(error.code, error_code::PUSH_NOTIFICATION_NOT_SUPPORTED);
 
         let error = handler
-            .list_push_configs(
-                &ctx,
-                ListTaskPushNotificationConfigsRequest {
-                    task_id: "t1".into(),
-                    page_size: None,
-                    page_token: None,
-                    tenant: None,
-                },
-            )
+            .list_push_configs(&ctx, ListTaskPushNotificationConfigsRequest::new("t1"))
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::PUSH_NOTIFICATION_NOT_SUPPORTED);

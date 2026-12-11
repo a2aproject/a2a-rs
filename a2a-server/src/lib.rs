@@ -278,10 +278,7 @@ pub(crate) mod test_util {
             req: ListTaskPushNotificationConfigsRequest,
         ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
             self.record("list_push_configs", ctx, req.tenant.as_deref());
-            Ok(ListTaskPushNotificationConfigsResponse {
-                configs: Vec::new(),
-                next_page_token: None,
-            })
+            Ok(ListTaskPushNotificationConfigsResponse::new(Vec::new()))
         }
 
         async fn delete_push_config(

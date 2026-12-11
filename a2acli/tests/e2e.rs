@@ -953,10 +953,7 @@ impl RequestHandler for TestHandler {
             .filter(|config| config.task_id == req.task_id)
             .cloned()
             .collect();
-        Ok(ListTaskPushNotificationConfigsResponse {
-            configs,
-            next_page_token: None,
-        })
+        Ok(ListTaskPushNotificationConfigsResponse::new(configs))
     }
 
     async fn delete_push_config(
