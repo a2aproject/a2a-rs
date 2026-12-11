@@ -1,0 +1,29 @@
+nav:
+- Home: index.md
+- Install: install.md
+- Quickstart:
+  - Agent:
+    - quickstart/agent/index.md
+    - The agent card: quickstart/agent/agent-card.md
+    - The executor: quickstart/agent/executor.md
+    - Start the server: quickstart/agent/start-the-server.md
+    - Call the agent: quickstart/agent/call-the-agent.md
+    - Streaming and multi-turn: quickstart/agent/streaming-and-multi-turn.md
+    - Next steps: quickstart/agent/next-steps.md
+  - Client: quickstart/client.md
+  - a2acli: quickstart/a2acli.md
+- Guides:
+  - The server: guides/server.md
+- Reference:
+  - Crates:
+    - reference/crates/index.md
+    - a2a-lf: reference/crates/a2a-lf.md
+    - a2a-pb: reference/crates/a2a-pb.md
+    - a2a-client-lf: reference/crates/a2a-client-lf.md
+    - a2a-server-lf: reference/crates/a2a-server-lf.md
+    - a2a-grpc: reference/crates/a2a-grpc.md
+    - a2a-slimrpc: reference/crates/a2a-slimrpc.md
+    - a2a-cli: reference/crates/a2a-cli.md
+    - a2acli-transport-slimrpc: reference/crates/a2acli-transport-slimrpc.md
+  - a2acli: reference/a2acli.md
+  - Errors and interop: reference/errors.md
