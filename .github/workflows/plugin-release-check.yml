@@ -5,7 +5,7 @@
 name: Build slimrpc plugin release artifacts
 
 # The plugin's release builds only run at release time, so a change that breaks
-# one of the five targets would otherwise surface there. This builds, packages
+# one of the targets would otherwise surface there. This builds, packages
 # and runs the plugin on each target, only for changes that can affect it.
 on:
   pull_request:
@@ -46,9 +46,6 @@ jobs:
           - name: macOS arm64
             runner: macos-26
             target: aarch64-apple-darwin
-          - name: macOS x86_64
-            runner: macos-26-intel
-            target: x86_64-apple-darwin
           - name: Windows x86_64
             runner: windows-2025
             target: x86_64-pc-windows-msvc

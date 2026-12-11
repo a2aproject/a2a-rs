@@ -84,7 +84,7 @@ a2a-client = { package = "a2a-client-lf", git = "https://github.com/a2aproject/a
 
 ## a2acli
 
-`a2acli` is a command-line client for A2A agents. It is published as the `a2a-cli` package and installs the `a2acli` binary. Prebuilt binaries exist for macOS (arm64 and x86_64), Linux (x86_64 and aarch64) and Windows (x86_64).
+`a2acli` is a command-line client for A2A agents. It is published as the `a2a-cli` package and installs the `a2acli` binary. Prebuilt binaries exist for macOS (arm64), Linux (x86_64 and aarch64) and Windows (x86_64). On an Intel Mac, build it from source.
 
 === "macOS"
 
@@ -134,7 +134,7 @@ The [`a2acli` quickstart](quickstart/a2acli.md) runs the main commands, and the 
 
 ### The SLIM RPC plugin for the Go CLI
 
-This is for the [Go A2A CLI](https://github.com/a2aproject/a2a-cli), not for `a2acli`. `a2a-transport-slimrpc` is a plugin that adds the SLIM RPC binding to it. The CLI finds the plugin on your `PATH` and launches it, so you install it separately. Prebuilt binaries exist for macOS (arm64 and x86_64), Linux (x86_64 and arm64) and Windows (x86_64).
+This is for the [Go A2A CLI](https://github.com/a2aproject/a2a-cli), not for `a2acli`. `a2a-transport-slimrpc` is a plugin that adds the SLIM RPC binding to it. The CLI finds the plugin on your `PATH` and launches it, so you install it separately. Prebuilt binaries exist for macOS (arm64), Linux (x86_64 and arm64) and Windows (x86_64). On an Intel Mac, build it from source with `cargo install a2acli-transport-slimrpc`.
 
 === "macOS"
 
