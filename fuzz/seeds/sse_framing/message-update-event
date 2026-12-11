@@ -1,0 +1,2 @@
+data: {"jsonrpc":"2.0","id":1,"result":{"messageUpdate":{"taskId":"t1","contextId":"c1","message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hi"}]},"generation":"3","timestamp":"2026-01-01T00:00:00Z"}}}
+

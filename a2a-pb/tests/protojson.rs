@@ -1,6 +1,9 @@
 // Copyright AGNTCY Contributors (https://github.com/agntcy)
 // Copyright A2A Contributors (https://github.com/a2aproject)
 // SPDX-License-Identifier: Apache-2.0
+// These are 1.0 payloads, so they use the fields 1.1 deprecates.
+#![allow(deprecated)]
+
 use std::collections::HashMap;
 
 use a2a_pb::protojson::{
@@ -70,14 +73,17 @@ fn send_message_request_protojson_roundtrip() {
                     scheme: "Bearer".to_string(),
                     credentials: "secret".to_string(),
                 }),
+                ..Default::default()
             }),
             history_length: Some(5),
             return_immediately: true,
+            ..Default::default()
         }),
         metadata: Some(struct_value([
             ("requestId", string_value("req-1")),
             ("trace", bool_value(true)),
         ])),
+        ..Default::default()
     };
 
     let json = serde_json::to_value(&request).unwrap();
@@ -136,6 +142,7 @@ fn task_protojson_roundtrip_serializes_protojson_primitives() {
             }],
             metadata: Some(struct_value([("checksum", string_value("abc123"))])),
             extensions: vec!["ext://artifact".to_string()],
+            ..Default::default()
         }],
         history: vec![Message {
             message_id: "msg-history".to_string(),
@@ -158,6 +165,7 @@ fn task_protojson_roundtrip_serializes_protojson_primitives() {
             reference_task_ids: vec![],
         }],
         metadata: Some(struct_value([("source", string_value("protojson-test"))])),
+        ..Default::default()
     };
 
     let json = serde_json::to_value(&task).unwrap();
@@ -194,6 +202,7 @@ fn agent_card_protojson_deserializes_null_skills_as_empty() {
             push_notifications: Some(false),
             extensions: vec![],
             extended_agent_card: Some(true),
+            ..Default::default()
         }),
         security_schemes: HashMap::new(),
         security_requirements: vec![],
@@ -223,6 +232,17 @@ fn agent_card_protojson_deserializes_null_skills_as_empty() {
     let mut expected = card;
     expected.skills.clear();
     assert_eq!(parsed, expected);
+}
+
+/// The repeated fields 1.1 adds read null as empty, like the 1.0 ones.
+#[test]
+fn null_1_1_repeated_fields_read_as_empty() {
+    let task: Task =
+        serde_json::from_str(r#"{"id":"t1","contextId":"c1","timeline":null}"#).unwrap();
+    assert!(task.timeline.is_empty());
+
+    let request: SendMessageRequest = serde_json::from_str(r#"{"artifactUpdates":null}"#).unwrap();
+    assert!(request.artifact_updates.is_empty());
 }
 
 /// Spec §5.7: implementations SHOULD ignore unrecognized fields in messages,
@@ -295,6 +315,7 @@ fn stream_response_protojson_roundtrip_serializes_oneof_payloads() {
                     }),
                 }),
                 metadata: Some(struct_value([("progress", number_value(0.5))])),
+                ..Default::default()
             },
         )),
     };

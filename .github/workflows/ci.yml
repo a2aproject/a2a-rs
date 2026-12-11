@@ -87,6 +87,10 @@ jobs:
         if: steps.changes.outputs.code == 'true' && runner.os == 'Linux'
         run: just fmt-check
 
+      - name: Check the vendored proto matches spec/PIN
+        if: steps.changes.outputs.code == 'true' && runner.os == 'Linux'
+        run: scripts/sync_proto.sh --check
+
       - name: Clippy lints
         if: steps.changes.outputs.code == 'true'
         run: just lint

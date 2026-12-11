@@ -1279,8 +1279,7 @@ mod tests {
             a2a_pb::proto::Task {
                 status: Some(a2a_pb::proto::TaskStatus {
                     state: 9999,
-                    message: None,
-                    timestamp: None,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }

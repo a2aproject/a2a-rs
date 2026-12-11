@@ -83,6 +83,14 @@ const NULL_REPEATED_FIELD_REPLACEMENTS: &[(&str, &str)] = &[
         "history__ = Some(map_.next_value()?);",
         "history__ = Some(map_.next_value::<Option<_>>()?.unwrap_or_default());",
     ),
+    (
+        "timeline__ = Some(map_.next_value()?);",
+        "timeline__ = Some(map_.next_value::<Option<_>>()?.unwrap_or_default());",
+    ),
+    (
+        "artifact_updates__ = Some(map_.next_value()?);",
+        "artifact_updates__ = Some(map_.next_value::<Option<_>>()?.unwrap_or_default());",
+    ),
 ];
 /// `Part.data` is a `google.protobuf.Value`, for which JSON null is a value
 /// (`NullValue`), not an unset field: pbjson reads every null oneof member as
