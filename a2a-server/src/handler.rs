@@ -7471,55 +7471,45 @@ mod tests {
         assert!(error.to_string().contains("already in progress"), "{error}");
     }
 
-    /// Keeps every 1.1 field on its task, artifact and status update, as a
-    /// 1.1 server will.
-    struct GenerationExecutor;
+    /// A task, an artifact update and a status update with every 1.1 field
+    /// set, as a 1.1 server keeps them.
+    fn generation_steps(ctx: &ExecutorContext) -> Vec<Step> {
+        let now = chrono::Utc::now();
+        let mut artifact = Artifact::new("a1", vec![Part::text("draft")]);
+        artifact.role = Some(Role::Agent);
+        (artifact.start_generation, artifact.end_generation) = (Some(2), Some(2));
+        artifact.updated_at = Some(now);
+        let mut task = Task::new(
+            ctx.task_id.clone(),
+            ctx.context_id.clone(),
+            TaskStatus::new(TaskState::Working),
+        );
+        task.generation = Some(1);
+        (task.created_at, task.updated_at) = (Some(now), Some(now));
+        task.timeline = Some(vec![TimelineEntry::status(TaskStatus::new(
+            TaskState::Working,
+        ))]);
+        let mut update =
+            TaskArtifactUpdateEvent::new(ctx.task_id.clone(), ctx.context_id.clone(), artifact);
+        update.generation = Some(2);
+        let mut done = TaskStatusUpdateEvent::new(
+            ctx.task_id.clone(),
+            ctx.context_id.clone(),
+            TaskStatus::new(TaskState::Completed),
+        );
+        (done.generation, done.timestamp) = (Some(3), Some(now));
+        [
+            StreamResponse::Task(task),
+            StreamResponse::ArtifactUpdate(update),
+            StreamResponse::StatusUpdate(done),
+        ]
+        .into_iter()
+        .map(|event| (None, Ok(event)))
+        .collect()
+    }
 
-    impl crate::AgentExecutor for GenerationExecutor {
-        fn execute(
-            &self,
-            ctx: ExecutorContext,
-        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let now = chrono::Utc::now();
-            let mut artifact = Artifact::new("a1", vec![Part::text("draft")]);
-            artifact.role = Some(Role::Agent);
-            (artifact.start_generation, artifact.end_generation) = (Some(2), Some(2));
-            artifact.updated_at = Some(now);
-            let mut task = Task::new(
-                ctx.task_id.clone(),
-                ctx.context_id.clone(),
-                TaskStatus::new(TaskState::Working),
-            );
-            task.generation = Some(1);
-            (task.created_at, task.updated_at) = (Some(now), Some(now));
-            task.timeline = Some(vec![TimelineEntry::status(TaskStatus::new(
-                TaskState::Working,
-            ))]);
-            let mut update =
-                TaskArtifactUpdateEvent::new(ctx.task_id.clone(), ctx.context_id.clone(), artifact);
-            update.generation = Some(2);
-            let mut done = TaskStatusUpdateEvent::new(
-                ctx.task_id,
-                ctx.context_id,
-                TaskStatus::new(TaskState::Completed),
-            );
-            (done.generation, done.timestamp) = (Some(3), Some(now));
-            Box::pin(stream::iter(
-                [
-                    StreamResponse::Task(task),
-                    StreamResponse::ArtifactUpdate(update),
-                    StreamResponse::StatusUpdate(done),
-                ]
-                .map(Ok),
-            ))
-        }
-
-        fn cancel(
-            &self,
-            _: ExecutorContext,
-        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            Box::pin(stream::empty())
-        }
+    fn generation_handler() -> DefaultRequestHandler {
+        DefaultRequestHandler::new(ScriptedExecutor(generation_steps), InMemoryTaskStore::new())
     }
 
     fn context(version: A2AVersion) -> CallContext {
@@ -7536,20 +7526,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_1_0_caller_gets_no_1_1_fields() {
-        let handler = DefaultRequestHandler::new(GenerationExecutor, InMemoryTaskStore::new());
+        let handler = generation_handler();
         let v1_0 = context(A2AVersion::V1_0);
-        let SendMessageResponse::Task(task) =
-            handler.send_message(&v1_0, send_request()).await.unwrap()
-        else {
-            panic!("a task answers");
-        };
-        assert!(is_1_0(&task), "{task:?}");
-        let get = GetTaskRequest::new(task.id.clone());
-        assert!(is_1_0(&handler.get_task(&v1_0, get.clone()).await.unwrap()));
+        let response = handler.send_message(&v1_0, send_request()).await.unwrap();
+        assert!(
+            matches!(&response, SendMessageResponse::Task(task) if is_1_0(task)),
+            "{response:?}"
+        );
         let mut list = ListTasksRequest::default();
         list.include_artifacts = Some(true);
         let page = handler.list_tasks(&v1_0, list.clone()).await.unwrap();
         assert!(page.tasks.iter().all(is_1_0));
+        let get = GetTaskRequest::new(page.tasks[0].id.clone());
+        assert!(is_1_0(&handler.get_task(&v1_0, get.clone()).await.unwrap()));
 
         let events: Vec<_> = handler
             .send_streaming_message(&v1_0, send_request())
@@ -7574,25 +7563,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_1_1_caller_gets_the_1_1_fields_as_streamed() {
-        let handler = DefaultRequestHandler::new(GenerationExecutor, InMemoryTaskStore::new());
-        let events: Vec<_> = handler
+        let events: Vec<_> = generation_handler()
             .send_streaming_message(&context(A2AVersion::V1_1), send_request())
             .await
             .unwrap()
             .map(Result::unwrap)
             .collect()
             .await;
-        let [
-            StreamResponse::Task(task),
-            StreamResponse::ArtifactUpdate(update),
-            StreamResponse::StatusUpdate(done),
-        ] = &events[..]
-        else {
-            panic!("{events:?}");
-        };
-        assert_eq!(task.generation, Some(1));
-        assert_eq!(update.generation, Some(2));
-        assert_eq!(done.generation, Some(3));
+        assert!(
+            matches!(&events[..], [
+                StreamResponse::Task(task),
+                StreamResponse::ArtifactUpdate(update),
+                StreamResponse::StatusUpdate(done),
+            ] if (task.generation, update.generation, done.generation)
+                == (Some(1), Some(2), Some(3))),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]
