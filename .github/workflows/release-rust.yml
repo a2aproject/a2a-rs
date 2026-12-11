@@ -104,128 +104,16 @@ jobs:
           echo "release_tag=${tag}" >> "$GITHUB_OUTPUT"
 
   release-a2acli-binaries:
-    name: Release a2acli binaries (${{ matrix.name }})
+    name: Release a2acli binaries
     needs: resolve-a2acli-release
     if: ${{ !cancelled() && needs.resolve-a2acli-release.outputs.release_tag != '' }}
-    runs-on: ${{ matrix.runner }}
     permissions:
       contents: write      # gh release upload
       id-token: write      # cosign keyless signing + provenance, via OIDC
       attestations: write  # actions/attest-build-provenance
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux x86_64
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - name: Linux arm64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - name: macOS arm64
-            runner: macos-26
-            target: aarch64-apple-darwin
-          - name: macOS x86_64
-            runner: macos-26-intel
-            target: x86_64-apple-darwin
-          - name: Windows x86_64
-            runner: windows-2025
-            target: x86_64-pc-windows-msvc
-    steps:
-      # The tag, not the branch head: this can now run after main has moved
-      # on, and must not ship newer code under an older version's name.
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.resolve-a2acli-release.outputs.release_tag }}
-
-      - name: Setup Rust
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          target: ${{ matrix.target }}
-
-      - name: Restore Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          cache-on-failure: true
-
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: "3.15"
-
-      - name: Resolve release metadata
-        id: metadata
-        shell: bash
-        run: |
-          python scripts/resolve_a2acli_release_metadata.py \
-            --event-name release \
-            --release-tag "${{ needs.resolve-a2acli-release.outputs.release_tag }}" \
-            --target "${{ matrix.target }}" \
-            --github-output "$GITHUB_OUTPUT"
-
-      - name: Build a2acli
-        run: cargo build -p a2a-cli --release --locked --target ${{ matrix.target }}
-
-      - name: Package release archive
-        id: package
-        shell: bash
-        run: |
-          python scripts/package_a2acli_release.py \
-            --binary "${{ steps.metadata.outputs.binary_path }}" \
-            --target "${{ matrix.target }}" \
-            --version "${{ steps.metadata.outputs.version }}" \
-            --output-dir dist \
-            --github-output "$GITHUB_OUTPUT"
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      - name: Sign release archive
-        id: sign
-        shell: bash
-        env:
-          ARCHIVE: ${{ steps.package.outputs.archive_path }}
-        run: |
-          # Keyless: the certificate binds the signature to this workflow's
-          # OIDC identity, so there is no private key to hold or rotate.
-          #
-          # One Sigstore bundle, not the older --output-signature plus
-          # --output-certificate pair: cosign v3 defaults --new-bundle-format
-          # to true, which ignores both of those and writes to --bundle.
-          cosign sign-blob --yes \
-            --bundle "${ARCHIVE}.sigstore.json" \
-            "$ARCHIVE"
-          echo "bundle_path=${ARCHIVE}.sigstore.json" >> "$GITHUB_OUTPUT"
-
-      - name: Attest build provenance
-        id: provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: ${{ steps.package.outputs.archive_path }}
-
-      - name: Name the provenance bundle for the release
-        id: provenance_asset
-        shell: bash
-        env:
-          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
-          ARCHIVE: ${{ steps.package.outputs.archive_path }}
-        run: |
-          cp "$BUNDLE" "${ARCHIVE}.intoto.jsonl"
-          echo "path=${ARCHIVE}.intoto.jsonl" >> "$GITHUB_OUTPUT"
-
-      - name: Upload release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          gh release upload "${{ steps.metadata.outputs.release_tag }}" \
-            "${{ steps.package.outputs.archive_path }}" \
-            "${{ steps.package.outputs.checksum_path }}" \
-            "${{ steps.sign.outputs.bundle_path }}" \
-            "${{ steps.provenance_asset.outputs.path }}" \
-            --repo "${{ github.repository }}" \
-            --clobber
+    uses: ./.github/workflows/release-upload-binaries.yml
+    with:
+      release_tag: ${{ needs.resolve-a2acli-release.outputs.release_tag }}
 
   release-a2acli-winget:
     name: Publish a2acli WinGet manifests

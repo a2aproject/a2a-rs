@@ -37,7 +37,18 @@ nav:
       - Transports: guides/transports.md
       - The server: guides/server.md
   - Reference:
+      - Crates:
+          - reference/crates/index.md
+          - a2a-lf: reference/crates/a2a-lf.md
+          - a2a-pb: reference/crates/a2a-pb.md
+          - a2a-client-lf: reference/crates/a2a-client-lf.md
+          - a2a-server-lf: reference/crates/a2a-server-lf.md
+          - a2a-grpc: reference/crates/a2a-grpc.md
+          - a2a-slimrpc: reference/crates/a2a-slimrpc.md
+          - a2a-cli: reference/crates/a2a-cli.md
+          - a2acli-transport-slimrpc: reference/crates/a2acli-transport-slimrpc.md
       - a2acli: reference/a2acli.md
+      - Errors and interop: reference/errors.md
 
 # With `mkdocs build --strict`, a link or anchor that does not resolve fails the
 # build. The defaults only log a dead anchor, and an unrecognized link, at info.
@@ -101,6 +112,10 @@ markdown_extensions:
   - footnotes
   - md_in_html
   - pymdownx.details
+  # Renders icon shortcodes such as `:octicons-arrow-right-24:` in the home page cards.
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
   - pymdownx.highlight:
       anchor_linenums: true
       line_spans: __span
