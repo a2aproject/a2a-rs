@@ -117,10 +117,10 @@ fn status(ctx: &ExecutorContext, state: TaskState, text: Option<&str>) -> Stream
     StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
         task_id: ctx.task_id.clone(),
         context_id: ctx.context_id.clone(),
-        status: TaskStatus {
-            state,
-            message: text.map(|t| Message::new(Role::Agent, vec![Part::text(t)])),
-            timestamp: None,
+        status: {
+            let mut status = TaskStatus::new(state);
+            status.message = text.map(|t| Message::new(Role::Agent, vec![Part::text(t)]));
+            status
         },
         metadata: None,
     })
@@ -130,14 +130,7 @@ fn artifact(ctx: &ExecutorContext, name: &str, parts: Vec<Part>) -> StreamRespon
     StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
         task_id: ctx.task_id.clone(),
         context_id: ctx.context_id.clone(),
-        artifact: Artifact {
-            artifact_id: new_artifact_id(),
-            name: Some(name.to_string()),
-            description: None,
-            parts,
-            metadata: None,
-            extensions: None,
-        },
+        artifact: Artifact::new(new_artifact_id(), parts).with_name(name.to_string()),
         append: None,
         last_chunk: Some(true),
         metadata: None,
@@ -249,14 +242,7 @@ pub fn run(
                     yield StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
                         task_id: ctx.task_id.clone(),
                         context_id: ctx.context_id.clone(),
-                        artifact: Artifact {
-                            artifact_id: artifact_id.clone(),
-                            name: first.then(|| "chunked".to_string()),
-                            description: None,
-                            parts: vec![Part::text(*chunk)],
-                            metadata: None,
-                            extensions: None,
-                        },
+                        artifact: { let mut artifact = Artifact::new(artifact_id.clone(), vec![Part::text(*chunk)]); artifact.name = first.then(|| "chunked".to_string()); artifact },
                         append: (!first).then_some(true),
                         last_chunk: (index == chunks.len() - 1).then_some(true),
                         metadata: None,

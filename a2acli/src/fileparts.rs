@@ -338,36 +338,20 @@ mod tests {
     }
 
     fn raw(bytes: &[u8], filename: Option<&str>, media_type: Option<&str>) -> Part {
-        Part {
-            content: PartContent::Raw(bytes.to_vec()),
-            filename: filename.map(str::to_string),
-            media_type: media_type.map(str::to_string),
-            metadata: None,
-        }
+        let mut part = Part::raw(bytes.to_vec());
+        part.filename = filename.map(str::to_string);
+        part.media_type = media_type.map(str::to_string);
+        part
     }
 
     fn artifact(id: &str, name: Option<&str>, parts: Vec<Part>) -> Artifact {
-        Artifact {
-            artifact_id: id.to_string(),
-            name: name.map(str::to_string),
-            description: None,
-            parts,
-            metadata: None,
-            extensions: None,
-        }
+        let mut artifact = Artifact::new(id.to_string(), parts);
+        artifact.name = name.map(str::to_string);
+        artifact
     }
 
     fn message(id: &str, parts: Vec<Part>) -> Message {
-        Message {
-            message_id: id.to_string(),
-            context_id: None,
-            task_id: None,
-            role: a2a::Role::Agent,
-            parts,
-            metadata: None,
-            extensions: None,
-            reference_task_ids: None,
-        }
+        Message::new(a2a::Role::Agent, parts).with_message_id(id.to_string())
     }
 
     #[test]
@@ -388,18 +372,8 @@ mod tests {
         let scratch = Scratch::new();
         let parts = vec![
             Part::text("hello"),
-            Part {
-                content: PartContent::Url("https://example.com/x.pdf".to_string()),
-                filename: Some("x.pdf".to_string()),
-                media_type: None,
-                metadata: None,
-            },
-            Part {
-                content: PartContent::Data(serde_json::json!({"a": 1})),
-                filename: Some("d.json".to_string()),
-                media_type: None,
-                metadata: None,
-            },
+            Part::url("https://example.com/x.pdf").with_filename("x.pdf"),
+            Part::data(serde_json::json!({"a": 1})).with_filename("d.json"),
         ];
         scratch.saver().save_message(&message("m1", parts)).unwrap();
 
@@ -525,22 +499,17 @@ mod tests {
     #[test]
     fn test_a_task_saves_its_artifacts_and_its_status_message() {
         let scratch = Scratch::new();
-        let task = Task {
-            id: "t1".to_string(),
-            context_id: "c1".to_string(),
-            status: a2a::TaskStatus {
-                state: a2a::TaskState::Completed,
-                message: Some(message("m1", vec![raw(b"said", Some("note.txt"), None)])),
-                timestamp: None,
-            },
-            artifacts: Some(vec![artifact(
-                "a1",
-                Some("out.bin"),
-                vec![raw(b"made", None, None)],
-            )]),
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new(
+            "t1",
+            "c1",
+            a2a::TaskStatus::new(a2a::TaskState::Completed)
+                .with_message(message("m1", vec![raw(b"said", Some("note.txt"), None)])),
+        )
+        .with_artifacts(vec![artifact(
+            "a1",
+            Some("out.bin"),
+            vec![raw(b"made", None, None)],
+        )]);
         let mut saver = scratch.saver();
         task.save_to(&mut saver).unwrap();
 
@@ -551,21 +520,10 @@ mod tests {
     #[test]
     fn test_the_same_task_seen_again_rewrites_rather_than_duplicates() {
         let scratch = Scratch::new();
-        let make = |body: &[u8]| Task {
-            id: "t1".to_string(),
-            context_id: "c1".to_string(),
-            status: a2a::TaskStatus {
-                state: a2a::TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: Some(vec![artifact(
-                "a1",
-                Some("out.bin"),
-                vec![raw(body, None, None)],
-            )]),
-            history: None,
-            metadata: None,
+        let make = |body: &[u8]| {
+            Task::new("t1", "c1", a2a::TaskStatus::new(a2a::TaskState::Working)).with_artifacts(
+                vec![artifact("a1", Some("out.bin"), vec![raw(body, None, None)])],
+            )
         };
         let mut saver = scratch.saver();
         make(b"partial").save_to(&mut saver).unwrap();
@@ -640,10 +598,10 @@ mod tests {
             StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: "t1".to_string(),
                 context_id: "c1".to_string(),
-                status: a2a::TaskStatus {
-                    state: a2a::TaskState::Working,
-                    message,
-                    timestamp: None,
+                status: {
+                    let mut status = a2a::TaskStatus::new(a2a::TaskState::Working);
+                    status.message = message;
+                    status
                 },
                 metadata: None,
             })

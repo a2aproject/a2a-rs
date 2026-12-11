@@ -805,18 +805,11 @@ mod tests {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let task = Task {
-                id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: ctx.message,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            };
+            let task = Task::new(ctx.task_id.clone(), ctx.context_id.clone(), {
+                let mut status = TaskStatus::new(TaskState::Completed);
+                status.message = ctx.message;
+                status
+            });
             Box::pin(futures::stream::once(async move {
                 Ok(StreamResponse::Task(task))
             }))
@@ -826,18 +819,11 @@ mod tests {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let task = Task {
-                id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Canceled,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            };
+            let task = Task::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                TaskStatus::new(TaskState::Canceled),
+            );
             Box::pin(futures::stream::once(async move {
                 Ok(StreamResponse::Task(task))
             }))
@@ -1109,6 +1095,27 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_cancel_task_working() {
+        use crate::TaskStore;
+        let store = InMemoryTaskStore::new();
+        let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Working));
+        store.create(task).await.unwrap();
+        let app = rest_router(Arc::new(DefaultRequestHandler::new(EchoExecutor, store)));
+        let req = Request::builder()
+            .header("a2a-version", "1.0")
+            .uri("/tasks/t1:cancel")
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let task = protojson_conv::from_str::<Task>(std::str::from_utf8(&body).unwrap()).unwrap();
+        assert_eq!(task.status.state, TaskState::Canceled);
     }
 
     #[tokio::test]
@@ -2207,11 +2214,7 @@ mod tests {
         let update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: ctx.task_id,
             context_id: ctx.context_id,
-            status: TaskStatus {
-                state,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(state),
             metadata: None,
         });
         Box::pin(futures::stream::once(async move { Ok(update) }))
@@ -2572,18 +2575,11 @@ mod encoded_task_action_regression {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let task = Task {
-                id: "foo:subscribe".into(),
-                context_id: ctx.context_id,
-                status: TaskStatus {
-                    state: self.state.clone(),
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            };
+            let task = Task::new(
+                "foo:subscribe",
+                ctx.context_id,
+                TaskStatus::new(self.state.clone()),
+            );
             Box::pin(futures::stream::once(async move {
                 Ok(StreamResponse::Task(task))
             }))
@@ -2641,18 +2637,11 @@ mod encoded_task_action_regression {
 
         let store = InMemoryTaskStore::new();
         store
-            .create(Task {
-                id: "foo".into(),
-                context_id: "unrelated".into(),
-                status: TaskStatus {
-                    state: TaskState::InputRequired,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            })
+            .create(Task::new(
+                "foo",
+                "unrelated",
+                TaskStatus::new(TaskState::InputRequired),
+            ))
             .await
             .unwrap();
         let app = rest_router(Arc::new(DefaultRequestHandler::new(

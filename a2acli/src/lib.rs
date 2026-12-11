@@ -2848,6 +2848,7 @@ fn task_state_label(state: &TaskState) -> &'static str {
         TaskState::InputRequired => "INPUT_REQUIRED",
         TaskState::Rejected => "REJECTED",
         TaskState::AuthRequired => "AUTH_REQUIRED",
+        _ => "UNKNOWN",
     }
 }
 
@@ -2879,6 +2880,9 @@ fn render_part(out: &mut TextOutput, part: &Part) {
                 Some(media_type) => out.field("File", format!("{url} ({media_type})")),
                 None => out.field("File", url),
             };
+        }
+        _ => {
+            out.field("Part", "(a kind this a2acli does not know)");
         }
     }
 }
@@ -3680,11 +3684,7 @@ mod tests {
                 Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                     task_id,
                     context_id,
-                    status: TaskStatus {
-                        state: TaskState::Working,
-                        message: None,
-                        timestamp: None,
-                    },
+                    status: TaskStatus::new(TaskState::Working),
                     metadata: None,
                 })),
                 Ok(StreamResponse::Task(task)),
@@ -3783,11 +3783,7 @@ mod tests {
                 Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                     task_id: req.id.clone(),
                     context_id: task.context_id.clone(),
-                    status: TaskStatus {
-                        state: TaskState::Working,
-                        message: None,
-                        timestamp: None,
-                    },
+                    status: TaskStatus::new(TaskState::Working),
                     metadata: None,
                 })),
                 Ok(StreamResponse::Task(task)),
@@ -3902,27 +3898,16 @@ mod tests {
     }
 
     fn make_fixture_task(task_id: &str, context_id: &str, state: TaskState, text: &str) -> Task {
-        Task {
-            id: task_id.to_string(),
-            context_id: context_id.to_string(),
-            status: TaskStatus {
-                state,
-                message: Some(Message {
-                    message_id: format!("msg-{task_id}"),
-                    context_id: Some(context_id.to_string()),
-                    task_id: Some(task_id.to_string()),
-                    role: Role::Agent,
-                    parts: vec![Part::text(text)],
-                    metadata: None,
-                    extensions: None,
-                    reference_task_ids: None,
-                }),
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        }
+        Task::new(
+            task_id.to_string(),
+            context_id.to_string(),
+            TaskStatus::new(state).with_message(
+                Message::new(Role::Agent, vec![Part::text(text)])
+                    .with_message_id(format!("msg-{task_id}"))
+                    .with_context_id(context_id.to_string())
+                    .with_task_id(task_id.to_string()),
+            ),
+        )
     }
 
     fn build_args(base_url: &str, args: &[&str]) -> Vec<String> {
@@ -4475,14 +4460,7 @@ mod tests {
         Ok(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
             task_id: "t".to_string(),
             context_id: "c".to_string(),
-            artifact: Artifact {
-                artifact_id: "a".to_string(),
-                name: None,
-                description: None,
-                parts: vec![Part::text("chunk")],
-                metadata: None,
-                extensions: None,
-            },
+            artifact: Artifact::new("a", vec![Part::text("chunk")]),
             append: None,
             last_chunk: None,
             metadata: None,
@@ -5258,16 +5236,10 @@ mod tests {
     /// whether content was omitted or absent.
     #[test]
     fn test_message_render_text_marks_an_empty_part_list() {
-        let message = Message {
-            message_id: "msg-1".to_string(),
-            context_id: Some("ctx-1".to_string()),
-            task_id: Some("task-1".to_string()),
-            role: Role::Agent,
-            parts: vec![],
-            metadata: None,
-            extensions: None,
-            reference_task_ids: None,
-        };
+        let message = Message::new(Role::Agent, vec![])
+            .with_message_id("msg-1")
+            .with_context_id("ctx-1")
+            .with_task_id("task-1");
 
         let text = message.render_text();
         assert!(text.contains("Context ID: ctx-1"), "{text}");
@@ -5314,22 +5286,8 @@ mod tests {
             "which region?",
         );
         task.artifacts = Some(vec![
-            Artifact {
-                artifact_id: "art-1".to_string(),
-                name: Some("summary".to_string()),
-                description: None,
-                parts: vec![Part::text("all clear")],
-                metadata: None,
-                extensions: None,
-            },
-            Artifact {
-                artifact_id: "art-2".to_string(),
-                name: None,
-                description: None,
-                parts: vec![Part::data(serde_json::json!({"rows": 3}))],
-                metadata: None,
-                extensions: None,
-            },
+            Artifact::new("art-1", vec![Part::text("all clear")]).with_name("summary"),
+            Artifact::new("art-2", vec![Part::data(serde_json::json!({"rows": 3}))]),
         ]);
 
         let text = task.render_text();
@@ -5479,11 +5437,7 @@ mod tests {
         let status = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "task-s".to_string(),
             context_id: "ctx-s".to_string(),
-            status: TaskStatus {
-                state: TaskState::AuthRequired,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::AuthRequired),
             metadata: None,
         });
 
@@ -5500,11 +5454,7 @@ mod tests {
         let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "task-s".to_string(),
             context_id: "ctx-s".to_string(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Working),
             metadata: None,
         });
         assert!(!working.render_text().contains("Resume with"));
@@ -5512,14 +5462,7 @@ mod tests {
         let artifact = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
             task_id: "task-s".to_string(),
             context_id: "ctx-s".to_string(),
-            artifact: Artifact {
-                artifact_id: "art-9".to_string(),
-                name: None,
-                description: None,
-                parts: vec![Part::text("chunk one")],
-                metadata: None,
-                extensions: None,
-            },
+            artifact: Artifact::new("art-9", vec![Part::text("chunk one")]),
             append: None,
             last_chunk: None,
             metadata: None,
@@ -6154,11 +6097,7 @@ mod tests {
         StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "t-2".to_string(),
             context_id: "c-2".to_string(),
-            status: TaskStatus {
-                state: TaskState::AuthRequired,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::AuthRequired),
             metadata: None,
         })
         .warn_outcome();

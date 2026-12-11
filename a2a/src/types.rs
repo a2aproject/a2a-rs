@@ -80,6 +80,7 @@ pub fn new_artifact_id() -> ArtifactId {
 // ---------------------------------------------------------------------------
 
 /// Identifies the sender of a message.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub enum Role {
@@ -89,13 +90,20 @@ pub enum Role {
     Agent,
 }
 
+impl Role {
+    /// The wire name, such as `ROLE_USER`.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Role::Unspecified => "ROLE_UNSPECIFIED",
+            Role::User => "ROLE_USER",
+            Role::Agent => "ROLE_AGENT",
+        }
+    }
+}
+
 impl Serialize for Role {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Role::Unspecified => serializer.serialize_str("ROLE_UNSPECIFIED"),
-            Role::User => serializer.serialize_str("ROLE_USER"),
-            Role::Agent => serializer.serialize_str("ROLE_AGENT"),
-        }
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -119,6 +127,7 @@ impl<'de> Deserialize<'de> for Role {
 // ---------------------------------------------------------------------------
 
 /// The lifecycle state of a task.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub enum TaskState {
@@ -198,6 +207,7 @@ impl<'de> Deserialize<'de> for TaskState {
 
 /// A content part of a message or artifact. Uses field-presence serialization
 /// (like C# SDK) so only the relevant content field is present in JSON.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub struct Part {
@@ -212,6 +222,7 @@ pub struct Part {
 }
 
 /// The content of a part — a discriminated union.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub enum PartContent {
@@ -222,6 +233,16 @@ pub enum PartContent {
 }
 
 impl Part {
+    /// A part with the given content and no filename, media type or metadata.
+    pub fn new(content: PartContent) -> Self {
+        Part {
+            content,
+            filename: None,
+            media_type: None,
+            metadata: None,
+        }
+    }
+
     pub fn text(text: impl Into<String>) -> Self {
         Part {
             content: PartContent::Text(text.into()),
@@ -265,6 +286,12 @@ impl Part {
 
     pub fn with_filename(mut self, filename: impl Into<String>) -> Self {
         self.filename = Some(filename.into());
+        self
+    }
+
+    /// Sets [`metadata`](Self::metadata).
+    pub fn with_metadata(mut self, metadata: HashMap<String, Value>) -> Self {
+        self.metadata = Some(metadata);
         self
     }
 
@@ -349,6 +376,7 @@ impl<'de> Deserialize<'de> for Part {
 // ---------------------------------------------------------------------------
 
 /// A single message in a conversation between user and agent.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -399,6 +427,42 @@ impl Message {
         }
     }
 
+    /// Sets [`message_id`](Self::message_id).
+    pub fn with_message_id(mut self, message_id: impl Into<String>) -> Self {
+        self.message_id = message_id.into();
+        self
+    }
+
+    /// Sets [`context_id`](Self::context_id).
+    pub fn with_context_id(mut self, context_id: impl Into<String>) -> Self {
+        self.context_id = Some(context_id.into());
+        self
+    }
+
+    /// Sets [`task_id`](Self::task_id).
+    pub fn with_task_id(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = Some(task_id.into());
+        self
+    }
+
+    /// Sets [`metadata`](Self::metadata).
+    pub fn with_metadata(mut self, metadata: HashMap<String, Value>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// Sets [`extensions`](Self::extensions).
+    pub fn with_extensions(mut self, extensions: Vec<String>) -> Self {
+        self.extensions = Some(extensions);
+        self
+    }
+
+    /// Sets [`reference_task_ids`](Self::reference_task_ids).
+    pub fn with_reference_task_ids(mut self, reference_task_ids: Vec<TaskId>) -> Self {
+        self.reference_task_ids = Some(reference_task_ids);
+        self
+    }
+
     /// Return the text of the first text part, if any.
     pub fn text(&self) -> Option<&str> {
         self.parts.iter().find_map(|p| p.as_text())
@@ -410,6 +474,7 @@ impl Message {
 // ---------------------------------------------------------------------------
 
 /// The status of a task at a specific point in time.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -424,11 +489,35 @@ pub struct TaskStatus {
     pub timestamp: Option<DateTime<Utc>>,
 }
 
+impl TaskStatus {
+    /// A status in `state`, with no message or timestamp.
+    pub fn new(state: TaskState) -> Self {
+        TaskStatus {
+            state,
+            message: None,
+            timestamp: None,
+        }
+    }
+
+    /// Sets [`message`](Self::message).
+    pub fn with_message(mut self, message: Message) -> Self {
+        self.message = Some(message);
+        self
+    }
+
+    /// Sets [`timestamp`](Self::timestamp).
+    pub fn with_timestamp(mut self, timestamp: DateTime<Utc>) -> Self {
+        self.timestamp = Some(timestamp);
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Task
 // ---------------------------------------------------------------------------
 
 /// A single stateful operation or conversation between client and agent.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -448,11 +537,44 @@ pub struct Task {
     pub metadata: Option<HashMap<String, Value>>,
 }
 
+impl Task {
+    /// A task without artifacts, history or metadata.
+    pub fn new(id: impl Into<String>, context_id: impl Into<String>, status: TaskStatus) -> Self {
+        Task {
+            id: id.into(),
+            context_id: context_id.into(),
+            status,
+            artifacts: None,
+            history: None,
+            metadata: None,
+        }
+    }
+
+    /// Sets [`artifacts`](Self::artifacts).
+    pub fn with_artifacts(mut self, artifacts: Vec<Artifact>) -> Self {
+        self.artifacts = Some(artifacts);
+        self
+    }
+
+    /// Sets [`history`](Self::history).
+    pub fn with_history(mut self, history: Vec<Message>) -> Self {
+        self.history = Some(history);
+        self
+    }
+
+    /// Sets [`metadata`](Self::metadata).
+    pub fn with_metadata(mut self, metadata: HashMap<String, Value>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Artifact
 // ---------------------------------------------------------------------------
 
 /// A resource generated by an agent during a task.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -473,6 +595,44 @@ pub struct Artifact {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Vec<String>>,
+}
+
+impl Artifact {
+    /// An artifact made of `parts`, with nothing else set.
+    pub fn new(artifact_id: impl Into<String>, parts: Vec<Part>) -> Self {
+        Artifact {
+            artifact_id: artifact_id.into(),
+            name: None,
+            description: None,
+            parts,
+            metadata: None,
+            extensions: None,
+        }
+    }
+
+    /// Sets [`name`](Self::name).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Sets [`description`](Self::description).
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Sets [`metadata`](Self::metadata).
+    pub fn with_metadata(mut self, metadata: HashMap<String, Value>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// Sets [`extensions`](Self::extensions).
+    pub fn with_extensions(mut self, extensions: Vec<String>) -> Self {
+        self.extensions = Some(extensions);
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -887,6 +1047,13 @@ mod tests {
         assert_eq!(msg.role, Role::User);
         assert_eq!(msg.parts.len(), 1);
         assert_eq!(msg.text(), Some("hi"));
+    }
+
+    #[test]
+    fn test_message_with_metadata() {
+        let metadata = HashMap::from([("k".to_string(), Value::from("v"))]);
+        let msg = Message::new(Role::User, vec![]).with_metadata(metadata.clone());
+        assert_eq!(msg.metadata, Some(metadata));
     }
 
     #[test]

@@ -604,11 +604,7 @@ mod tests {
             let status_update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: "task-1".into(),
                 context_id: "ctx-1".into(),
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Working),
                 metadata: None,
             });
             let sse_payload =

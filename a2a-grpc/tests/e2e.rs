@@ -22,31 +22,18 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 
 fn sample_message(role: Role, text: &str) -> Message {
-    Message {
-        message_id: format!("msg-{text}"),
-        context_id: Some("ctx-1".to_string()),
-        task_id: Some("task-1".to_string()),
-        role,
-        parts: vec![Part::text(text)],
-        metadata: None,
-        extensions: None,
-        reference_task_ids: None,
-    }
+    Message::new(role, vec![Part::text(text)])
+        .with_message_id(format!("msg-{text}"))
+        .with_context_id("ctx-1")
+        .with_task_id("task-1")
 }
 
 fn sample_task(id: &str, state: TaskState) -> Task {
-    Task {
-        id: id.to_string(),
-        context_id: "ctx-1".to_string(),
-        status: TaskStatus {
-            state,
-            message: Some(sample_message(Role::Agent, "done")),
-            timestamp: None,
-        },
-        artifacts: None,
-        history: None,
-        metadata: None,
-    }
+    Task::new(
+        id.to_string(),
+        "ctx-1",
+        TaskStatus::new(state).with_message(sample_message(Role::Agent, "done")),
+    )
 }
 
 fn sample_push_config(id: &str) -> TaskPushNotificationConfig {
@@ -101,11 +88,7 @@ impl RequestHandler for TestHandler {
             Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: "task-1".to_string(),
                 context_id: "ctx-1".to_string(),
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Working),
                 metadata: None,
             })),
             Ok(StreamResponse::Task(sample_task(
@@ -168,11 +151,7 @@ impl RequestHandler for TestHandler {
             Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: req.id,
                 context_id: "ctx-1".to_string(),
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Working),
                 metadata: None,
             }))
         })))
@@ -247,26 +226,19 @@ impl a2a_server::AgentExecutor for StoredTaskExecutor {
         &self,
         ctx: a2a_server::ExecutorContext,
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-        let response = StreamResponse::Task(Task {
-            id: ctx.task_id.clone(),
-            context_id: ctx.context_id.clone(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: Some(Message {
-                    message_id: "stored-task-response".to_string(),
-                    context_id: Some(ctx.context_id.clone()),
-                    task_id: Some(ctx.task_id.clone()),
-                    role: Role::Agent,
-                    parts: vec![Part::text("stored-task-done")],
-                    metadata: None,
-                    extensions: None,
-                    reference_task_ids: None,
-                }),
-                timestamp: None,
-            },
-            artifacts: None,
-            history: ctx.message.clone().map(|message| vec![message]),
-            metadata: None,
+        let response = StreamResponse::Task({
+            let mut task = Task::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                TaskStatus::new(TaskState::Completed).with_message(
+                    Message::new(Role::Agent, vec![Part::text("stored-task-done")])
+                        .with_message_id("stored-task-response")
+                        .with_context_id(ctx.context_id.clone())
+                        .with_task_id(ctx.task_id.clone()),
+                ),
+            );
+            task.history = ctx.message.clone().map(|message| vec![message]);
+            task
         });
 
         Box::pin(stream::once(async move { Ok(response) }))
@@ -276,18 +248,11 @@ impl a2a_server::AgentExecutor for StoredTaskExecutor {
         &self,
         ctx: a2a_server::ExecutorContext,
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-        let response = StreamResponse::Task(Task {
-            id: ctx.task_id.clone(),
-            context_id: ctx.context_id.clone(),
-            status: TaskStatus {
-                state: TaskState::Canceled,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        });
+        let response = StreamResponse::Task(Task::new(
+            ctx.task_id.clone(),
+            ctx.context_id.clone(),
+            TaskStatus::new(TaskState::Canceled),
+        ));
 
         Box::pin(stream::once(async move { Ok(response) }))
     }

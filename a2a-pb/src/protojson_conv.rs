@@ -374,18 +374,11 @@ mod tests {
     }
 
     fn sample_task_with_timestamp(timestamp: chrono::DateTime<chrono::Utc>) -> Task {
-        Task {
-            id: "task-1".to_string(),
-            context_id: "ctx-1".to_string(),
-            status: a2a::TaskStatus {
-                state: a2a::TaskState::Working,
-                message: None,
-                timestamp: Some(timestamp),
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        }
+        Task::new(
+            "task-1",
+            "ctx-1",
+            a2a::TaskStatus::new(a2a::TaskState::Working).with_timestamp(timestamp),
+        )
     }
 
     /// DM-SERIAL-001: the protobuf JSON canonical mapping requires a
@@ -463,14 +456,10 @@ mod tests {
             "timestamp".to_string(),
             Value::String(offset.to_string()),
         )]));
-        task.artifacts = Some(vec![a2a::Artifact {
-            artifact_id: "artifact-1".to_string(),
-            name: None,
-            description: None,
-            parts: vec![a2a::Part::data(serde_json::json!({ "timestamp": offset }))],
-            metadata: None,
-            extensions: None,
-        }]);
+        task.artifacts = Some(vec![a2a::Artifact::new(
+            "artifact-1",
+            vec![a2a::Part::data(serde_json::json!({ "timestamp": offset }))],
+        )]);
         let json = to_value(&task).unwrap();
         assert_eq!(json["status"]["timestamp"], "2026-09-23T02:07:57Z");
         assert_eq!(json["metadata"]["timestamp"], offset);

@@ -33,17 +33,14 @@ impl AgentExecutor for ArtifactAgent {
         &self,
         ctx: ExecutorContext,
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-        let mut events = vec![Ok(StreamResponse::Task(Task {
-            id: ctx.task_id.clone(),
-            context_id: ctx.context_id.clone(),
-            status: TaskStatus {
-                state: TaskState::Submitted,
-                message: None,
-                timestamp: Some(chrono::Utc::now()),
-            },
-            artifacts: None,
-            history: ctx.message.map(|message| vec![message]),
-            metadata: None,
+        let mut events = vec![Ok(StreamResponse::Task({
+            let mut task = Task::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                TaskStatus::new(TaskState::Submitted).with_timestamp(chrono::Utc::now()),
+            );
+            task.history = ctx.message.map(|message| vec![message]);
+            task
         }))];
         events.extend(
             self.updates
@@ -63,11 +60,7 @@ impl AgentExecutor for ArtifactAgent {
         events.push(Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: ctx.task_id,
             context_id: ctx.context_id,
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: Some(chrono::Utc::now()),
-            },
+            status: TaskStatus::new(TaskState::Completed).with_timestamp(chrono::Utc::now()),
             metadata: None,
         })));
         Box::pin(stream::iter(events))
@@ -79,14 +72,7 @@ impl AgentExecutor for ArtifactAgent {
 }
 
 fn artifact(id: &str, texts: &[&str]) -> Artifact {
-    Artifact {
-        artifact_id: id.into(),
-        name: None,
-        description: None,
-        parts: texts.iter().map(|text| Part::text(*text)).collect(),
-        metadata: None,
-        extensions: None,
-    }
+    Artifact::new(id, texts.iter().map(|text| Part::text(*text)).collect())
 }
 
 async fn snapshot(updates: Vec<Update>, streaming: bool) -> Result<Task, A2AError> {

@@ -37,16 +37,10 @@ const COLLABORATE_METHOD: &str = "Collaborate";
 const NO_PART_CONTENT: &str = "must have one of: text, raw, url, data";
 
 fn sample_message(role: Role, text: &str, task_id: &str) -> Message {
-    Message {
-        message_id: format!("msg-{text}"),
-        context_id: Some("ctx-1".to_string()),
-        task_id: Some(task_id.to_string()),
-        role,
-        parts: vec![Part::text(text)],
-        metadata: None,
-        extensions: None,
-        reference_task_ids: None,
-    }
+    Message::new(role, vec![Part::text(text)])
+        .with_message_id(format!("msg-{text}"))
+        .with_context_id("ctx-1")
+        .with_task_id(task_id.to_string())
 }
 
 /// A message whose only part carries no content, which the native types
@@ -69,18 +63,11 @@ fn empty_part_task() -> proto::Task {
 }
 
 fn sample_task(id: &str, state: TaskState) -> Task {
-    Task {
-        id: id.to_string(),
-        context_id: "ctx-1".to_string(),
-        status: TaskStatus {
-            state,
-            message: Some(sample_message(Role::Agent, "done", id)),
-            timestamp: None,
-        },
-        artifacts: None,
-        history: None,
-        metadata: None,
-    }
+    Task::new(
+        id.to_string(),
+        "ctx-1",
+        TaskStatus::new(state).with_message(sample_message(Role::Agent, "done", id)),
+    )
 }
 
 fn sample_push_config(id: &str) -> TaskPushNotificationConfig {
@@ -361,11 +348,7 @@ impl RequestHandler for TestHandler {
                 Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                     task_id: "task-1".to_string(),
                     context_id: "ctx-1".to_string(),
-                    status: TaskStatus {
-                        state: TaskState::Working,
-                        message: None,
-                        timestamp: None,
-                    },
+                    status: TaskStatus::new(TaskState::Working),
                     metadata: None,
                 })),
                 Err(A2AError::task_not_found("stream-error")),
@@ -376,11 +359,7 @@ impl RequestHandler for TestHandler {
             Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: "task-1".to_string(),
                 context_id: "ctx-1".to_string(),
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Working),
                 metadata: None,
             })),
             Ok(StreamResponse::Task(sample_task(
@@ -433,11 +412,7 @@ impl RequestHandler for TestHandler {
             Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: req.id,
                 context_id: "ctx-1".to_string(),
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Working),
                 metadata: None,
             }))
         })))

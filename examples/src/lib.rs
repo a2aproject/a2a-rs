@@ -44,11 +44,7 @@ impl AgentExecutor for EchoExecutor {
         let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: task_id.clone(),
             context_id: context_id.clone(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: Some(chrono::Utc::now()),
-            },
+            status: TaskStatus::new(TaskState::Working).with_timestamp(chrono::Utc::now()),
             metadata: None,
         });
 
@@ -75,27 +71,17 @@ impl AgentExecutor for EchoExecutor {
                 None => "Echo: (no message)".to_string(),
             };
 
-            let completed = StreamResponse::Task(Task {
-                id: task_id.clone(),
-                context_id: context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: Some(Message {
-                        role: Role::Agent,
-                        message_id: new_message_id(),
-                        task_id: Some(task_id),
-                        context_id: Some(context_id),
-                        parts: vec![Part::text(response_text)],
-                        metadata: None,
-                        extensions: None,
-                        reference_task_ids: None,
-                    }),
-                    timestamp: Some(chrono::Utc::now()),
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            });
+            let completed = StreamResponse::Task(Task::new(
+                task_id.clone(),
+                context_id.clone(),
+                TaskStatus::new(TaskState::Completed)
+                    .with_message(
+                        Message::new(Role::Agent, vec![Part::text(response_text)])
+                            .with_task_id(task_id)
+                            .with_context_id(context_id),
+                    )
+                    .with_timestamp(chrono::Utc::now()),
+            ));
 
             Box::pin(stream::iter([Ok(working), Ok(completed)]))
         }
@@ -109,11 +95,7 @@ impl AgentExecutor for EchoExecutor {
             Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id,
                 context_id,
-                status: TaskStatus {
-                    state: TaskState::Canceled,
-                    message: None,
-                    timestamp: Some(chrono::Utc::now()),
-                },
+                status: TaskStatus::new(TaskState::Canceled).with_timestamp(chrono::Utc::now()),
                 metadata: None,
             }))
         }))
@@ -200,6 +182,7 @@ pub fn fmt_state(state: &TaskState) -> &'static str {
         TaskState::AuthRequired => "? auth-required",
         TaskState::InputRequired => "? input-required",
         TaskState::Unspecified => "? unspecified",
+        _ => "? unknown",
     }
 }
 

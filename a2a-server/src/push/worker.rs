@@ -315,11 +315,7 @@ mod tests {
         StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(state),
             metadata: Some([("seq".to_string(), serde_json::json!(seq))].into()),
         })
     }

@@ -32,31 +32,18 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 fn sample_message(role: Role, text: &str) -> Message {
-    Message {
-        message_id: format!("msg-{text}"),
-        context_id: Some("ctx-1".to_string()),
-        task_id: Some("task-1".to_string()),
-        role,
-        parts: vec![Part::text(text)],
-        metadata: None,
-        extensions: None,
-        reference_task_ids: None,
-    }
+    Message::new(role, vec![Part::text(text)])
+        .with_message_id(format!("msg-{text}"))
+        .with_context_id("ctx-1")
+        .with_task_id("task-1")
 }
 
 fn sample_task(id: &str, state: TaskState) -> Task {
-    Task {
-        id: id.to_string(),
-        context_id: "ctx-1".to_string(),
-        status: TaskStatus {
-            state,
-            message: Some(sample_message(Role::Agent, "done")),
-            timestamp: None,
-        },
-        artifacts: None,
-        history: None,
-        metadata: None,
-    }
+    Task::new(
+        id.to_string(),
+        "ctx-1",
+        TaskStatus::new(state).with_message(sample_message(Role::Agent, "done")),
+    )
 }
 
 fn sample_push_config(id: &str) -> TaskPushNotificationConfig {
@@ -117,11 +104,7 @@ impl RequestHandler for TestHandler {
             Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: "task-1".to_string(),
                 context_id: "ctx-1".to_string(),
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Working),
                 metadata: None,
             })),
             Ok(StreamResponse::Task(sample_task(
@@ -174,11 +157,7 @@ impl RequestHandler for TestHandler {
             Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: req.id,
                 context_id: "ctx-1".to_string(),
-                status: TaskStatus {
-                    state: TaskState::Working,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(TaskState::Working),
                 metadata: None,
             }))
         })))
@@ -256,24 +235,17 @@ impl a2a_server::AgentExecutor for PushTransportExecutor {
         let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: ctx.task_id.clone(),
             context_id: ctx.context_id.clone(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Working),
             metadata: None,
         });
-        let completed = StreamResponse::Task(Task {
-            id: ctx.task_id,
-            context_id: ctx.context_id,
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: ctx.message,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: ctx.stored_task.and_then(|task| task.history),
-            metadata: None,
+        let completed = StreamResponse::Task({
+            let mut task = Task::new(ctx.task_id, ctx.context_id, {
+                let mut status = TaskStatus::new(TaskState::Completed);
+                status.message = ctx.message;
+                status
+            });
+            task.history = ctx.stored_task.and_then(|task| task.history);
+            task
         });
 
         Box::pin(stream::iter(vec![Ok(working), Ok(completed)]))
@@ -281,18 +253,11 @@ impl a2a_server::AgentExecutor for PushTransportExecutor {
 
     fn cancel(&self, ctx: ExecutorContext) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
         Box::pin(stream::once(async move {
-            Ok(StreamResponse::Task(Task {
-                id: ctx.task_id,
-                context_id: ctx.context_id,
-                status: TaskStatus {
-                    state: TaskState::Canceled,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            }))
+            Ok(StreamResponse::Task(Task::new(
+                ctx.task_id,
+                ctx.context_id,
+                TaskStatus::new(TaskState::Canceled),
+            )))
         }))
     }
 }

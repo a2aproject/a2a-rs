@@ -322,18 +322,11 @@ mod tests {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let task = Task {
-                id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Completed,
-                    message: ctx.message,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            };
+            let task = Task::new(ctx.task_id.clone(), ctx.context_id.clone(), {
+                let mut status = TaskStatus::new(TaskState::Completed);
+                status.message = ctx.message;
+                status
+            });
             Box::pin(futures::stream::once(async move {
                 Ok(StreamResponse::Task(task))
             }))
@@ -343,18 +336,11 @@ mod tests {
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let task = Task {
-                id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: TaskStatus {
-                    state: TaskState::Canceled,
-                    message: None,
-                    timestamp: None,
-                },
-                artifacts: None,
-                history: None,
-                metadata: None,
-            };
+            let task = Task::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                TaskStatus::new(TaskState::Canceled),
+            );
             Box::pin(futures::stream::once(async move {
                 Ok(StreamResponse::Task(task))
             }))
@@ -472,6 +458,20 @@ mod tests {
         let resp = post_jsonrpc(app, methods::GET_TASK, params).await;
         assert!(resp.error.is_some());
         assert_eq!(resp.error.unwrap().code, error_code::TASK_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_cancel_task_working() {
+        use crate::TaskStore;
+        let store = InMemoryTaskStore::new();
+        let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Working));
+        store.create(task).await.unwrap();
+        let app = jsonrpc_router(Arc::new(DefaultRequestHandler::new(EchoExecutor, store)));
+        let params = serde_json::json!({"id": "t1"});
+        let resp = post_jsonrpc(app, methods::CANCEL_TASK, params).await;
+        assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
+        let task = protojson_conv::from_value::<Task>(resp.result.unwrap()).unwrap();
+        assert_eq!(task.status.state, TaskState::Canceled);
     }
 
     #[tokio::test]

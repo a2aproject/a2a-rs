@@ -111,10 +111,10 @@ fn status(
     StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
         task_id: task_id.to_string(),
         context_id: context_id.to_string(),
-        status: TaskStatus {
-            state,
-            message: message.map(|text| Message::new(Role::Agent, vec![Part::text(text)])),
-            timestamp: None,
+        status: {
+            let mut status = TaskStatus::new(state);
+            status.message = message.map(|text| Message::new(Role::Agent, vec![Part::text(text)]));
+            status
         },
         metadata: None,
     })
@@ -126,14 +126,7 @@ fn chunk(task_id: &str, context_id: &str, text: &str, append: bool, last: bool) 
     StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
         task_id: task_id.to_string(),
         context_id: context_id.to_string(),
-        artifact: Artifact {
-            artifact_id: "greeting".to_string(),
-            name: None,
-            description: None,
-            parts: vec![Part::text(text)],
-            metadata: None,
-            extensions: None,
-        },
+        artifact: Artifact::new("greeting", vec![Part::text(text)]),
         append: Some(append),
         last_chunk: Some(last),
         metadata: None,

@@ -944,11 +944,7 @@ mod tests {
         let status_update = TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Working),
             metadata: None,
         };
         let sr = StreamResponse::StatusUpdate(status_update);
@@ -1004,11 +1000,7 @@ mod tests {
         let event = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "task-1".into(),
             context_id: "context-1".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Working),
             metadata: None,
         });
         let data =
@@ -1036,11 +1028,7 @@ mod tests {
         let status_update = TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Completed),
             metadata: None,
         };
         let sr = StreamResponse::StatusUpdate(status_update);
@@ -1058,11 +1046,7 @@ mod tests {
         let status_update = TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Working),
             metadata: None,
         };
         let sr = StreamResponse::StatusUpdate(status_update);
@@ -1109,11 +1093,7 @@ mod tests {
         let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Completed),
             metadata: None,
         });
         let data = serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap();
@@ -1132,11 +1112,7 @@ mod tests {
         let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Completed),
             metadata: None,
         });
         let data = serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap();
@@ -1157,11 +1133,7 @@ mod tests {
         let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Completed),
             metadata: None,
         });
         let data = serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap();
@@ -1179,11 +1151,7 @@ mod tests {
             StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: "t1".into(),
                 context_id: "c1".into(),
-                status: TaskStatus {
-                    state,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(state),
                 metadata: None,
             })
         };
@@ -1213,11 +1181,7 @@ mod tests {
             StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: "t1".into(),
                 context_id: "c1".into(),
-                status: TaskStatus {
-                    state,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(state),
                 metadata: None,
             })
         };
@@ -1253,11 +1217,7 @@ mod tests {
             StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: "t1".into(),
                 context_id: "c1".into(),
-                status: TaskStatus {
-                    state,
-                    message: None,
-                    timestamp: None,
-                },
+                status: TaskStatus::new(state),
                 metadata: None,
             })
         };
@@ -1289,24 +1249,13 @@ mod tests {
     async fn test_parse_sse_stream_split_multibyte_utf8() {
         // Build `data: {"statusUpdate":{..., "message":{..., "parts":[{"text":"中"}]}}}\n\n`
         // and split the 3-byte UTF-8 encoding of "中" across two byte chunks.
-        let message = Message {
-            message_id: "m-1".into(),
-            role: Role::Agent,
-            parts: vec![Part::text("中")],
-            context_id: None,
-            task_id: Some("t1".into()),
-            metadata: None,
-            extensions: None,
-            reference_task_ids: None,
-        };
+        let message = Message::new(Role::Agent, vec![Part::text("中")])
+            .with_message_id("m-1")
+            .with_task_id("t1");
         let status_update = TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: Some(message),
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Working).with_message(message),
             metadata: None,
         };
         let sr = StreamResponse::StatusUpdate(status_update);
@@ -1469,11 +1418,7 @@ mod tests {
         let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Working),
             metadata: None,
         });
         let data = serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap();
@@ -1493,11 +1438,7 @@ mod tests {
         let sr = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Completed),
             metadata: None,
         });
         let data = serde_json::to_string(&protojson_conv::to_value(&sr).unwrap()).unwrap();
@@ -1645,11 +1586,7 @@ mod tests {
         let status_update = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "task-1".into(),
             context_id: "ctx-1".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Working),
             metadata: None,
         });
         let rpc_resp = JsonRpcResponse::success(
@@ -2234,25 +2171,11 @@ mod tests {
         let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Working,
-                message: None,
-                timestamp: None,
-            },
+            status: TaskStatus::new(TaskState::Working),
             metadata: None,
         });
-        let completed = StreamResponse::Task(Task {
-            id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        });
+        let completed =
+            StreamResponse::Task(Task::new("t1", "c1", TaskStatus::new(TaskState::Completed)));
         (
             protojson_conv::to_value(&working).unwrap(),
             protojson_conv::to_value(&completed).unwrap(),
