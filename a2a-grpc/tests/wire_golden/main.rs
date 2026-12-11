@@ -29,8 +29,39 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 /// Completes every task with one artifact, except "wait", which stops at
-/// `INPUT_REQUIRED`. Timestamps are fixed, in the fixture year 2001.
-struct GoldenAgent;
+/// `INPUT_REQUIRED`. Timestamps are fixed, in the fixture year 2001. With
+/// `fill_1_1`, its events carry every 1.1 field too, which a 1.0 caller must
+/// not see.
+struct GoldenAgent {
+    fill_1_1: bool,
+}
+
+/// Sets the 1.1 fields of an event, at `generation`.
+fn fill_1_1(event: &mut Value, generation: usize) {
+    let at = "2001-02-03T04:05:09.678Z";
+    let generation = generation.to_string();
+    let Some((kind, body)) = event.as_object_mut().and_then(|e| e.iter_mut().next()) else {
+        return;
+    };
+    body["generation"] = json!(generation);
+    match kind.as_str() {
+        "task" => {
+            let status = body["status"].clone();
+            body["createdAt"] = json!(at);
+            body["updatedAt"] = json!(at);
+            body["timeline"] =
+                json!([{"status": status, "generation": generation, "timestamp": at}]);
+        }
+        "artifactUpdate" => {
+            let artifact = &mut body["artifact"];
+            artifact["role"] = json!("ROLE_AGENT");
+            artifact["startGeneration"] = json!(generation);
+            artifact["endGeneration"] = json!(generation);
+            artifact["updatedAt"] = json!(at);
+        }
+        _ => body["timestamp"] = json!(at),
+    }
+}
 
 fn status(state: &str, text: Option<&str>, second: u32) -> Value {
     let message = text.map(|text| {
@@ -77,6 +108,11 @@ impl AgentExecutor for GoldenAgent {
             }}));
             events.push(update(status("COMPLETED", Some("done"), 2)));
         }
+        if self.fill_1_1 {
+            for (n, event) in events.iter_mut().enumerate() {
+                fill_1_1(event, n + 1);
+            }
+        }
         Box::pin(stream::iter(
             events.into_iter().map(|event| Ok(native(event))),
         ))
@@ -111,12 +147,22 @@ fn capabilities() -> AgentCapabilities {
 }
 
 fn handler() -> Arc<DefaultRequestHandler> {
-    Arc::new(
-        DefaultRequestHandler::new(GoldenAgent, InMemoryTaskStore::new())
-            .with_capabilities(capabilities())
-            .with_push_config_store(InMemoryPushConfigStore::new())
-            .with_extended_agent_card(card()),
-    )
+    Arc::new(golden_handler(GoldenAgent { fill_1_1: false }))
+}
+
+/// Serves 1.1 too, with the 1.1 fields filled: a 1.0 caller still gets the
+/// corpus.
+#[cfg(feature = "unstable-1-1")]
+fn handler_1_1() -> Arc<DefaultRequestHandler> {
+    let versions = [A2AVersion::V1_0, A2AVersion::V1_1];
+    Arc::new(golden_handler(GoldenAgent { fill_1_1: true }).with_protocol_versions(versions))
+}
+
+fn golden_handler(agent: GoldenAgent) -> DefaultRequestHandler {
+    DefaultRequestHandler::new(agent, InMemoryTaskStore::new())
+        .with_capabilities(capabilities())
+        .with_push_config_store(InMemoryPushConfigStore::new())
+        .with_extended_agent_card(card())
 }
 
 fn native<T: DeserializeOwned>(value: Value) -> T {

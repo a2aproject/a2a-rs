@@ -27,6 +27,11 @@
 //! Values a caller sends under these keys are dropped. Authorize on the peer
 //! subject, which the session verifies; the source is the name the caller
 //! claimed.
+//!
+//! # Feature flags
+//!
+//! `unstable-1-1` turns on the `a2a-server` flag that can serve A2A 1.1,
+//! unstable until 1.1 is declared.
 
 pub mod client;
 mod common;

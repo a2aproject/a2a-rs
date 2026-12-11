@@ -415,8 +415,12 @@ mod tests {
     }
 
     fn handler(versions: &[A2AVersion]) -> DefaultRequestHandler {
-        DefaultRequestHandler::new(WorkingExecutor, InMemoryTaskStore::new())
-            .with_protocol_versions(versions.iter().copied())
+        let handler = DefaultRequestHandler::new(WorkingExecutor, InMemoryTaskStore::new());
+        // Serving another version than 1.0 needs the unstable-1-1 feature.
+        #[cfg(feature = "unstable-1-1")]
+        let handler = handler.with_protocol_versions(versions.iter().copied());
+        assert_eq!(handler.supported_versions(), versions);
+        handler
     }
 
     fn context(metadata: &[(&str, &str)]) -> slim_rpc::Context {
@@ -451,9 +455,14 @@ mod tests {
         let ctx = call_context(&v1_0, &context(&[("A2A-Version", "1.0")]), method).unwrap();
         assert_eq!(ctx.version, A2AVersion::V1_0);
         assert_eq!(ctx.method, method);
+    }
 
+    #[cfg(feature = "unstable-1-1")]
+    #[test]
+    fn test_call_context_negotiates_1_1_when_served() {
         let both = handler(&[A2AVersion::V1_0, A2AVersion::V1_1]);
-        let ctx = call_context(&both, &context(&[("a2a-version", "1.1")]), method).unwrap();
+        let metadata = context(&[("a2a-version", "1.1")]);
+        let ctx = call_context(&both, &metadata, METHOD_SEND_STREAMING_MESSAGE).unwrap();
         assert_eq!(ctx.version, A2AVersion::V1_1);
     }
 

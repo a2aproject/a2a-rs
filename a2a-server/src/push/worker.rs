@@ -7,6 +7,7 @@
 //! task, so a slow webhook delays only its own lane.
 
 use super::HttpPushSender;
+use crate::compat;
 use a2a::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -199,13 +200,12 @@ impl Shared {
     }
 
     async fn deliver(&self, key: &LaneKey, job: Job) {
-        if !self.stopped(key) {
+        // Shaped for the config's version; that version may have no such event.
+        let payload = compat::push_event((*job.event).clone(), compat::push_version(&job.config));
+        if let Some(payload) = payload.filter(|_| !self.stopped(key)) {
             let _permit = self.permits.acquire().await;
             // Retries with backoff (§13.2) would go here.
-            let outcome = self
-                .sender
-                .send_push(&job.config, (*job.event).clone())
-                .await;
+            let outcome = self.sender.send_push(&job.config, payload).await;
             self.record(key, outcome);
         }
         // Nothing follows a terminal event, so its failures need not be kept.
@@ -347,6 +347,36 @@ mod tests {
             }
         }
         assert_eq!(ok, [0, 1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn test_a_webhook_is_shaped_for_its_config_version() {
+        let (base, mut seen, _hook) = start_hook().await;
+        let worker = worker(HttpPushSenderConfig::default());
+        let mut v1_1 = config(&base, "v1_1");
+        v1_1.protocol_version = Some("1.1".into());
+        let configs = vec![config(&base, "v1_0"), v1_1];
+        let message = Message::new(Role::User, vec![Part::text("more")]);
+        let input = StreamResponse::MessageUpdate(TaskMessageUpdateEvent::new("t1", "c1", message));
+        let mut update =
+            TaskStatusUpdateEvent::new("t1", "c1", TaskStatus::new(TaskState::Working));
+        update.generation = Some(2);
+        let status = StreamResponse::StatusUpdate(update);
+        worker.enqueue("t1", configs.clone(), &input).await;
+        worker.enqueue("t1", configs, &status).await;
+
+        let mut by_config: HashMap<String, Vec<StreamResponse>> = HashMap::new();
+        for _ in 0..3 {
+            let (name, event) = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+                .await
+                .expect("no push arrived")
+                .unwrap();
+            by_config.entry(name).or_default().push(event);
+        }
+        // A 1.0 webhook gets no message update, and no generation.
+        let stripped = compat::event(status.clone(), A2AVersion::V1_0).unwrap();
+        assert_eq!(by_config["v1_0"], [stripped]);
+        assert_eq!(by_config["v1_1"], [input, status]);
     }
 
     #[tokio::test]

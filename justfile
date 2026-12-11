@@ -4,6 +4,10 @@
 # Default recipe: build + test
 default: fmt-check lint build test
 
+# The crates with tests that A2A 1.1 changes, and the features that turn it on
+unstable_1_1_crates := "-p a2a-grpc -p a2a-slimrpc"
+unstable_1_1 := "a2a-grpc/unstable-1-1,a2a-slimrpc/unstable-1-1"
+
 # Install cargo hack for workspace-aware builds
 cargo-hack:
     @command -v cargo-hack >/dev/null 2>&1 || cargo install cargo-hack --locked
@@ -22,6 +26,10 @@ build-release:
 # Run all tests
 test:
     cargo test --workspace --exclude itk-rust-current-agent
+
+# Run the tests that A2A 1.1 changes, with 1.1 turned on
+test-1-1:
+    cargo test {{unstable_1_1_crates}} --features {{unstable_1_1}}
 
 # Run tests with output shown
 test-verbose:
@@ -53,6 +61,7 @@ coverage-lcov:
     mkdir -p coverage
     rustup component add llvm-tools-preview --toolchain stable
     rustup run stable cargo llvm-cov --workspace --exclude itk-rust-current-agent --no-report --ignore-filename-regex 'gen/'
+    rustup run stable cargo llvm-cov {{unstable_1_1_crates}} --no-report --features {{unstable_1_1}} --ignore-filename-regex 'gen/'
     rustup run stable cargo llvm-cov report --lcov --output-path coverage/lcov.info --ignore-filename-regex 'gen/'
     rm -rf target/llvm-cov/html
     rustup run stable cargo llvm-cov report --html --output-dir target/llvm-cov --ignore-filename-regex 'gen/'
