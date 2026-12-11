@@ -34,6 +34,7 @@ nav:
       - Client: quickstart/client.md
       - a2acli: quickstart/a2acli.md
   - Guides:
+      - Transports: guides/transports.md
       - The server: guides/server.md
   - Reference:
       - Crates:
