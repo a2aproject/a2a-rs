@@ -640,7 +640,8 @@ impl Artifact {
 // ---------------------------------------------------------------------------
 
 /// Configuration for `SendMessage` / `SendStreamingMessage`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageConfiguration {
@@ -658,7 +659,37 @@ pub struct SendMessageConfiguration {
     pub return_immediately: Option<bool>,
 }
 
+impl SendMessageConfiguration {
+    /// Sets [`accepted_output_modes`](Self::accepted_output_modes).
+    pub fn with_accepted_output_modes(mut self, accepted_output_modes: Vec<String>) -> Self {
+        self.accepted_output_modes = Some(accepted_output_modes);
+        self
+    }
+
+    /// Sets [`task_push_notification_config`](Self::task_push_notification_config).
+    pub fn with_task_push_notification_config(
+        mut self,
+        task_push_notification_config: TaskPushNotificationConfig,
+    ) -> Self {
+        self.task_push_notification_config = Some(task_push_notification_config);
+        self
+    }
+
+    /// Sets [`history_length`](Self::history_length).
+    pub fn with_history_length(mut self, history_length: i32) -> Self {
+        self.history_length = Some(history_length);
+        self
+    }
+
+    /// Sets [`return_immediately`](Self::return_immediately).
+    pub fn with_return_immediately(mut self, return_immediately: bool) -> Self {
+        self.return_immediately = Some(return_immediately);
+        self
+    }
+}
+
 /// Request to send a message to an agent.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -676,7 +707,38 @@ pub struct SendMessageRequest {
     pub tenant: Option<String>,
 }
 
+impl SendMessageRequest {
+    /// A request to send `message`, with the server's default configuration.
+    pub fn new(message: Message) -> Self {
+        SendMessageRequest {
+            message,
+            configuration: None,
+            metadata: None,
+            tenant: None,
+        }
+    }
+
+    /// Sets [`configuration`](Self::configuration).
+    pub fn with_configuration(mut self, configuration: SendMessageConfiguration) -> Self {
+        self.configuration = Some(configuration);
+        self
+    }
+
+    /// Sets [`metadata`](Self::metadata).
+    pub fn with_metadata(mut self, metadata: HashMap<String, Value>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// Sets [`tenant`](Self::tenant).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+}
+
 /// Response from `SendMessage` — either a Task or a Message.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub enum SendMessageResponse {
@@ -715,6 +777,7 @@ impl<'de> Deserialize<'de> for SendMessageResponse {
 }
 
 /// Request to get a task by ID.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -728,8 +791,32 @@ pub struct GetTaskRequest {
     pub tenant: Option<String>,
 }
 
+impl GetTaskRequest {
+    /// A request for the task `id`, with its full history.
+    pub fn new(id: impl Into<String>) -> Self {
+        GetTaskRequest {
+            id: id.into(),
+            history_length: None,
+            tenant: None,
+        }
+    }
+
+    /// Sets [`history_length`](Self::history_length).
+    pub fn with_history_length(mut self, history_length: i32) -> Self {
+        self.history_length = Some(history_length);
+        self
+    }
+
+    /// Sets [`tenant`](Self::tenant).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+}
+
 /// Request to list tasks.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
 pub struct ListTasksRequest {
@@ -759,7 +846,58 @@ pub struct ListTasksRequest {
     pub tenant: Option<String>,
 }
 
+impl ListTasksRequest {
+    /// Sets [`context_id`](Self::context_id).
+    pub fn with_context_id(mut self, context_id: impl Into<String>) -> Self {
+        self.context_id = Some(context_id.into());
+        self
+    }
+
+    /// Sets [`status`](Self::status).
+    pub fn with_status(mut self, status: TaskState) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    /// Sets [`page_size`](Self::page_size).
+    pub fn with_page_size(mut self, page_size: i32) -> Self {
+        self.page_size = Some(page_size);
+        self
+    }
+
+    /// Sets [`page_token`](Self::page_token).
+    pub fn with_page_token(mut self, page_token: impl Into<String>) -> Self {
+        self.page_token = Some(page_token.into());
+        self
+    }
+
+    /// Sets [`history_length`](Self::history_length).
+    pub fn with_history_length(mut self, history_length: i32) -> Self {
+        self.history_length = Some(history_length);
+        self
+    }
+
+    /// Sets [`status_timestamp_after`](Self::status_timestamp_after).
+    pub fn with_status_timestamp_after(mut self, status_timestamp_after: DateTime<Utc>) -> Self {
+        self.status_timestamp_after = Some(status_timestamp_after);
+        self
+    }
+
+    /// Sets [`include_artifacts`](Self::include_artifacts).
+    pub fn with_include_artifacts(mut self, include_artifacts: bool) -> Self {
+        self.include_artifacts = Some(include_artifacts);
+        self
+    }
+
+    /// Sets [`tenant`](Self::tenant).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+}
+
 /// Response for listing tasks.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -770,7 +908,25 @@ pub struct ListTasksResponse {
     pub total_size: i32,
 }
 
+impl ListTasksResponse {
+    /// One page of tasks; an empty `next_page_token` marks the last page.
+    pub fn new(
+        tasks: Vec<Task>,
+        next_page_token: impl Into<String>,
+        page_size: i32,
+        total_size: i32,
+    ) -> Self {
+        ListTasksResponse {
+            tasks,
+            next_page_token: next_page_token.into(),
+            page_size,
+            total_size,
+        }
+    }
+}
+
 /// Request to cancel a task.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -785,7 +941,31 @@ pub struct CancelTaskRequest {
     pub tenant: Option<String>,
 }
 
+impl CancelTaskRequest {
+    /// A request to cancel the task `id`.
+    pub fn new(id: impl Into<String>) -> Self {
+        CancelTaskRequest {
+            id: id.into(),
+            metadata: None,
+            tenant: None,
+        }
+    }
+
+    /// Sets [`metadata`](Self::metadata).
+    pub fn with_metadata(mut self, metadata: HashMap<String, Value>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// Sets [`tenant`](Self::tenant).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+}
+
 /// Request to subscribe to task updates.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
@@ -796,13 +976,38 @@ pub struct SubscribeToTaskRequest {
     pub tenant: Option<String>,
 }
 
+impl SubscribeToTaskRequest {
+    /// A request to stream the updates of the task `id`.
+    pub fn new(id: impl Into<String>) -> Self {
+        SubscribeToTaskRequest {
+            id: id.into(),
+            tenant: None,
+        }
+    }
+
+    /// Sets [`tenant`](Self::tenant).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+}
+
 /// Request to get an extended (authenticated) agent card.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
 pub struct GetExtendedAgentCardRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+}
+
+impl GetExtendedAgentCardRequest {
+    /// Sets [`tenant`](Self::tenant).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,6 +1259,14 @@ mod tests {
         let metadata = HashMap::from([("k".to_string(), Value::from("v"))]);
         let msg = Message::new(Role::User, vec![]).with_metadata(metadata.clone());
         assert_eq!(msg.metadata, Some(metadata));
+    }
+
+    #[test]
+    fn test_send_message_request_with_metadata() {
+        let metadata = HashMap::from([("k".to_string(), Value::from("v"))]);
+        let req = SendMessageRequest::new(Message::new(Role::User, vec![]))
+            .with_metadata(metadata.clone());
+        assert_eq!(req.metadata, Some(metadata));
     }
 
     #[test]

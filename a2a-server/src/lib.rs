@@ -225,12 +225,7 @@ pub(crate) mod test_util {
             req: ListTasksRequest,
         ) -> Result<ListTasksResponse, A2AError> {
             self.record("list_tasks", ctx, req.tenant.as_deref());
-            Ok(ListTasksResponse {
-                tasks: Vec::new(),
-                next_page_token: String::new(),
-                page_size: 0,
-                total_size: 0,
-            })
+            Ok(ListTasksResponse::new(Vec::new(), String::new(), 0, 0))
         }
 
         async fn cancel_task(

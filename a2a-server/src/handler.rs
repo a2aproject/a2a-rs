@@ -1470,9 +1470,10 @@ impl RequestHandler for DefaultRequestHandler {
     ) -> Result<ListTasksResponse, A2AError> {
         self.authorize(&ctx.service_params, None)?;
         let page_size = resolve_page_size(req.page_size);
-        let req = ListTasksRequest {
-            page_size: Some(page_size as i32),
-            ..req
+        let req = {
+            let mut request = req;
+            request.page_size = Some(page_size as i32);
+            request
         };
         let mut response = self.task_store.list(&req).await?;
         response.tasks.truncate(page_size);
@@ -2132,12 +2133,12 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             let total = tasks.len() as i32;
-            Ok(ListTasksResponse {
+            Ok(ListTasksResponse::new(
                 tasks,
-                next_page_token: self.next_page_token.clone(),
-                page_size: total,
-                total_size: total,
-            })
+                self.next_page_token.clone(),
+                total,
+                total,
+            ))
         }
     }
 
@@ -2319,12 +2320,7 @@ mod tests {
         let response = handler
             .send_message(
                 &CallContext::default(),
-                SendMessageRequest {
-                    message: make_message(),
-                    configuration: None,
-                    metadata: None,
-                    tenant: None,
-                },
+                SendMessageRequest::new(make_message()),
             )
             .await
             .unwrap();
@@ -2405,12 +2401,7 @@ mod tests {
                 );
                 let mut message = make_message();
                 message.role = role.clone();
-                let req = SendMessageRequest {
-                    message,
-                    configuration: None,
-                    metadata: None,
-                    tenant: None,
-                };
+                let req = SendMessageRequest::new(message);
                 let error = if streaming {
                     match handler
                         .send_streaming_message(&CallContext::default(), req)
@@ -2436,16 +2427,7 @@ mod tests {
                 assert_eq!(executions.load(Ordering::SeqCst), 0);
                 let tasks = handler
                     .task_store
-                    .list(&ListTasksRequest {
-                        context_id: None,
-                        status: None,
-                        page_size: None,
-                        page_token: None,
-                        history_length: None,
-                        status_timestamp_after: None,
-                        include_artifacts: None,
-                        tenant: None,
-                    })
+                    .list(&ListTasksRequest::default())
                     .await
                     .unwrap();
                 assert!(tasks.tasks.is_empty());
@@ -2467,12 +2449,7 @@ mod tests {
             message.role = Role::Agent;
             message.task_id = Some("existing-task".into());
             message.context_id = Some("existing-context".into());
-            let request = SendMessageRequest {
-                message,
-                configuration: None,
-                metadata: None,
-                tenant: None,
-            };
+            let request = SendMessageRequest::new(message);
             let error = if streaming {
                 match handler
                     .send_streaming_message(&CallContext::default(), request)
@@ -2506,12 +2483,7 @@ mod tests {
                 CountingExecutor(executions.clone()),
                 InMemoryTaskStore::new(),
             );
-            let request = SendMessageRequest {
-                message: make_message(),
-                configuration: None,
-                metadata: None,
-                tenant: None,
-            };
+            let request = SendMessageRequest::new(make_message());
             let task = if streaming {
                 let mut stream = handler
                     .send_streaming_message(&CallContext::default(), request)
@@ -2547,11 +2519,7 @@ mod tests {
         let task = handler
             .cancel_task(
                 &CallContext::default(),
-                CancelTaskRequest {
-                    id: "pending-task".into(),
-                    metadata: None,
-                    tenant: None,
-                },
+                CancelTaskRequest::new("pending-task"),
             )
             .await
             .unwrap();
@@ -2563,12 +2531,7 @@ mod tests {
     async fn test_send_message_creates_task() {
         let handler = make_handler();
         let ctx = CallContext::default();
-        let req = SendMessageRequest {
-            message: make_message(),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(make_message());
         let result = handler.send_message(&ctx, req).await.unwrap();
         match result {
             SendMessageResponse::Task(task) => {
@@ -2583,12 +2546,7 @@ mod tests {
         use futures::StreamExt;
         let handler = make_handler();
         let ctx = CallContext::default();
-        let req = SendMessageRequest {
-            message: make_message(),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(make_message());
         let mut stream = handler.send_streaming_message(&ctx, req).await.unwrap();
         let event = stream.next().await.unwrap().unwrap();
         assert!(matches!(event, StreamResponse::Task(_)));
@@ -2603,12 +2561,7 @@ mod tests {
         use futures::StreamExt;
         let handler = make_handler();
         let ctx = CallContext::default();
-        let req = SendMessageRequest {
-            message: make_message(),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(make_message());
         let mut stream = handler.send_streaming_message(&ctx, req).await.unwrap();
         let event = stream.next().await.unwrap().unwrap();
         match event {
@@ -2779,15 +2732,7 @@ mod tests {
         seed_task(&handler, "t-disconnect", "c-disconnect").await;
 
         let mut stream = handler
-            .send_streaming_message(
-                &ctx,
-                SendMessageRequest {
-                    message,
-                    configuration: None,
-                    metadata: None,
-                    tenant: None,
-                },
-            )
+            .send_streaming_message(&ctx, SendMessageRequest::new(message))
             .await
             .unwrap();
 
@@ -2799,13 +2744,7 @@ mod tests {
         drop(stream);
 
         let mut resumed = handler
-            .subscribe_to_task(
-                &ctx,
-                SubscribeToTaskRequest {
-                    id: "t-disconnect".into(),
-                    tenant: None,
-                },
-            )
+            .subscribe_to_task(&ctx, SubscribeToTaskRequest::new("t-disconnect"))
             .await
             .unwrap();
 
@@ -2888,14 +2827,7 @@ mod tests {
             .to_owned();
 
         let task = handler
-            .get_task(
-                &CallContext::default(),
-                GetTaskRequest {
-                    id: task_id,
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&CallContext::default(), GetTaskRequest::new(task_id))
             .await
             .unwrap();
         assert_eq!(task.status.state, TaskState::Failed);
@@ -2931,19 +2863,7 @@ mod tests {
         assert_eq!(error.code, error_code::INVALID_AGENT_RESPONSE);
 
         let listed = handler
-            .list_tasks(
-                &CallContext::default(),
-                ListTasksRequest {
-                    context_id: None,
-                    status: None,
-                    page_size: None,
-                    page_token: None,
-                    history_length: None,
-                    status_timestamp_after: None,
-                    include_artifacts: None,
-                    tenant: None,
-                },
-            )
+            .list_tasks(&CallContext::default(), ListTasksRequest::default())
             .await
             .unwrap();
         assert_eq!(listed.tasks[0].status.state, TaskState::Failed);
@@ -2964,35 +2884,22 @@ mod tests {
             crate::HttpPushSender::new(None),
         );
         let mut request = send_request();
-        request.configuration = Some(SendMessageConfiguration {
-            accepted_output_modes: None,
-            // A loopback webhook is refused by the default URL validation.
-            task_push_notification_config: Some(TaskPushNotificationConfig {
-                url: "http://127.0.0.1:9/callback".into(),
-                ..push_config("")
-            }),
-            history_length: None,
-            return_immediately: None,
-        });
+        // A loopback webhook is refused by the default URL validation.
+        request.configuration = Some(
+            SendMessageConfiguration::default().with_task_push_notification_config(
+                TaskPushNotificationConfig {
+                    url: "http://127.0.0.1:9/callback".into(),
+                    ..push_config("")
+                },
+            ),
+        );
         handler
             .send_message(&CallContext::default(), request)
             .await
             .unwrap();
 
         let listed = handler
-            .list_tasks(
-                &CallContext::default(),
-                ListTasksRequest {
-                    context_id: None,
-                    status: None,
-                    page_size: None,
-                    page_token: None,
-                    history_length: None,
-                    status_timestamp_after: None,
-                    include_artifacts: None,
-                    tenant: None,
-                },
-            )
+            .list_tasks(&CallContext::default(), ListTasksRequest::default())
             .await
             .unwrap();
         assert_eq!(listed.tasks[0].status.state, TaskState::Working);
@@ -3020,30 +2927,14 @@ mod tests {
             InMemoryTaskStore::new(),
         );
         let mut request = send_request();
-        request.configuration = Some(SendMessageConfiguration {
-            accepted_output_modes: None,
-            task_push_notification_config: None,
-            history_length: None,
-            return_immediately: Some(true),
-        });
+        request.configuration =
+            Some(SendMessageConfiguration::default().with_return_immediately(true));
         handler
             .send_message(&CallContext::default(), request)
             .await
             .unwrap();
         let task_id = handler
-            .list_tasks(
-                &CallContext::default(),
-                ListTasksRequest {
-                    context_id: None,
-                    status: None,
-                    page_size: None,
-                    page_token: None,
-                    history_length: None,
-                    status_timestamp_after: None,
-                    include_artifacts: None,
-                    tenant: None,
-                },
-            )
+            .list_tasks(&CallContext::default(), ListTasksRequest::default())
             .await
             .unwrap()
             .tasks[0]
@@ -3052,25 +2943,14 @@ mod tests {
         let canceled = handler
             .cancel_task(
                 &CallContext::default(),
-                CancelTaskRequest {
-                    id: task_id.clone(),
-                    metadata: None,
-                    tenant: None,
-                },
+                CancelTaskRequest::new(task_id.clone()),
             )
             .await
             .unwrap();
         assert_eq!(canceled.status.state, TaskState::Canceled);
 
         let stored = handler
-            .get_task(
-                &CallContext::default(),
-                GetTaskRequest {
-                    id: task_id,
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&CallContext::default(), GetTaskRequest::new(task_id))
             .await
             .unwrap();
         assert_eq!(stored.status.state, TaskState::Canceled);
@@ -3098,49 +2978,32 @@ mod tests {
             InMemoryTaskStore::new(),
         );
         let ctx = CallContext::default();
-        let ask = SendMessageRequest {
-            message: Message::new(Role::User, vec![Part::text("ask")]),
-            ..send_request()
+        let ask = {
+            let mut request = send_request();
+            request.message = Message::new(Role::User, vec![Part::text("ask")]);
+            request
         };
         handler.send_message(&ctx, ask).await.unwrap();
         let task_id = handler
-            .list_tasks(
-                &ctx,
-                ListTasksRequest {
-                    context_id: None,
-                    status: None,
-                    page_size: None,
-                    page_token: None,
-                    history_length: None,
-                    status_timestamp_after: None,
-                    include_artifacts: None,
-                    tenant: None,
-                },
-            )
+            .list_tasks(&ctx, ListTasksRequest::default())
             .await
             .unwrap()
             .tasks[0]
             .id
             .clone();
-        let answer = SendMessageRequest {
-            message: {
+        let answer = {
+            let mut request = send_request();
+            request.message = {
                 let mut message = Message::new(Role::User, vec![Part::text("main.rs")]);
                 message.task_id = Some(task_id.clone());
                 message
-            },
-            ..send_request()
+            };
+            request
         };
         handler.send_message(&ctx, answer).await.unwrap();
 
         let task = handler
-            .get_task(
-                &ctx,
-                GetTaskRequest {
-                    id: task_id,
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&ctx, GetTaskRequest::new(task_id))
             .await
             .unwrap();
         let said: Vec<_> = task
@@ -3193,9 +3056,10 @@ mod tests {
     async fn answer_the_question(handler: &DefaultRequestHandler, streaming: bool) -> Vec<String> {
         async fn turn(handler: &DefaultRequestHandler, streaming: bool, message: Message) {
             let ctx = CallContext::default();
-            let request = SendMessageRequest {
-                message,
-                ..send_request()
+            let request = {
+                let mut request = send_request();
+                request.message = message;
+                request
             };
             if streaming {
                 let _: Vec<_> = handler
@@ -3217,19 +3081,7 @@ mod tests {
         )
         .await;
         let task_id = handler
-            .list_tasks(
-                &ctx,
-                ListTasksRequest {
-                    context_id: None,
-                    status: None,
-                    page_size: None,
-                    page_token: None,
-                    history_length: None,
-                    status_timestamp_after: None,
-                    include_artifacts: None,
-                    tenant: None,
-                },
-            )
+            .list_tasks(&ctx, ListTasksRequest::default())
             .await
             .unwrap()
             .tasks[0]
@@ -3242,14 +3094,7 @@ mod tests {
         };
         turn(handler, streaming, answer).await;
         let task = handler
-            .get_task(
-                &ctx,
-                GetTaskRequest {
-                    id: task_id,
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&ctx, GetTaskRequest::new(task_id))
             .await
             .unwrap();
         task.history
@@ -3292,14 +3137,11 @@ mod tests {
             }),
             InMemoryTaskStore::new(),
         );
-        let request = SendMessageRequest {
-            configuration: Some(SendMessageConfiguration {
-                accepted_output_modes: None,
-                task_push_notification_config: None,
-                history_length: Some(1),
-                return_immediately: None,
-            }),
-            ..send_request()
+        let request = {
+            let mut request = send_request();
+            request.configuration =
+                Some(SendMessageConfiguration::default().with_history_length(1));
+            request
         };
         let events: Vec<_> = handler
             .send_streaming_message(&CallContext::default(), request)
@@ -3381,14 +3223,7 @@ mod tests {
         .await
         .unwrap();
         let task = handler
-            .get_task(
-                &CallContext::default(),
-                GetTaskRequest {
-                    id: task_id,
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&CallContext::default(), GetTaskRequest::new(task_id))
             .await
             .unwrap();
         assert_eq!(task.status.state, TaskState::Failed);
@@ -3403,9 +3238,10 @@ mod tests {
 
     /// A task the executor leaves awaiting input on "ask".
     async fn ask_for_input(handler: &DefaultRequestHandler) -> Task {
-        let ask = SendMessageRequest {
-            message: Message::new(Role::User, vec![Part::text("ask")]),
-            ..send_request()
+        let ask = {
+            let mut request = send_request();
+            request.message = Message::new(Role::User, vec![Part::text("ask")]);
+            request
         };
         let response = handler.send_message(&CallContext::default(), ask).await;
         let Ok(SendMessageResponse::Task(task)) = response else {
@@ -3417,14 +3253,13 @@ mod tests {
 
     /// A message that continues the task.
     fn follow_up(task_id: &str) -> SendMessageRequest {
-        SendMessageRequest {
-            message: {
-                let mut message = Message::new(Role::User, vec![Part::text("go")]);
-                message.task_id = Some(task_id.into());
-                message
-            },
-            ..send_request()
-        }
+        let mut request = send_request();
+        request.message = {
+            let mut message = Message::new(Role::User, vec![Part::text("go")]);
+            message.task_id = Some(task_id.into());
+            message
+        };
+        request
     }
 
     /// An event after an answering Message is classified at the execution
@@ -3532,11 +3367,7 @@ mod tests {
         task_id: &str,
     ) -> tokio::task::JoinHandle<Result<Task, A2AError>> {
         let handler = Arc::clone(handler);
-        let request = CancelTaskRequest {
-            id: task_id.into(),
-            metadata: None,
-            tenant: None,
-        };
+        let request = CancelTaskRequest::new(task_id);
         tokio::spawn(async move { handler.cancel_task(&CallContext::default(), request).await })
     }
 
@@ -3588,10 +3419,7 @@ mod tests {
         let subscription = handler
             .subscribe_to_task(
                 &CallContext::default(),
-                SubscribeToTaskRequest {
-                    id: task_id.clone(),
-                    tenant: None,
-                },
+                SubscribeToTaskRequest::new(task_id.clone()),
             )
             .await
             .unwrap();
@@ -3620,13 +3448,7 @@ mod tests {
         let ctx = CallContext::default();
         let task = ask_for_input(&handler).await;
         let subscription = handler
-            .subscribe_to_task(
-                &ctx,
-                SubscribeToTaskRequest {
-                    id: task.id.clone(),
-                    tenant: None,
-                },
-            )
+            .subscribe_to_task(&ctx, SubscribeToTaskRequest::new(task.id.clone()))
             .await
             .unwrap();
 
@@ -3686,14 +3508,7 @@ mod tests {
 
     async fn stored_task(handler: &DefaultRequestHandler, id: &str) -> Task {
         handler
-            .get_task(
-                &CallContext::default(),
-                GetTaskRequest {
-                    id: id.into(),
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&CallContext::default(), GetTaskRequest::new(id))
             .await
             .unwrap()
     }
@@ -3762,14 +3577,11 @@ mod tests {
     /// like any other Task of the stream.
     #[tokio::test]
     async fn test_inserted_task_respects_history_length() {
-        let request = SendMessageRequest {
-            configuration: Some(SendMessageConfiguration {
-                accepted_output_modes: None,
-                task_push_notification_config: None,
-                history_length: Some(0),
-                return_immediately: None,
-            }),
-            ..send_request()
+        let request = {
+            let mut request = send_request();
+            request.configuration =
+                Some(SendMessageConfiguration::default().with_history_length(0));
+            request
         };
         let events = streamed(&status_first_handler(), request).await;
         assert!(
@@ -3900,13 +3712,14 @@ mod tests {
         let asked = item!(&first[1], StatusUpdate);
         assert_eq!(asked.status.state, TaskState::InputRequired);
 
-        let answer = SendMessageRequest {
-            message: {
+        let answer = {
+            let mut request = send_request();
+            request.message = {
                 let mut message = Message::new(Role::User, vec![Part::text("done")]);
                 message.task_id = Some(task.id.clone());
                 message
-            },
-            ..send_request()
+            };
+            request
         };
         let second = streamed(&handler, answer).await;
         assert!(
@@ -4019,11 +3832,7 @@ mod tests {
     async fn test_get_task_not_found() {
         let handler = make_handler();
         let ctx = CallContext::default();
-        let req = GetTaskRequest {
-            id: "nonexistent".into(),
-            history_length: None,
-            tenant: None,
-        };
+        let req = GetTaskRequest::new("nonexistent");
         let result = handler.get_task(&ctx, req).await;
         assert!(result.is_err());
     }
@@ -4034,12 +3843,7 @@ mod tests {
         let mut msg = make_message();
         msg.task_id = task_id.map(Into::into);
         msg.context_id = context_id.map(Into::into);
-        SendMessageRequest {
-            message: msg,
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        }
+        SendMessageRequest::new(msg)
     }
 
     #[tokio::test]
@@ -4171,20 +3975,12 @@ mod tests {
         let mut turn1 = make_message();
         turn1.parts = vec![Part::text("turn one")];
         let resp1 = handler
-            .send_message(
-                &CallContext::default(),
-                SendMessageRequest {
-                    message: turn1,
-                    configuration: None,
-                    metadata: None,
-                    tenant: None,
-                },
-            )
+            .send_message(&CallContext::default(), SendMessageRequest::new(turn1))
             .await
             .unwrap();
         let task_id = match resp1 {
             SendMessageResponse::Task(t) => t.id,
-            SendMessageResponse::Message(_) => panic!("expected a task"),
+            _ => panic!("expected a task"),
         };
 
         for text in ["turn two", "done"] {
@@ -4192,15 +3988,7 @@ mod tests {
             turn.task_id = Some(task_id.clone());
             turn.parts = vec![Part::text(text)];
             handler
-                .send_message(
-                    &CallContext::default(),
-                    SendMessageRequest {
-                        message: turn,
-                        configuration: None,
-                        metadata: None,
-                        tenant: None,
-                    },
-                )
+                .send_message(&CallContext::default(), SendMessageRequest::new(turn))
                 .await
                 .unwrap();
         }
@@ -4227,23 +4015,14 @@ mod tests {
         let resp = handler
             .send_message(
                 &CallContext::default(),
-                SendMessageRequest {
-                    message,
-                    configuration: Some(SendMessageConfiguration {
-                        accepted_output_modes: None,
-                        task_push_notification_config: None,
-                        history_length: Some(0),
-                        return_immediately: None,
-                    }),
-                    metadata: None,
-                    tenant: None,
-                },
+                SendMessageRequest::new(message)
+                    .with_configuration(SendMessageConfiguration::default().with_history_length(0)),
             )
             .await
             .unwrap();
         let task = match resp {
             SendMessageResponse::Task(t) => t,
-            SendMessageResponse::Message(_) => panic!("expected a task"),
+            _ => panic!("expected a task"),
         };
         assert!(
             task.history.is_none_or(|h| h.is_empty()),
@@ -4278,16 +4057,7 @@ mod tests {
         let _ = resp;
         let listed = handler
             .task_store
-            .list(&ListTasksRequest {
-                context_id: Some("c-new".into()),
-                status: None,
-                page_size: None,
-                page_token: None,
-                history_length: None,
-                include_artifacts: None,
-                status_timestamp_after: None,
-                tenant: None,
-            })
+            .list(&ListTasksRequest::default().with_context_id("c-new"))
             .await
             .unwrap();
         assert_eq!(listed.tasks.len(), 1);
@@ -4302,22 +4072,10 @@ mod tests {
         msg.task_id = Some("t1".into());
         msg.context_id = Some("c1".into());
         seed_task(&handler, "t1", "c1").await;
-        let req = SendMessageRequest {
-            message: msg,
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(msg);
         handler.send_message(&ctx, req).await.unwrap();
         let task = handler
-            .get_task(
-                &ctx,
-                GetTaskRequest {
-                    id: "t1".into(),
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&ctx, GetTaskRequest::new("t1"))
             .await
             .unwrap();
         assert_eq!(task.id, "t1");
@@ -4327,16 +4085,7 @@ mod tests {
     async fn test_list_tasks() {
         let handler = make_handler();
         let ctx = CallContext::default();
-        let req = ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size: None,
-            page_token: None,
-            history_length: None,
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        };
+        let req = ListTasksRequest::default();
         let resp = handler.list_tasks(&ctx, req).await.unwrap();
         assert!(resp.tasks.is_empty());
     }
@@ -4362,19 +4111,11 @@ mod tests {
             [(None, false), (Some(false), false), (Some(true), true)]
         {
             let resp = handler
-                .list_tasks(
-                    &ctx,
-                    ListTasksRequest {
-                        context_id: None,
-                        status: None,
-                        page_size: None,
-                        page_token: None,
-                        history_length: None,
-                        status_timestamp_after: None,
-                        include_artifacts,
-                        tenant: None,
-                    },
-                )
+                .list_tasks(&ctx, {
+                    let mut request = ListTasksRequest::default();
+                    request.include_artifacts = include_artifacts;
+                    request
+                })
                 .await
                 .unwrap();
             assert_eq!(
@@ -4389,11 +4130,7 @@ mod tests {
     async fn test_cancel_task_not_found() {
         let handler = make_handler();
         let ctx = CallContext::default();
-        let req = CancelTaskRequest {
-            id: "nonexistent".into(),
-            metadata: None,
-            tenant: None,
-        };
+        let req = CancelTaskRequest::new("nonexistent");
         let result = handler.cancel_task(&ctx, req).await;
         assert!(result.is_err());
     }
@@ -4405,11 +4142,7 @@ mod tests {
         // First create a task via the store directly
         let task = Task::new("t2", "c2", TaskStatus::new(TaskState::Working));
         handler.task_store.create(task).await.unwrap();
-        let req = CancelTaskRequest {
-            id: "t2".into(),
-            metadata: None,
-            tenant: None,
-        };
+        let req = CancelTaskRequest::new("t2");
         let result = handler.cancel_task(&ctx, req).await.unwrap();
         assert_eq!(result.status.state, TaskState::Canceled);
     }
@@ -4426,11 +4159,7 @@ mod tests {
         for handler in handlers {
             let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Working));
             handler.task_store.create(task).await.unwrap();
-            let req = CancelTaskRequest {
-                id: "t1".into(),
-                metadata: None,
-                tenant: None,
-            };
+            let req = CancelTaskRequest::new("t1");
             let task = handler
                 .cancel_task(&CallContext::default(), req)
                 .await
@@ -4450,11 +4179,7 @@ mod tests {
         let mut results = Vec::new();
         for handler in handlers {
             let ctx = ctx.clone();
-            let req = CancelTaskRequest {
-                id: "t-race".into(),
-                metadata: None,
-                tenant: None,
-            };
+            let req = CancelTaskRequest::new("t-race");
             results.push(tokio::spawn(
                 async move { handler.cancel_task(&ctx, req).await },
             ));
@@ -4471,11 +4196,7 @@ mod tests {
         let ctx = CallContext::default();
         let task = Task::new("t3", "c3", TaskStatus::new(TaskState::Completed));
         handler.task_store.create(task).await.unwrap();
-        let req = CancelTaskRequest {
-            id: "t3".into(),
-            metadata: None,
-            tenant: None,
-        };
+        let req = CancelTaskRequest::new("t3");
         let result = handler.cancel_task(&ctx, req).await;
         match result {
             Ok(_) => panic!("expected cancel of COMPLETED to fail"),
@@ -4493,11 +4214,7 @@ mod tests {
             TaskStatus::new(TaskState::Canceled),
         );
         handler.task_store.create(task).await.unwrap();
-        let req = CancelTaskRequest {
-            id: "t-canceled".into(),
-            metadata: None,
-            tenant: None,
-        };
+        let req = CancelTaskRequest::new("t-canceled");
         let result = handler.cancel_task(&ctx, req).await.unwrap();
         assert_eq!(result.status.state, TaskState::Canceled);
     }
@@ -4515,16 +4232,7 @@ mod tests {
                 .create(Task::new(id, format!("c-{id}"), TaskStatus::new(state)))
                 .await
                 .unwrap();
-            let result = handler
-                .cancel_task(
-                    &ctx,
-                    CancelTaskRequest {
-                        id: id.into(),
-                        metadata: None,
-                        tenant: None,
-                    },
-                )
-                .await;
+            let result = handler.cancel_task(&ctx, CancelTaskRequest::new(id)).await;
             match result {
                 Ok(_) => panic!("expected cancel of {id} to fail"),
                 Err(error) => assert_eq!(error.code, error_code::TASK_NOT_CANCELABLE),
@@ -4551,41 +4259,20 @@ mod tests {
             .unwrap();
 
         let full = handler
-            .get_task(
-                &ctx,
-                GetTaskRequest {
-                    id: "hist".into(),
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&ctx, GetTaskRequest::new("hist"))
             .await
             .unwrap();
         assert_eq!(full.history.as_ref().unwrap().len(), 3);
 
         let last = handler
-            .get_task(
-                &ctx,
-                GetTaskRequest {
-                    id: "hist".into(),
-                    history_length: Some(1),
-                    tenant: None,
-                },
-            )
+            .get_task(&ctx, GetTaskRequest::new("hist").with_history_length(1))
             .await
             .unwrap();
         assert_eq!(last.history.as_ref().unwrap().len(), 1);
 
         for hl in [0, -1] {
             let empty = handler
-                .get_task(
-                    &ctx,
-                    GetTaskRequest {
-                        id: "hist".into(),
-                        history_length: Some(hl),
-                        tenant: None,
-                    },
-                )
+                .get_task(&ctx, GetTaskRequest::new("hist").with_history_length(hl))
                 .await
                 .unwrap();
             assert!(
@@ -4611,71 +4298,31 @@ mod tests {
 
         assert!(
             handler
-                .send_message(
-                    &ctx,
-                    SendMessageRequest {
-                        message: make_message(),
-                        configuration: None,
-                        metadata: None,
-                        tenant: None,
-                    },
-                )
+                .send_message(&ctx, SendMessageRequest::new(make_message()),)
                 .await
                 .is_err()
         );
         assert!(
             handler
-                .get_task(
-                    &ctx,
-                    GetTaskRequest {
-                        id: "t".into(),
-                        history_length: None,
-                        tenant: None,
-                    },
-                )
+                .get_task(&ctx, GetTaskRequest::new("t"),)
                 .await
                 .is_err()
         );
         assert!(
             handler
-                .list_tasks(
-                    &ctx,
-                    ListTasksRequest {
-                        context_id: None,
-                        status: None,
-                        page_size: None,
-                        page_token: None,
-                        history_length: None,
-                        status_timestamp_after: None,
-                        include_artifacts: None,
-                        tenant: None,
-                    },
-                )
+                .list_tasks(&ctx, ListTasksRequest::default(),)
                 .await
                 .is_err()
         );
         assert!(
             handler
-                .cancel_task(
-                    &ctx,
-                    CancelTaskRequest {
-                        id: "t".into(),
-                        metadata: None,
-                        tenant: None,
-                    },
-                )
+                .cancel_task(&ctx, CancelTaskRequest::new("t"),)
                 .await
                 .is_err()
         );
         assert!(
             handler
-                .subscribe_to_task(
-                    &ctx,
-                    SubscribeToTaskRequest {
-                        id: "t".into(),
-                        tenant: None,
-                    },
-                )
+                .subscribe_to_task(&ctx, SubscribeToTaskRequest::new("t"),)
                 .await
                 .is_err()
         );
@@ -4737,7 +4384,7 @@ mod tests {
         );
         assert!(
             handler
-                .get_extended_agent_card(&ctx, GetExtendedAgentCardRequest { tenant: None })
+                .get_extended_agent_card(&ctx, GetExtendedAgentCardRequest::default())
                 .await
                 .is_err()
         );
@@ -4747,10 +4394,7 @@ mod tests {
     async fn test_subscribe_to_an_unknown_task_is_not_found() {
         let handler = make_handler();
         let ctx = CallContext::default();
-        let req = SubscribeToTaskRequest {
-            id: "t1".into(),
-            tenant: None,
-        };
+        let req = SubscribeToTaskRequest::new("t1");
         let result = handler.subscribe_to_task(&ctx, req).await;
         match result {
             Ok(_) => panic!("expected subscribe_to_task to fail"),
@@ -4774,10 +4418,7 @@ mod tests {
         let result = handler
             .subscribe_to_task(
                 &CallContext::default(),
-                SubscribeToTaskRequest {
-                    id: "t-done".into(),
-                    tenant: None,
-                },
+                SubscribeToTaskRequest::new("t-done"),
             )
             .await;
         match result {
@@ -4793,26 +4434,13 @@ mod tests {
         let ctx = CallContext::default();
         let task = task_awaiting_input(&handler).await;
         let stored = handler
-            .get_task(
-                &ctx,
-                GetTaskRequest {
-                    id: task.id.clone(),
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&ctx, GetTaskRequest::new(task.id.clone()))
             .await
             .unwrap();
         assert_eq!(stored.status.state, TaskState::InputRequired);
 
         let mut subscription = handler
-            .subscribe_to_task(
-                &ctx,
-                SubscribeToTaskRequest {
-                    id: task.id.clone(),
-                    tenant: None,
-                },
-            )
+            .subscribe_to_task(&ctx, SubscribeToTaskRequest::new(task.id.clone()))
             .await
             .unwrap();
         match subscription.next().await.unwrap().unwrap() {
@@ -4827,25 +4455,12 @@ mod tests {
         let ctx = CallContext::default();
         let task = task_awaiting_input(&handler).await;
         let subscription = handler
-            .subscribe_to_task(
-                &ctx,
-                SubscribeToTaskRequest {
-                    id: task.id.clone(),
-                    tenant: None,
-                },
-            )
+            .subscribe_to_task(&ctx, SubscribeToTaskRequest::new(task.id.clone()))
             .await
             .unwrap();
 
         let canceled = handler
-            .cancel_task(
-                &ctx,
-                CancelTaskRequest {
-                    id: task.id.clone(),
-                    metadata: None,
-                    tenant: None,
-                },
-            )
+            .cancel_task(&ctx, CancelTaskRequest::new(task.id.clone()))
             .await
             .unwrap();
         assert_eq!(canceled.status.state, TaskState::Canceled);
@@ -4881,25 +4496,12 @@ mod tests {
             let ctx = CallContext::default();
             let task = task_awaiting_input(&handler).await;
             let subscription = handler
-                .subscribe_to_task(
-                    &ctx,
-                    SubscribeToTaskRequest {
-                        id: task.id.clone(),
-                        tenant: None,
-                    },
-                )
+                .subscribe_to_task(&ctx, SubscribeToTaskRequest::new(task.id.clone()))
                 .await
                 .unwrap();
 
             let error = handler
-                .cancel_task(
-                    &ctx,
-                    CancelTaskRequest {
-                        id: task.id.clone(),
-                        metadata: None,
-                        tenant: None,
-                    },
-                )
+                .cancel_task(&ctx, CancelTaskRequest::new(task.id.clone()))
                 .await
                 .unwrap_err();
             assert_eq!(error.code, code);
@@ -4982,27 +4584,14 @@ mod tests {
         for _ in 0..2 {
             subscriptions.push(
                 handler
-                    .subscribe_to_task(
-                        &ctx,
-                        SubscribeToTaskRequest {
-                            id: task.id.clone(),
-                            tenant: None,
-                        },
-                    )
+                    .subscribe_to_task(&ctx, SubscribeToTaskRequest::new(task.id.clone()))
                     .await
                     .unwrap(),
             );
         }
 
         let canceled = handler
-            .cancel_task(
-                &ctx,
-                CancelTaskRequest {
-                    id: task.id.clone(),
-                    metadata: None,
-                    tenant: None,
-                },
-            )
+            .cancel_task(&ctx, CancelTaskRequest::new(task.id.clone()))
             .await
             .unwrap();
         assert_eq!(canceled.status.state, TaskState::Canceled);
@@ -5088,19 +4677,7 @@ mod tests {
         };
         store.create(task_with_history("a", "c", 0)).await.unwrap();
         store.create(task_with_history("b", "c", 0)).await.unwrap();
-        let listed = store
-            .list(&ListTasksRequest {
-                context_id: None,
-                status: None,
-                page_size: None,
-                page_token: None,
-                history_length: None,
-                status_timestamp_after: None,
-                include_artifacts: None,
-                tenant: None,
-            })
-            .await
-            .unwrap();
+        let listed = store.list(&ListTasksRequest::default()).await.unwrap();
         let mut ids: Vec<&str> = listed.tasks.iter().map(|t| t.id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["a", "b"]);
@@ -5131,10 +4708,7 @@ mod tests {
                 let id = task.id.clone();
                 async move {
                     handler
-                        .subscribe_to_task(
-                            &CallContext::default(),
-                            SubscribeToTaskRequest { id, tenant: None },
-                        )
+                        .subscribe_to_task(&CallContext::default(), SubscribeToTaskRequest::new(id))
                         .await
                 }
             });
@@ -5146,11 +4720,7 @@ mod tests {
             let canceled = handler
                 .cancel_task(
                     &CallContext::default(),
-                    CancelTaskRequest {
-                        id: task.id.clone(),
-                        metadata: None,
-                        tenant: None,
-                    },
+                    CancelTaskRequest::new(task.id.clone()),
                 )
                 .await
                 .unwrap();
@@ -5247,10 +4817,7 @@ mod tests {
         let subscription = handler
             .subscribe_to_task(
                 &CallContext::default(),
-                SubscribeToTaskRequest {
-                    id: task.id.clone(),
-                    tenant: None,
-                },
+                SubscribeToTaskRequest::new(task.id.clone()),
             )
             .await
             .unwrap();
@@ -5264,15 +4831,7 @@ mod tests {
                 let mut message = make_message();
                 message.task_id = Some(id);
                 handler
-                    .send_message(
-                        &CallContext::default(),
-                        SendMessageRequest {
-                            message,
-                            configuration: None,
-                            metadata: None,
-                            tenant: None,
-                        },
-                    )
+                    .send_message(&CallContext::default(), SendMessageRequest::new(message))
                     .await
             }
         });
@@ -5286,14 +4845,7 @@ mod tests {
             let id = task.id.clone();
             async move {
                 handler
-                    .cancel_task(
-                        &CallContext::default(),
-                        CancelTaskRequest {
-                            id,
-                            metadata: None,
-                            tenant: None,
-                        },
-                    )
+                    .cancel_task(&CallContext::default(), CancelTaskRequest::new(id))
                     .await
             }
         });
@@ -5332,11 +4884,7 @@ mod tests {
         let stored = handler
             .get_task(
                 &CallContext::default(),
-                GetTaskRequest {
-                    id: task.id.clone(),
-                    history_length: None,
-                    tenant: None,
-                },
+                GetTaskRequest::new(task.id.clone()),
             )
             .await
             .unwrap();
@@ -5528,21 +5076,14 @@ mod tests {
         handler
             .subscribe_to_task(
                 &CallContext::default(),
-                SubscribeToTaskRequest {
-                    id: task_id.into(),
-                    tenant: None,
-                },
+                SubscribeToTaskRequest::new(task_id),
             )
             .await
             .unwrap()
     }
 
     fn cancel_request(task_id: &str) -> CancelTaskRequest {
-        CancelTaskRequest {
-            id: task_id.into(),
-            metadata: None,
-            tenant: None,
-        }
+        CancelTaskRequest::new(task_id)
     }
 
     async fn collect_ended(
@@ -5750,10 +5291,7 @@ mod tests {
         let handler = make_input_required_handler();
         let ctx = CallContext::default();
         let task = task_awaiting_input(&handler).await;
-        let subscribe = || SubscribeToTaskRequest {
-            id: task.id.clone(),
-            tenant: None,
-        };
+        let subscribe = || SubscribeToTaskRequest::new(task.id.clone());
         let first = handler.subscribe_to_task(&ctx, subscribe()).await.unwrap();
         let second = handler.subscribe_to_task(&ctx, subscribe()).await.unwrap();
 
@@ -5762,15 +5300,7 @@ mod tests {
         let mut follow_up = make_message();
         follow_up.task_id = Some(task.id.clone());
         let response = handler
-            .send_message(
-                &ctx,
-                SendMessageRequest {
-                    message: follow_up,
-                    configuration: None,
-                    metadata: None,
-                    tenant: None,
-                },
-            )
+            .send_message(&ctx, SendMessageRequest::new(follow_up))
             .await
             .unwrap();
         assert!(matches!(
@@ -5805,13 +5335,7 @@ mod tests {
         let ctx = CallContext::default();
         let task = task_awaiting_input(&handler).await;
         let subscription = handler
-            .subscribe_to_task(
-                &ctx,
-                SubscribeToTaskRequest {
-                    id: task.id.clone(),
-                    tenant: None,
-                },
-            )
+            .subscribe_to_task(&ctx, SubscribeToTaskRequest::new(task.id.clone()))
             .await
             .unwrap();
         assert_eq!(handler.execution_manager.waiting().len(), 1);
@@ -5833,17 +5357,9 @@ mod tests {
         let response = handler
             .send_message(
                 &ctx,
-                SendMessageRequest {
-                    message,
-                    configuration: Some(SendMessageConfiguration {
-                        accepted_output_modes: None,
-                        task_push_notification_config: None,
-                        history_length: None,
-                        return_immediately: Some(true),
-                    }),
-                    metadata: None,
-                    tenant: None,
-                },
+                SendMessageRequest::new(message).with_configuration(
+                    SendMessageConfiguration::default().with_return_immediately(true),
+                ),
             )
             .await
             .unwrap();
@@ -5856,13 +5372,7 @@ mod tests {
         }
 
         let mut subscription = handler
-            .subscribe_to_task(
-                &ctx,
-                SubscribeToTaskRequest {
-                    id: "t-resume".into(),
-                    tenant: None,
-                },
-            )
+            .subscribe_to_task(&ctx, SubscribeToTaskRequest::new("t-resume"))
             .await
             .unwrap();
 
@@ -5883,13 +5393,7 @@ mod tests {
         assert!(subscription.next().await.is_none());
 
         let result = handler
-            .subscribe_to_task(
-                &ctx,
-                SubscribeToTaskRequest {
-                    id: "t-resume".into(),
-                    tenant: None,
-                },
-            )
+            .subscribe_to_task(&ctx, SubscribeToTaskRequest::new("t-resume"))
             .await;
         match result {
             Ok(_) => panic!("expected subscribe_to_task to fail after completion"),
@@ -5978,16 +5482,7 @@ mod tests {
         let resp = handler
             .list_tasks(
                 &CallContext::default(),
-                ListTasksRequest {
-                    context_id: None,
-                    status: None,
-                    page_size: Some(1_000_000),
-                    page_token: None,
-                    history_length: None,
-                    include_artifacts: None,
-                    status_timestamp_after: None,
-                    tenant: None,
-                },
+                ListTasksRequest::default().with_page_size(1_000_000),
             )
             .await
             .unwrap();
@@ -6079,16 +5574,7 @@ mod tests {
         let resp = handler
             .list_tasks(
                 &CallContext::default(),
-                ListTasksRequest {
-                    context_id: None,
-                    status: None,
-                    page_size: Some(1_000_000),
-                    page_token: None,
-                    history_length: None,
-                    include_artifacts: None,
-                    status_timestamp_after: None,
-                    tenant: None,
-                },
+                ListTasksRequest::default().with_page_size(1_000_000),
             )
             .await
             .unwrap();
@@ -6114,19 +5600,7 @@ mod tests {
         );
 
         let resp = handler
-            .list_tasks(
-                &CallContext::default(),
-                ListTasksRequest {
-                    context_id: None,
-                    status: None,
-                    page_size: None,
-                    page_token: None,
-                    history_length: None,
-                    include_artifacts: None,
-                    status_timestamp_after: None,
-                    tenant: None,
-                },
-            )
+            .list_tasks(&CallContext::default(), ListTasksRequest::default())
             .await
             .unwrap();
 
@@ -6146,16 +5620,7 @@ mod tests {
         let resp = handler
             .list_tasks(
                 &CallContext::default(),
-                ListTasksRequest {
-                    context_id: None,
-                    status: None,
-                    page_size: Some(7),
-                    page_token: None,
-                    history_length: None,
-                    include_artifacts: None,
-                    status_timestamp_after: None,
-                    tenant: None,
-                },
+                ListTasksRequest::default().with_page_size(7),
             )
             .await
             .unwrap();
@@ -6358,11 +5823,9 @@ mod tests {
         let response = handler
             .send_message(
                 &ctx,
-                SendMessageRequest {
-                    message,
-                    configuration: Some(SendMessageConfiguration {
-                        accepted_output_modes: None,
-                        task_push_notification_config: Some(TaskPushNotificationConfig {
+                SendMessageRequest::new(message).with_configuration(
+                    SendMessageConfiguration::default().with_task_push_notification_config(
+                        TaskPushNotificationConfig {
                             task_id: String::new(),
                             url: url.clone(),
                             id: Some("cfg-request".into()),
@@ -6372,13 +5835,9 @@ mod tests {
                                 credentials: Some("secret-token".into()),
                             }),
                             tenant: None,
-                        }),
-                        history_length: None,
-                        return_immediately: None,
-                    }),
-                    metadata: None,
-                    tenant: None,
-                },
+                        },
+                    ),
+                ),
             )
             .await
             .unwrap();
@@ -6454,15 +5913,7 @@ mod tests {
         message.context_id = Some("c-push-stored".into());
         seed_task(&handler, "t-push-stored", "c-push-stored").await;
         let response = handler
-            .send_message(
-                &ctx,
-                SendMessageRequest {
-                    message,
-                    configuration: None,
-                    metadata: None,
-                    tenant: None,
-                },
-            )
+            .send_message(&ctx, SendMessageRequest::new(message))
             .await
             .unwrap();
 
@@ -6535,14 +5986,7 @@ mod tests {
         );
 
         let error = handler
-            .get_task(
-                &ctx,
-                GetTaskRequest {
-                    id: "t1".into(),
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&ctx, GetTaskRequest::new("t1"))
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::EXTENSION_SUPPORT_REQUIRED);
@@ -6597,15 +6041,14 @@ mod tests {
             ]
         }));
         let mut request = send_request();
-        request.configuration = Some(SendMessageConfiguration {
-            accepted_output_modes: None,
-            task_push_notification_config: Some(TaskPushNotificationConfig {
-                url: url.clone(),
-                ..push_config("")
-            }),
-            history_length: None,
-            return_immediately: None,
-        });
+        request.configuration = Some(
+            SendMessageConfiguration::default().with_task_push_notification_config(
+                TaskPushNotificationConfig {
+                    url: url.clone(),
+                    ..push_config("")
+                },
+            ),
+        );
         handler
             .send_message(&CallContext::default(), request)
             .await
@@ -6725,14 +6168,7 @@ mod tests {
         // The push store fails the cancel's listing; the cancel stands.
         assert!(
             handler
-                .cancel_task(
-                    &ctx,
-                    CancelTaskRequest {
-                        id: "t-push-race".into(),
-                        metadata: None,
-                        tenant: None,
-                    }
-                )
+                .cancel_task(&ctx, CancelTaskRequest::new("t-push-race"))
                 .await
                 .is_ok()
         );
@@ -6837,14 +6273,7 @@ mod tests {
             .unwrap();
 
         handler
-            .cancel_task(
-                &ctx,
-                CancelTaskRequest {
-                    id: "t-cancel-push-error".into(),
-                    metadata: None,
-                    tenant: None,
-                },
-            )
+            .cancel_task(&ctx, CancelTaskRequest::new("t-cancel-push-error"))
             .await
             .unwrap();
 
@@ -6942,14 +6371,7 @@ mod tests {
 
         assert!(
             handler
-                .cancel_task(
-                    &ctx,
-                    CancelTaskRequest {
-                        id: task_id.clone(),
-                        metadata: None,
-                        tenant: None,
-                    }
-                )
+                .cancel_task(&ctx, CancelTaskRequest::new(task_id.clone()))
                 .await
                 .is_ok()
         );
@@ -7023,14 +6445,7 @@ mod tests {
             .expect("working status has a task ID")
             .to_owned();
         let canceled = handler
-            .cancel_task(
-                &ctx,
-                CancelTaskRequest {
-                    id: task_id.clone(),
-                    metadata: None,
-                    tenant: None,
-                },
-            )
+            .cancel_task(&ctx, CancelTaskRequest::new(task_id.clone()))
             .await
             .unwrap();
         assert_eq!(canceled.status.state, TaskState::Canceled);
@@ -7178,11 +6593,7 @@ mod tests {
         let error = handler
             .cancel_task(
                 &CallContext::default(),
-                CancelTaskRequest {
-                    id: "t-apply-error".into(),
-                    metadata: None,
-                    tenant: None,
-                },
+                CancelTaskRequest::new("t-apply-error"),
             )
             .await
             .unwrap_err();
@@ -7254,11 +6665,7 @@ mod tests {
         let error = handler
             .cancel_task(
                 &CallContext::default(),
-                CancelTaskRequest {
-                    id: "t-store-error".into(),
-                    metadata: None,
-                    tenant: None,
-                },
+                CancelTaskRequest::new("t-store-error"),
             )
             .await
             .unwrap_err();
@@ -7311,11 +6718,7 @@ mod tests {
                 handler
                     .cancel_task(
                         &CallContext::default(),
-                        CancelTaskRequest {
-                            id: "t-aborted-cancel".into(),
-                            metadata: None,
-                            tenant: None,
-                        },
+                        CancelTaskRequest::new("t-aborted-cancel"),
                     )
                     .await
             }
@@ -7371,11 +6774,7 @@ mod tests {
                 handler
                     .cancel_task(
                         &CallContext::default(),
-                        CancelTaskRequest {
-                            id: "t-blocked-registry".into(),
-                            metadata: None,
-                            tenant: None,
-                        },
+                        CancelTaskRequest::new("t-blocked-registry"),
                     )
                     .await
             }
@@ -7502,14 +6901,7 @@ mod tests {
                 .unwrap();
 
             let task = handler
-                .cancel_task(
-                    &ctx,
-                    CancelTaskRequest {
-                        id: "t-cancel-push".into(),
-                        metadata: None,
-                        tenant: None,
-                    },
-                )
+                .cancel_task(&ctx, CancelTaskRequest::new("t-cancel-push"))
                 .await
                 .unwrap();
             assert_eq!(task.status.state, TaskState::Canceled);
@@ -7558,14 +6950,7 @@ mod tests {
             .unwrap();
 
         handler
-            .cancel_task(
-                &ctx,
-                CancelTaskRequest {
-                    id: "t-cancel-error".into(),
-                    metadata: None,
-                    tenant: None,
-                },
-            )
+            .cancel_task(&ctx, CancelTaskRequest::new("t-cancel-error"))
             .await
             .unwrap_err();
 
@@ -7588,7 +6973,7 @@ mod tests {
         let handler = make_handler();
         let ctx = CallContext::default();
         let result = handler
-            .get_extended_agent_card(&ctx, GetExtendedAgentCardRequest { tenant: None })
+            .get_extended_agent_card(&ctx, GetExtendedAgentCardRequest::default())
             .await;
         assert!(result.is_err());
     }
@@ -7617,12 +7002,7 @@ mod tests {
     }
 
     fn send_request() -> SendMessageRequest {
-        SendMessageRequest {
-            message: Message::new(Role::User, vec![Part::text("hi")]),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        }
+        SendMessageRequest::new(Message::new(Role::User, vec![Part::text("hi")]))
     }
 
     fn push_config(task_id: &str) -> TaskPushNotificationConfig {
@@ -7649,13 +7029,7 @@ mod tests {
         }
 
         match handler
-            .subscribe_to_task(
-                &ctx,
-                SubscribeToTaskRequest {
-                    id: "t1".into(),
-                    tenant: None,
-                },
-            )
+            .subscribe_to_task(&ctx, SubscribeToTaskRequest::new("t1"))
             .await
         {
             Err(error) => assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION),
@@ -7820,14 +7194,7 @@ mod tests {
 
         for (task_id, expected) in [("t-first", "a-1"), ("t-second", "a-2")] {
             let task = handler
-                .get_task(
-                    &ctx,
-                    GetTaskRequest {
-                        id: task_id.into(),
-                        history_length: None,
-                        tenant: None,
-                    },
-                )
+                .get_task(&ctx, GetTaskRequest::new(task_id))
                 .await
                 .unwrap();
             let ids: Vec<&str> = task
@@ -7851,7 +7218,7 @@ mod tests {
     }
 
     fn extended_request() -> GetExtendedAgentCardRequest {
-        GetExtendedAgentCardRequest { tenant: None }
+        GetExtendedAgentCardRequest::default()
     }
 
     #[tokio::test]
@@ -7967,15 +7334,10 @@ mod tests {
     }
 
     fn with_push_config(config: TaskPushNotificationConfig) -> SendMessageRequest {
-        SendMessageRequest {
-            configuration: Some(SendMessageConfiguration {
-                accepted_output_modes: None,
-                task_push_notification_config: Some(config),
-                history_length: None,
-                return_immediately: None,
-            }),
-            ..send_request()
-        }
+        let mut request = send_request();
+        request.configuration =
+            Some(SendMessageConfiguration::default().with_task_push_notification_config(config));
+        request
     }
 
     // The request's push config is saved before the new task, so the first

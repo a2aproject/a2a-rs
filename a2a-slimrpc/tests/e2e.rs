@@ -96,12 +96,7 @@ fn sample_agent_card(target: &str) -> AgentCard {
 }
 
 fn send_message_request(task_id: &str) -> SendMessageRequest {
-    SendMessageRequest {
-        message: sample_message(Role::User, "hello", task_id),
-        configuration: None,
-        metadata: None,
-        tenant: None,
-    }
+    SendMessageRequest::new(sample_message(Role::User, "hello", task_id))
 }
 
 /// How many identities the tests can hand out: one per app, and an app takes the next one.
@@ -379,12 +374,12 @@ impl RequestHandler for TestHandler {
         _ctx: &CallContext,
         _req: ListTasksRequest,
     ) -> Result<ListTasksResponse, A2AError> {
-        Ok(ListTasksResponse {
-            tasks: vec![sample_task("task-1", TaskState::Completed)],
-            next_page_token: "next-page".to_string(),
-            page_size: 1,
-            total_size: 1,
-        })
+        Ok(ListTasksResponse::new(
+            vec![sample_task("task-1", TaskState::Completed)],
+            "next-page",
+            1,
+            1,
+        ))
     }
 
     async fn cancel_task(
@@ -540,11 +535,7 @@ async fn slimrpc_transport_end_to_end() {
     let task = transport
         .get_task(
             &versioned_params(),
-            &GetTaskRequest {
-                id: "task-1".to_string(),
-                history_length: Some(1),
-                tenant: None,
-            },
+            &GetTaskRequest::new("task-1").with_history_length(1),
         )
         .await
         .unwrap();
@@ -553,30 +544,20 @@ async fn slimrpc_transport_end_to_end() {
     let list = transport
         .list_tasks(
             &versioned_params(),
-            &ListTasksRequest {
-                context_id: Some("ctx-1".to_string()),
-                status: Some(TaskState::Completed),
-                page_size: Some(1),
-                page_token: Some("token-1".to_string()),
-                history_length: Some(1),
-                status_timestamp_after: None,
-                include_artifacts: Some(true),
-                tenant: None,
-            },
+            &ListTasksRequest::default()
+                .with_context_id("ctx-1")
+                .with_status(TaskState::Completed)
+                .with_page_size(1)
+                .with_page_token("token-1")
+                .with_history_length(1)
+                .with_include_artifacts(true),
         )
         .await
         .unwrap();
     assert_eq!(list.tasks.len(), 1);
 
     let canceled = transport
-        .cancel_task(
-            &versioned_params(),
-            &CancelTaskRequest {
-                id: "task-1".to_string(),
-                metadata: None,
-                tenant: None,
-            },
-        )
+        .cancel_task(&versioned_params(), &CancelTaskRequest::new("task-1"))
         .await
         .unwrap();
     assert_eq!(canceled.status.state, TaskState::Canceled);
@@ -627,10 +608,7 @@ async fn slimrpc_transport_end_to_end() {
         .unwrap();
 
     let card = transport
-        .get_extended_agent_card(
-            &versioned_params(),
-            &GetExtendedAgentCardRequest { tenant: None },
-        )
+        .get_extended_agent_card(&versioned_params(), &GetExtendedAgentCardRequest::default())
         .await
         .unwrap();
     assert_eq!(card.name, "SLIMRPC Test Agent");
@@ -674,13 +652,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
     );
 
     let subscribe_stream = transport
-        .subscribe_to_task(
-            &versioned_params(),
-            &SubscribeToTaskRequest {
-                id: "task-1".to_string(),
-                tenant: None,
-            },
-        )
+        .subscribe_to_task(&versioned_params(), &SubscribeToTaskRequest::new("task-1"))
         .await
         .unwrap();
     let subscribe_events: Vec<_> = subscribe_stream.collect().await;
@@ -688,25 +660,11 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
 
     for error in [
         transport
-            .get_task(
-                &versioned_params(),
-                &GetTaskRequest {
-                    id: "missing".to_string(),
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&versioned_params(), &GetTaskRequest::new("missing"))
             .await
             .unwrap_err(),
         transport
-            .cancel_task(
-                &versioned_params(),
-                &CancelTaskRequest {
-                    id: "missing".to_string(),
-                    metadata: None,
-                    tenant: None,
-                },
-            )
+            .cancel_task(&versioned_params(), &CancelTaskRequest::new("missing"))
             .await
             .unwrap_err(),
         transport
@@ -746,13 +704,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
     }
 
     let subscribe_stream = transport
-        .subscribe_to_task(
-            &versioned_params(),
-            &SubscribeToTaskRequest {
-                id: "missing".to_string(),
-                tenant: None,
-            },
-        )
+        .subscribe_to_task(&versioned_params(), &SubscribeToTaskRequest::new("missing"))
         .await
         .unwrap();
     let subscribe_events: Vec<_> = subscribe_stream.collect().await;
@@ -827,14 +779,7 @@ async fn slimrpc_transport_reports_malformed_payloads() {
     let transport = env.transport_with_connection("malformed").await;
 
     let error = transport
-        .get_task(
-            &versioned_params(),
-            &GetTaskRequest {
-                id: "task-1".to_string(),
-                history_length: None,
-                tenant: None,
-            },
-        )
+        .get_task(&versioned_params(), &GetTaskRequest::new("task-1"))
         .await
         .unwrap_err();
     assert_eq!(error.code, error_code::INTERNAL_ERROR);
@@ -878,19 +823,11 @@ async fn slimrpc_server_rejects_an_unsupported_version() {
 
     let v1_1 = ServiceParams::from([(SVC_PARAM_VERSION.to_string(), vec!["1.1".to_string()])]);
     for (params, requested) in [(ServiceParams::new(), "0.3"), (v1_1, "1.1")] {
-        let request = GetTaskRequest {
-            id: "task-1".to_string(),
-            history_length: None,
-            tenant: None,
-        };
+        let request = GetTaskRequest::new("task-1");
         let error = transport.get_task(&params, &request).await.unwrap_err();
         assert_eq!(error.message, format!("version not supported: {requested}"));
     }
-    let request = GetTaskRequest {
-        id: "task-1".to_string(),
-        history_length: None,
-        tenant: None,
-    };
+    let request = GetTaskRequest::new("task-1");
     assert!(
         transport
             .get_task(&versioned_params(), &request)
@@ -1028,47 +965,21 @@ async fn slimrpc_transport_reports_a_part_without_content_in_a_response_as_inter
     );
     internal(
         transport
-            .get_task(
-                &params,
-                &GetTaskRequest {
-                    id: "task-1".to_string(),
-                    history_length: None,
-                    tenant: None,
-                },
-            )
+            .get_task(&params, &GetTaskRequest::new("task-1"))
             .await
             .unwrap_err(),
         "",
     );
     internal(
         transport
-            .list_tasks(
-                &params,
-                &ListTasksRequest {
-                    context_id: None,
-                    status: None,
-                    page_size: None,
-                    page_token: None,
-                    history_length: None,
-                    status_timestamp_after: None,
-                    include_artifacts: None,
-                    tenant: None,
-                },
-            )
+            .list_tasks(&params, &ListTasksRequest::default())
             .await
             .unwrap_err(),
         "tasks[1].",
     );
     internal(
         transport
-            .cancel_task(
-                &params,
-                &CancelTaskRequest {
-                    id: "task-1".to_string(),
-                    metadata: None,
-                    tenant: None,
-                },
-            )
+            .cancel_task(&params, &CancelTaskRequest::new("task-1"))
             .await
             .unwrap_err(),
         "",
@@ -1078,13 +989,7 @@ async fn slimrpc_transport_reports_a_part_without_content_in_a_response_as_inter
         .await
         .unwrap();
     let subscribed = transport
-        .subscribe_to_task(
-            &params,
-            &SubscribeToTaskRequest {
-                id: "task-1".to_string(),
-                tenant: None,
-            },
-        )
+        .subscribe_to_task(&params, &SubscribeToTaskRequest::new("task-1"))
         .await
         .unwrap();
     for events in [sent, subscribed] {

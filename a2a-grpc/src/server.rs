@@ -386,12 +386,9 @@ mod tests {
     #[tokio::test]
     async fn test_a_supported_version_reaches_the_executor() {
         let handler = grpc_handler(&[A2AVersion::V1_0]);
-        let send = pbconv::to_proto_send_message_request(&a2a::SendMessageRequest {
-            message: a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("hi")]),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        });
+        let send = pbconv::to_proto_send_message_request(&a2a::SendMessageRequest::new(
+            a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("hi")]),
+        ));
         let response = handler.send_message(req(send, Some("1.0"))).await;
         let Some(proto::send_message_response::Payload::Task(task)) =
             response.unwrap().into_inner().payload

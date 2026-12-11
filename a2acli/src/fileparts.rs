@@ -156,6 +156,7 @@ impl FilePartSource for SendMessageResponse {
         match self {
             SendMessageResponse::Task(task) => saver.save_task(task),
             SendMessageResponse::Message(message) => saver.save_message(message),
+            _ => Ok(()),
         }
     }
 }

@@ -104,12 +104,9 @@ fn http_truncated() -> &'static str {
 }
 
 fn send_request() -> SendMessageRequest {
-    SendMessageRequest {
-        message: Message::new(Role::User, vec![Part::text("hello")]).with_message_id("m1"),
-        configuration: None,
-        metadata: None,
-        tenant: None,
-    }
+    SendMessageRequest::new(
+        Message::new(Role::User, vec![Part::text("hello")]).with_message_id("m1"),
+    )
 }
 
 fn transport(endpoint: String) -> JsonRpcTransport {
@@ -137,14 +134,7 @@ async fn a_credential_header_is_logged_by_name_without_its_value() {
     params.insert("A2A-Version".to_string(), vec!["1.0".to_string()]);
 
     let _ = transport(endpoint)
-        .get_task(
-            &params,
-            &GetTaskRequest {
-                id: "t1".to_string(),
-                history_length: None,
-                tenant: None,
-            },
-        )
+        .get_task(&params, &GetTaskRequest::new("t1"))
         .await;
 
     let log = captured.text();
@@ -171,14 +161,7 @@ async fn the_response_body_is_logged() {
     let (captured, _guard) = capture();
 
     let _ = transport(endpoint)
-        .get_task(
-            &ServiceParams::new(),
-            &GetTaskRequest {
-                id: "task-42".to_string(),
-                history_length: None,
-                tenant: None,
-            },
-        )
+        .get_task(&ServiceParams::new(), &GetTaskRequest::new("task-42"))
         .await;
 
     let log = captured.text();
@@ -252,14 +235,7 @@ async fn an_unreachable_endpoint_logs_the_attempt_and_fails() {
     let (captured, _guard) = capture();
 
     let error = transport("http://127.0.0.1:1/jsonrpc".to_string())
-        .get_task(
-            &ServiceParams::new(),
-            &GetTaskRequest {
-                id: "t1".to_string(),
-                history_length: None,
-                tenant: None,
-            },
-        )
+        .get_task(&ServiceParams::new(), &GetTaskRequest::new("t1"))
         .await
         .expect_err("nothing is listening");
 
@@ -281,14 +257,7 @@ async fn a_truncated_unary_body_is_reported_as_a_read_failure() {
     let (_captured, _guard) = capture();
 
     let error = transport(endpoint)
-        .get_task(
-            &ServiceParams::new(),
-            &GetTaskRequest {
-                id: "t1".to_string(),
-                history_length: None,
-                tenant: None,
-            },
-        )
+        .get_task(&ServiceParams::new(), &GetTaskRequest::new("t1"))
         .await
         .expect_err("the body ends before Content-Length");
 
@@ -391,14 +360,7 @@ async fn an_unsendable_header_value_fails_the_request() {
     );
 
     let error = transport("http://127.0.0.1:1/jsonrpc".to_string())
-        .get_task(
-            &params,
-            &GetTaskRequest {
-                id: "t1".to_string(),
-                history_length: None,
-                tenant: None,
-            },
-        )
+        .get_task(&params, &GetTaskRequest::new("t1"))
         .await
         .expect_err("the header value is not representable");
 

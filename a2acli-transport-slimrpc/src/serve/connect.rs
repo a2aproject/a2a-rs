@@ -454,12 +454,12 @@ mod tests {
             _req: &ListTasksRequest,
         ) -> Result<ListTasksResponse, A2AError> {
             self.record(params);
-            Ok(ListTasksResponse {
-                tasks: vec![fake_task()],
-                next_page_token: String::new(),
-                page_size: 1,
-                total_size: 1,
-            })
+            Ok(ListTasksResponse::new(
+                vec![fake_task()],
+                String::new(),
+                1,
+                1,
+            ))
         }
 
         async fn cancel_task(
@@ -567,12 +567,7 @@ mod tests {
     #[tokio::test]
     async fn test_send_message_forwards_stripped_params_and_returns_the_transport_response() {
         let h = handler();
-        let req = SendMessageRequest {
-            message: fake_message(),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(fake_message());
         let resp = h.send_message(&sample_ctx(), req).await.unwrap();
         assert!(matches!(resp, SendMessageResponse::Task(t) if t.id == "task-1"));
 
@@ -584,12 +579,7 @@ mod tests {
     #[tokio::test]
     async fn test_send_streaming_message_forwards_and_streams_the_transport_response() {
         let h = handler();
-        let req = SendMessageRequest {
-            message: fake_message(),
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(fake_message());
         let mut stream = h.send_streaming_message(&sample_ctx(), req).await.unwrap();
         let first = stream.next().await.unwrap().unwrap();
         assert!(matches!(first, StreamResponse::Task(t) if t.id == "task-1"));
@@ -598,11 +588,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_task_forwards_and_returns_the_transport_response() {
         let h = handler();
-        let req = GetTaskRequest {
-            id: "task-1".into(),
-            history_length: None,
-            tenant: None,
-        };
+        let req = GetTaskRequest::new("task-1");
         let task = h.get_task(&sample_ctx(), req).await.unwrap();
         assert_eq!(task.id, "task-1");
         assert!(
@@ -616,16 +602,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_tasks_forwards_and_returns_the_transport_response() {
         let h = handler();
-        let req = ListTasksRequest {
-            context_id: None,
-            status: None,
-            page_size: None,
-            page_token: None,
-            history_length: None,
-            status_timestamp_after: None,
-            include_artifacts: None,
-            tenant: None,
-        };
+        let req = ListTasksRequest::default();
         let resp = h.list_tasks(&sample_ctx(), req).await.unwrap();
         assert_eq!(resp.total_size, 1);
     }
@@ -633,11 +610,7 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_task_forwards_and_returns_the_transport_response() {
         let h = handler();
-        let req = CancelTaskRequest {
-            id: "task-1".into(),
-            metadata: None,
-            tenant: None,
-        };
+        let req = CancelTaskRequest::new("task-1");
         let task = h.cancel_task(&sample_ctx(), req).await.unwrap();
         assert_eq!(task.status.state, TaskState::Working);
     }
@@ -645,10 +618,7 @@ mod tests {
     #[tokio::test]
     async fn test_subscribe_to_task_forwards_and_streams_the_transport_response() {
         let h = handler();
-        let req = SubscribeToTaskRequest {
-            id: "task-1".into(),
-            tenant: None,
-        };
+        let req = SubscribeToTaskRequest::new("task-1");
         let mut stream = h.subscribe_to_task(&sample_ctx(), req).await.unwrap();
         let first = stream.next().await.unwrap().unwrap();
         assert!(matches!(first, StreamResponse::Message(_)));
@@ -703,7 +673,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_extended_agent_card_forwards_and_returns_the_transport_response() {
         let h = handler();
-        let req = GetExtendedAgentCardRequest { tenant: None };
+        let req = GetExtendedAgentCardRequest::default();
         let card = h.get_extended_agent_card(&sample_ctx(), req).await.unwrap();
         assert_eq!(card.name, "fake-agent");
     }

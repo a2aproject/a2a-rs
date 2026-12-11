@@ -253,12 +253,7 @@ impl ItkExecutor {
         client: a2a_client::client::A2AClient<impl a2a_client::Transport>,
         msg: Message,
     ) -> Result<Vec<String>, String> {
-        let req = SendMessageRequest {
-            message: msg,
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(msg);
         let resp = client
             .send_message(&req)
             .await
@@ -270,12 +265,7 @@ impl ItkExecutor {
         client: a2a_client::client::A2AClient<impl a2a_client::Transport>,
         msg: Message,
     ) -> Result<Vec<String>, String> {
-        let req = SendMessageRequest {
-            message: msg,
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(msg);
         let mut stream = client
             .send_streaming_message(&req)
             .await
@@ -305,17 +295,9 @@ impl ItkExecutor {
             tenant: None,
         };
 
-        let req = SendMessageRequest {
-            message: msg,
-            configuration: Some(SendMessageConfiguration {
-                accepted_output_modes: None,
-                task_push_notification_config: Some(push_config),
-                history_length: None,
-                return_immediately: None,
-            }),
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(msg).with_configuration(
+            SendMessageConfiguration::default().with_task_push_notification_config(push_config),
+        );
 
         if streaming {
             let mut stream = client
@@ -344,12 +326,7 @@ impl ItkExecutor {
     ) -> Result<Vec<String>, String> {
         info!("Executing resubscribe behavior");
 
-        let req = SendMessageRequest {
-            message: msg,
-            configuration: None,
-            metadata: None,
-            tenant: None,
-        };
+        let req = SendMessageRequest::new(msg);
 
         // Initial streaming call – grab first event to get task ID.
         let mut stream = client
@@ -370,10 +347,7 @@ impl ItkExecutor {
         info!(task_id = %task_id, "Attempting resubscribe");
 
         let mut resub = match client
-            .subscribe_to_task(&SubscribeToTaskRequest {
-                id: task_id.clone(),
-                tenant: None,
-            })
+            .subscribe_to_task(&SubscribeToTaskRequest::new(task_id.clone()))
             .await
         {
             Ok(s) => {
@@ -395,14 +369,7 @@ impl ItkExecutor {
                     // original stream instead of failing.
                     info!(task_id = %task_id, error = %err, "Resubscribe raced with completion; consuming original stream");
 
-                    if let Ok(task) = client
-                        .get_task(&GetTaskRequest {
-                            id: task_id.clone(),
-                            history_length: None,
-                            tenant: None,
-                        })
-                        .await
-                    {
+                    if let Ok(task) = client.get_task(&GetTaskRequest::new(task_id.clone())).await {
                         results.extend(Self::text_from_task(&task));
                         if !results.is_empty() {
                             return Ok(results);
@@ -443,11 +410,7 @@ impl ItkExecutor {
 
         info!(task_id = %task_id, "Canceling task after resubscribe");
         client
-            .cancel_task(&CancelTaskRequest {
-                id: task_id.clone(),
-                metadata: None,
-                tenant: None,
-            })
+            .cancel_task(&CancelTaskRequest::new(task_id.clone()))
             .await
             .map_err(|e| format!("cancel_task failed: {e}"))?;
 
@@ -461,6 +424,7 @@ impl ItkExecutor {
                 .message
                 .map_or_else(Vec::new, |m| Self::text_from_message(&m)),
             SendMessageResponse::Message(m) => Self::text_from_message(&m),
+            _ => Vec::new(),
         }
     }
 
