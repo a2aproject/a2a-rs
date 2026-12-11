@@ -189,18 +189,7 @@ mod tests {
 
     #[test]
     fn test_stream_response_task_serde() {
-        let task = Task {
-            id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus {
-                state: TaskState::Completed,
-                message: None,
-                timestamp: None,
-            },
-            artifacts: None,
-            history: None,
-            metadata: None,
-        };
+        let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Completed));
         let event = StreamResponse::Task(task.clone());
         let json = serde_json::to_string(&event).unwrap();
         let v: Value = serde_json::from_str(&json).unwrap();
@@ -225,14 +214,7 @@ mod tests {
         let event = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            artifact: Artifact {
-                artifact_id: "a1".into(),
-                name: None,
-                description: None,
-                parts: vec![],
-                metadata: None,
-                extensions: None,
-            },
+            artifact: Artifact::new("a1", vec![]),
             append: Some(true),
             last_chunk: Some(false),
             metadata: None,
@@ -276,14 +258,9 @@ mod tests {
         let event = TaskArtifactUpdateEvent {
             task_id: "t1".into(),
             context_id: "c1".into(),
-            artifact: Artifact {
-                artifact_id: "a1".into(),
-                name: Some("file.txt".into()),
-                description: Some("A file".into()),
-                parts: vec![Part::text("content")],
-                metadata: None,
-                extensions: None,
-            },
+            artifact: Artifact::new("a1", vec![Part::text("content")])
+                .with_name("file.txt")
+                .with_description("A file"),
             append: None,
             last_chunk: Some(true),
             metadata: None,

@@ -6,9 +6,9 @@
 //! These functions handle the mapping between the hand-written serde types
 //! in the `a2a` crate and the prost-generated types from `a2a.proto`.
 //!
-//! The proto is the 1.1 one, but `a2a` has no 1.1 fields yet (#645): they are
-//! written at their defaults, and the 1.0 fields that 1.1 deprecates are still
-//! the ones read and written.
+//! The stream events have no 1.1 fields in `a2a` yet (#645): they are written
+//! at their defaults. The 1.0 fields that 1.1 deprecates are still read and
+//! written, beside their replacements.
 #![allow(deprecated)]
 
 use crate::proto;
@@ -214,6 +214,33 @@ fn non_positive_to_none(value: Option<i32>) -> Option<i32> {
     value.filter(|value| *value > 0)
 }
 
+/// A generation of 0 is one the sender does not implement (spec §3.2.7).
+fn zero_to_none(value: i64) -> Option<i64> {
+    (value != 0).then_some(value)
+}
+
+// ---------------------------------------------------------------------------
+// TaskView
+// ---------------------------------------------------------------------------
+
+pub fn to_proto_task_view(v: Option<TaskView>) -> i32 {
+    match v {
+        Some(TaskView::Full) => proto::TaskView::Full as i32,
+        Some(TaskView::Summary) => proto::TaskView::Summary as i32,
+        // Unset, and a view added after this conversion: the default applies.
+        _ => proto::TaskView::Unspecified as i32,
+    }
+}
+
+/// An unknown view, like an rc `timeline_length` read as one, is no view.
+pub fn from_proto_task_view(v: i32) -> Option<TaskView> {
+    match proto::TaskView::try_from(v) {
+        Ok(proto::TaskView::Full) => Some(TaskView::Full),
+        Ok(proto::TaskView::Summary) => Some(TaskView::Summary),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Role
 // ---------------------------------------------------------------------------
@@ -389,10 +416,10 @@ pub fn to_proto_artifact(a: &Artifact) -> proto::Artifact {
         parts: a.parts.iter().map(to_proto_part).collect(),
         metadata: opt_metadata_to_proto(&a.metadata),
         extensions: a.extensions.clone().unwrap_or_default(),
-        start_generation: 0,
-        end_generation: 0,
-        role: proto::Role::Unspecified as i32,
-        updated_at: None,
+        start_generation: a.start_generation.unwrap_or_default(),
+        end_generation: a.end_generation.unwrap_or_default(),
+        role: a.role.as_ref().map(to_proto_role).unwrap_or_default(),
+        updated_at: a.updated_at.as_ref().and_then(to_proto_timestamp),
     }
 }
 
@@ -409,7 +436,55 @@ pub fn from_proto_artifact(a: &proto::Artifact) -> Result<Artifact, FieldViolati
     } else {
         Some(a.extensions.clone())
     };
+    artifact.role = match from_proto_role(a.role) {
+        Role::Unspecified => None,
+        role => Some(role),
+    };
+    artifact.start_generation = zero_to_none(a.start_generation);
+    artifact.end_generation = zero_to_none(a.end_generation);
+    artifact.updated_at = a.updated_at.as_ref().and_then(from_proto_timestamp);
     Ok(artifact)
+}
+
+// ---------------------------------------------------------------------------
+// TimelineEntry
+// ---------------------------------------------------------------------------
+
+pub fn to_proto_timeline_entry(e: &TimelineEntry) -> proto::TimelineEntry {
+    proto::TimelineEntry {
+        entry: match &e.entry {
+            TimelineEntryKind::Message(m) => {
+                Some(proto::timeline_entry::Entry::Message(to_proto_message(m)))
+            }
+            TimelineEntryKind::Status(s) => Some(proto::timeline_entry::Entry::Status(
+                to_proto_task_status(s),
+            )),
+            // A kind added after this conversion has no proto form yet.
+            _ => None,
+        },
+        generation: e.generation.unwrap_or_default(),
+        timestamp: e.timestamp.as_ref().and_then(to_proto_timestamp),
+    }
+}
+
+/// `None` for an entry of a kind this crate does not know, which a reader
+/// skips (spec §3.2.8).
+pub fn from_proto_timeline_entry(
+    e: &proto::TimelineEntry,
+) -> Result<Option<TimelineEntry>, FieldViolation> {
+    let kind = match &e.entry {
+        Some(proto::timeline_entry::Entry::Message(m)) => {
+            TimelineEntryKind::Message(from_proto_message(m).map_err(|v| within("message", v))?)
+        }
+        Some(proto::timeline_entry::Entry::Status(s)) => {
+            TimelineEntryKind::Status(from_proto_task_status(s).map_err(|v| within("status", v))?)
+        }
+        None => return Ok(None),
+    };
+    let mut entry = TimelineEntry::new(kind);
+    entry.generation = zero_to_none(e.generation);
+    entry.timestamp = e.timestamp.as_ref().and_then(from_proto_timestamp);
+    Ok(Some(entry))
 }
 
 // ---------------------------------------------------------------------------
@@ -432,10 +507,14 @@ pub fn to_proto_task(t: &Task) -> proto::Task {
             .map(|h| h.iter().map(to_proto_message).collect())
             .unwrap_or_default(),
         metadata: opt_metadata_to_proto(&t.metadata),
-        timeline: Vec::new(),
-        generation: 0,
-        updated_at: None,
-        created_at: None,
+        timeline: t
+            .timeline
+            .as_ref()
+            .map(|entries| entries.iter().map(to_proto_timeline_entry).collect())
+            .unwrap_or_default(),
+        generation: t.generation.unwrap_or_default(),
+        updated_at: t.updated_at.as_ref().and_then(to_proto_timestamp),
+        created_at: t.created_at.as_ref().and_then(to_proto_timestamp),
     }
 }
 
@@ -461,6 +540,15 @@ pub fn from_proto_task(t: &proto::Task) -> Result<Task, FieldViolation> {
         Some(each("history", &t.history, from_proto_message)?)
     };
     task.metadata = opt_metadata_from_proto(&t.metadata);
+    let timeline: Vec<_> = each("timeline", &t.timeline, from_proto_timeline_entry)?
+        .into_iter()
+        .flatten()
+        .collect();
+    // Empty once unknown entries are skipped is no timeline.
+    task.timeline = (!timeline.is_empty()).then_some(timeline);
+    task.generation = zero_to_none(t.generation);
+    task.created_at = t.created_at.as_ref().and_then(from_proto_timestamp);
+    task.updated_at = t.updated_at.as_ref().and_then(from_proto_timestamp);
     Ok(task)
 }
 
@@ -495,7 +583,7 @@ pub fn to_proto_task_push_notification_config(
         url: c.url.clone(),
         token: c.token.clone().unwrap_or_default(),
         authentication: c.authentication.as_ref().map(to_proto_authentication_info),
-        protocol_version: String::new(),
+        protocol_version: c.protocol_version.clone().unwrap_or_default(),
     }
 }
 
@@ -510,6 +598,7 @@ pub fn from_proto_task_push_notification_config(
         .as_ref()
         .map(from_proto_authentication_info);
     config.tenant = empty_to_none(&c.tenant);
+    config.protocol_version = empty_to_none(&c.protocol_version);
     config
 }
 
@@ -528,8 +617,8 @@ pub fn to_proto_send_message_configuration(
             .map(to_proto_task_push_notification_config),
         history_length: c.history_length,
         return_immediately: c.return_immediately.unwrap_or(false),
-        if_generation_match: None,
-        task_view: proto::TaskView::Unspecified as i32,
+        if_generation_match: c.if_generation_match,
+        task_view: to_proto_task_view(c.task_view),
     }
 }
 
@@ -552,6 +641,8 @@ pub fn from_proto_send_message_configuration(
     } else {
         None
     };
+    configuration.if_generation_match = c.if_generation_match;
+    configuration.task_view = from_proto_task_view(c.task_view);
     configuration
 }
 
@@ -568,7 +659,12 @@ pub fn to_proto_send_message_request(r: &SendMessageRequest) -> proto::SendMessa
             .as_ref()
             .map(to_proto_send_message_configuration),
         metadata: opt_metadata_to_proto(&r.metadata),
-        artifact_updates: Vec::new(),
+        artifact_updates: r
+            .artifact_updates
+            .iter()
+            .flatten()
+            .map(to_proto_task_artifact_update_event)
+            .collect(),
     }
 }
 
@@ -589,6 +685,15 @@ pub fn from_proto_send_message_request(
         .as_ref()
         .map(from_proto_send_message_configuration);
     request.metadata = opt_metadata_from_proto(&r.metadata);
+    request.artifact_updates = if r.artifact_updates.is_empty() {
+        None
+    } else {
+        Some(each(
+            "artifactUpdates",
+            &r.artifact_updates,
+            from_proto_task_artifact_update_event,
+        )?)
+    };
     Ok(request)
 }
 
@@ -597,8 +702,8 @@ pub fn to_proto_get_task_request(r: &GetTaskRequest) -> proto::GetTaskRequest {
         tenant: r.tenant.clone().unwrap_or_default(),
         id: r.id.clone(),
         history_length: r.history_length,
-        current_generation: None,
-        view: proto::TaskView::Unspecified as i32,
+        current_generation: r.current_generation,
+        view: to_proto_task_view(r.view),
     }
 }
 
@@ -606,6 +711,8 @@ pub fn from_proto_get_task_request(r: &proto::GetTaskRequest) -> GetTaskRequest 
     let mut request = GetTaskRequest::new(r.id.clone());
     request.tenant = empty_to_none(&r.tenant);
     request.history_length = r.history_length;
+    request.current_generation = r.current_generation;
+    request.view = from_proto_task_view(r.view);
     request
 }
 
@@ -622,7 +729,7 @@ pub fn to_proto_list_tasks_request(r: &ListTasksRequest) -> proto::ListTasksRequ
             .as_ref()
             .and_then(to_proto_timestamp),
         include_artifacts: r.include_artifacts,
-        view: proto::TaskView::Unspecified as i32,
+        view: to_proto_task_view(r.view),
     }
 }
 
@@ -643,6 +750,7 @@ pub fn from_proto_list_tasks_request(r: &proto::ListTasksRequest) -> ListTasksRe
         .as_ref()
         .and_then(from_proto_timestamp);
     request.include_artifacts = r.include_artifacts;
+    request.view = from_proto_task_view(r.view);
     request
 }
 
@@ -687,7 +795,7 @@ pub fn to_proto_subscribe_to_task_request(
     proto::SubscribeToTaskRequest {
         tenant: r.tenant.clone().unwrap_or_default(),
         id: r.id.clone(),
-        last_seen_generation: None,
+        last_seen_generation: r.last_seen_generation,
     }
 }
 
@@ -696,6 +804,7 @@ pub fn from_proto_subscribe_to_task_request(
 ) -> SubscribeToTaskRequest {
     let mut request = SubscribeToTaskRequest::new(r.id.clone());
     request.tenant = empty_to_none(&r.tenant);
+    request.last_seen_generation = r.last_seen_generation;
     request
 }
 
@@ -1009,7 +1118,7 @@ pub fn to_proto_agent_capabilities(c: &AgentCapabilities) -> proto::AgentCapabil
             .map(|exts| exts.iter().map(to_proto_agent_extension).collect())
             .unwrap_or_default(),
         extended_agent_card: c.extended_agent_card,
-        user_artifacts: None,
+        user_artifacts: c.user_artifacts,
     }
 }
 
@@ -1028,6 +1137,7 @@ pub fn from_proto_agent_capabilities(c: &proto::AgentCapabilities) -> AgentCapab
         )
     };
     capabilities.extended_agent_card = c.extended_agent_card;
+    capabilities.user_artifacts = c.user_artifacts;
     capabilities
 }
 

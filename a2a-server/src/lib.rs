@@ -128,6 +128,9 @@ pub(crate) mod test_util {
 
     pub(crate) type CapturedParams = Arc<Mutex<HashMap<&'static str, ServiceParams>>>;
 
+    /// A generation and a view, as `take_generation_and_view` returns them.
+    pub(crate) type GenerationAndView = (Option<i64>, Option<TaskView>);
+
     /// `RequestHandler` stub that records the `ServiceParams` it sees per method.
     ///
     /// Used by transport-layer tests to assert that incoming request headers
@@ -139,6 +142,7 @@ pub(crate) mod test_util {
         tenants: Mutex<HashMap<&'static str, Option<String>>>,
         ids: Mutex<HashMap<&'static str, String>>,
         contexts: Mutex<HashMap<&'static str, (String, A2AVersion)>>,
+        generations: Mutex<HashMap<&'static str, GenerationAndView>>,
         versions: Vec<A2AVersion>,
     }
 
@@ -155,6 +159,7 @@ pub(crate) mod test_util {
                 tenants: Mutex::new(HashMap::new()),
                 ids: Mutex::new(HashMap::new()),
                 contexts: Mutex::new(HashMap::new()),
+                generations: Mutex::new(HashMap::new()),
                 versions: versions.to_vec(),
             });
             (handler, captured)
@@ -180,6 +185,22 @@ pub(crate) mod test_util {
 
         pub fn take_id(&self, method: &str) -> Option<String> {
             self.ids.lock().unwrap().remove(method)
+        }
+
+        /// The generation and view of `method`'s last call: the current
+        /// generation of `get_task`, the last seen one of `subscribe_to_task`.
+        pub fn take_generation_and_view(&self, method: &str) -> Option<GenerationAndView> {
+            self.generations.lock().unwrap().remove(method)
+        }
+
+        fn record_generation(
+            &self,
+            method: &'static str,
+            generation: Option<i64>,
+            view: Option<TaskView>,
+        ) {
+            let mut generations = self.generations.lock().unwrap();
+            generations.insert(method, (generation, view));
         }
 
         /// The operation name and version the transport put on `method`'s
@@ -215,6 +236,7 @@ pub(crate) mod test_util {
 
         async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
             self.ids.lock().unwrap().insert("get_task", req.id.clone());
+            self.record_generation("get_task", req.current_generation, req.view);
             self.record("get_task", ctx, req.tenant.as_deref());
             Err(A2AError::task_not_found("stub"))
         }
@@ -225,6 +247,7 @@ pub(crate) mod test_util {
             req: ListTasksRequest,
         ) -> Result<ListTasksResponse, A2AError> {
             self.record("list_tasks", ctx, req.tenant.as_deref());
+            self.record_generation("list_tasks", None, req.view);
             Ok(ListTasksResponse::new(Vec::new(), String::new(), 0, 0))
         }
 
@@ -251,6 +274,7 @@ pub(crate) mod test_util {
                 .unwrap()
                 .insert("subscribe_to_task", req.id.clone());
             self.record("subscribe_to_task", ctx, req.tenant.as_deref());
+            self.record_generation("subscribe_to_task", req.last_seen_generation, None);
             Ok(Box::pin(futures::stream::empty()))
         }
 
