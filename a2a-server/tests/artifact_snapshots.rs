@@ -7,7 +7,7 @@ use a2a::{
     SendMessageRequest, SendMessageResponse, StreamResponse, Task, TaskArtifactUpdateEvent,
     TaskState, TaskStatus, TaskStatusUpdateEvent, error_code,
 };
-use a2a_server::task_store::TaskVersion;
+use a2a_server::task_store::{StoredTask, TaskVersion};
 use a2a_server::{
     AgentExecutor, DefaultRequestHandler, ExecutorContext, InMemoryTaskStore, RequestHandler,
     TaskStore,
@@ -283,15 +283,15 @@ struct CountingTaskStore {
 
 #[async_trait]
 impl TaskStore for CountingTaskStore {
-    async fn create(&self, task: Task) -> Result<TaskVersion, A2AError> {
+    async fn create(&self, task: &Task) -> Result<TaskVersion, A2AError> {
         self.inner.create(task).await
     }
 
-    async fn update(&self, task: Task) -> Result<TaskVersion, A2AError> {
-        self.inner.update(task).await
+    async fn update(&self, task: &Task, expected: TaskVersion) -> Result<TaskVersion, A2AError> {
+        self.inner.update(task, expected).await
     }
 
-    async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+    async fn get(&self, task_id: &str) -> Result<Option<StoredTask>, A2AError> {
         self.gets.fetch_add(1, Ordering::SeqCst);
         self.inner.get(task_id).await
     }

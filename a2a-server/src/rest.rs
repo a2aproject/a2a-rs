@@ -1149,7 +1149,7 @@ mod tests {
         use crate::TaskStore;
         let store = InMemoryTaskStore::new();
         let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Working));
-        store.create(task).await.unwrap();
+        store.create(&task).await.unwrap();
         let app = rest_router(Arc::new(DefaultRequestHandler::new(EchoExecutor, store)));
         let req = Request::builder()
             .header("a2a-version", "1.0")
@@ -2761,7 +2761,7 @@ mod encoded_task_action_regression {
 
         let store = InMemoryTaskStore::new();
         store
-            .create(Task::new(
+            .create(&Task::new(
                 "foo",
                 "unrelated",
                 TaskStatus::new(TaskState::InputRequired),

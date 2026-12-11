@@ -1,12 +1,13 @@
 // Copyright AGNTCY Contributors (https://github.com/agntcy)
 // Copyright A2A Contributors (https://github.com/a2aproject)
 // SPDX-License-Identifier: Apache-2.0
+pub mod contract;
 mod cursor;
 mod inmemory;
 mod store;
 
 pub use inmemory::InMemoryTaskStore;
-pub use store::{StoredTask, TaskStore, TaskVersion};
+pub use store::{StoredTask, TaskStore, TaskVersion, conflict, is_conflict};
 
 use a2a::Task;
 
