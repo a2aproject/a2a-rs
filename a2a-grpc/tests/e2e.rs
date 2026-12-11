@@ -813,6 +813,7 @@ struct EmptyPartService;
 fn empty_part_task() -> proto::Task {
     proto::Task {
         id: "task-1".to_string(),
+        status: Some(proto::TaskStatus::default()),
         history: vec![proto::Message {
             message_id: "msg-empty".to_string(),
             role: proto::Role::Agent as i32,
@@ -866,7 +867,13 @@ impl proto::a2a_service_server::A2aService for EmptyPartService {
         _: tonic::Request<proto::ListTasksRequest>,
     ) -> Result<tonic::Response<proto::ListTasksResponse>, tonic::Status> {
         Ok(tonic::Response::new(proto::ListTasksResponse {
-            tasks: vec![proto::Task::default(), empty_part_task()],
+            tasks: vec![
+                proto::Task {
+                    status: Some(proto::TaskStatus::default()),
+                    ..Default::default()
+                },
+                empty_part_task(),
+            ],
             ..Default::default()
         }))
     }

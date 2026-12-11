@@ -430,14 +430,8 @@ pub fn from_proto_task(t: &proto::Task) -> Result<Task, FieldViolation> {
         status: t
             .status
             .as_ref()
-            .map(from_proto_task_status)
-            .transpose()
-            .map_err(|v| within("status", v))?
-            .unwrap_or(TaskStatus {
-                state: TaskState::Unspecified,
-                message: None,
-                timestamp: None,
-            }),
+            .ok_or_else(|| required("status"))
+            .and_then(|status| from_proto_task_status(status).map_err(|v| within("status", v)))?,
         artifacts: if t.artifacts.is_empty() {
             None
         } else {
@@ -851,14 +845,8 @@ pub fn from_proto_task_status_update_event(
         status: e
             .status
             .as_ref()
-            .map(from_proto_task_status)
-            .transpose()
-            .map_err(|v| within("status", v))?
-            .unwrap_or(TaskStatus {
-                state: TaskState::Unspecified,
-                message: None,
-                timestamp: None,
-            }),
+            .ok_or_else(|| required("status"))
+            .and_then(|status| from_proto_task_status(status).map_err(|v| within("status", v)))?,
         metadata: opt_metadata_from_proto(&e.metadata),
     })
 }
@@ -885,17 +873,10 @@ pub fn from_proto_task_artifact_update_event(
         artifact: e
             .artifact
             .as_ref()
-            .map(from_proto_artifact)
-            .transpose()
-            .map_err(|v| within("artifact", v))?
-            .unwrap_or(Artifact {
-                artifact_id: String::new(),
-                name: None,
-                description: None,
-                parts: vec![],
-                metadata: None,
-                extensions: None,
-            }),
+            .ok_or_else(|| required("artifact"))
+            .and_then(|artifact| {
+                from_proto_artifact(artifact).map_err(|v| within("artifact", v))
+            })?,
         append: if e.append { Some(true) } else { None },
         last_chunk: if e.last_chunk { Some(true) } else { None },
         metadata: opt_metadata_from_proto(&e.metadata),
@@ -2326,6 +2307,49 @@ mod tests {
         to_proto_message(&Message::new(Role::Agent, vec![Part::text("ok")]))
     }
 
+    /// `Task.status`, `TaskStatusUpdateEvent.status` and
+    /// `TaskArtifactUpdateEvent.artifact` are REQUIRED: an unset one is a
+    /// violation, not a defaulted value the peer never sent.
+    #[test]
+    fn test_unset_required_status_and_artifact_are_violations() {
+        let violation = |result: Result<(), FieldViolation>| {
+            let v = result.unwrap_err();
+            (v.field, v.description)
+        };
+        let required = |field: &str| (field.to_string(), "is required".to_string());
+
+        assert_eq!(
+            violation(
+                from_proto_task(&proto::Task {
+                    id: "t1".to_string(),
+                    ..Default::default()
+                })
+                .map(drop)
+            ),
+            required("status")
+        );
+        assert_eq!(
+            violation(
+                from_proto_task_status_update_event(&proto::TaskStatusUpdateEvent {
+                    task_id: "t1".to_string(),
+                    ..Default::default()
+                })
+                .map(drop)
+            ),
+            required("status")
+        );
+        assert_eq!(
+            violation(
+                from_proto_task_artifact_update_event(&proto::TaskArtifactUpdateEvent {
+                    task_id: "t1".to_string(),
+                    ..Default::default()
+                })
+                .map(drop)
+            ),
+            required("artifact")
+        );
+    }
+
     /// A part without content is rejected wherever it is nested, and the
     /// violation names it by its JSON path from the converted message.
     #[test]
@@ -2333,6 +2357,7 @@ mod tests {
         let bad = empty_part_message;
         let task = |task: proto::Task| proto::Task {
             id: "t1".to_string(),
+            status: task.status.or(Some(proto::TaskStatus::default())),
             ..task
         };
         let in_history = task(proto::Task {
@@ -2382,7 +2407,7 @@ mod tests {
         assert_eq!(
             field(
                 from_proto_list_tasks_response(&proto::ListTasksResponse {
-                    tasks: vec![proto::Task::default(), in_history.clone()],
+                    tasks: vec![task(proto::Task::default()), in_history.clone()],
                     ..Default::default()
                 })
                 .map(drop)
