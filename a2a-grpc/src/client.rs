@@ -370,12 +370,11 @@ mod tests {
     }
 
     fn proto_event(state: TaskState) -> a2a_pb::proto::StreamResponse {
-        pbconv::to_proto_stream_response(&StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(state),
-            metadata: None,
-        }))
+        pbconv::to_proto_stream_response(&StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "t1",
+            "c1",
+            TaskStatus::new(state),
+        )))
     }
 
     /// Spec §3.2.3: an unknown payload kind is skipped, and the events around

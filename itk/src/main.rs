@@ -475,7 +475,7 @@ impl ItkExecutor {
                 .message
                 .map_or_else(Vec::new, |m| Self::text_from_message(&m)),
             StreamResponse::Message(m) => Self::text_from_message(&m),
-            StreamResponse::ArtifactUpdate(_) => Vec::new(),
+            _ => Vec::new(),
         }
     }
 
@@ -543,41 +543,21 @@ impl a2a_server::AgentExecutor for ItkExecutor {
 
             if hold {
                 let working_text = format!("{response}\ntask-finished");
-                yield StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                    task_id: ctx.task_id.clone(),
-                    context_id: ctx.context_id.clone(),
-                    status: TaskStatus::new(TaskState::Working).with_message(Message::new(
+                yield StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(ctx.task_id.clone(), ctx.context_id.clone(), TaskStatus::new(TaskState::Working).with_message(Message::new(
                             Role::Agent,
                             vec![Part::text(working_text)],
-                        )),
-                    metadata: None,
-                });
+                        ))));
 
                 // Keep alive, yielding working updates until cancellation
                 for _ in 0..5 {
                     sleep(Duration::from_secs(2)).await;
-                    yield StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                        task_id: ctx.task_id.clone(),
-                        context_id: ctx.context_id.clone(),
-                        status: TaskStatus::new(TaskState::Working),
-                        metadata: None,
-                    });
+                    yield StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(ctx.task_id.clone(), ctx.context_id.clone(), TaskStatus::new(TaskState::Working)));
                 }
 
                 // Auto-complete after hold expires
-                yield StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                    task_id: ctx.task_id.clone(),
-                    context_id: ctx.context_id.clone(),
-                    status: TaskStatus::new(TaskState::Completed).with_message(Message::new(Role::Agent, vec![Part::text(response)])),
-                    metadata: None,
-                });
+                yield StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(ctx.task_id.clone(), ctx.context_id.clone(), TaskStatus::new(TaskState::Completed).with_message(Message::new(Role::Agent, vec![Part::text(response)]))));
             } else {
-                yield StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                    task_id: ctx.task_id.clone(),
-                    context_id: ctx.context_id.clone(),
-                    status: TaskStatus::new(TaskState::Completed).with_message(Message::new(Role::Agent, vec![Part::text(response)])),
-                    metadata: None,
-                });
+                yield StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(ctx.task_id.clone(), ctx.context_id.clone(), TaskStatus::new(TaskState::Completed).with_message(Message::new(Role::Agent, vec![Part::text(response)]))));
             }
         })
     }
@@ -588,12 +568,11 @@ impl a2a_server::AgentExecutor for ItkExecutor {
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
         info!(task_id = %ctx.task_id, "Cancel requested");
         Box::pin(stream::once(async move {
-            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: ctx.task_id,
-                context_id: ctx.context_id,
-                status: TaskStatus::new(TaskState::Canceled),
-                metadata: None,
-            }))
+            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                ctx.task_id,
+                ctx.context_id,
+                TaskStatus::new(TaskState::Canceled),
+            )))
         }))
     }
 }

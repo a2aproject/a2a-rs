@@ -266,14 +266,14 @@ fn file_artifact(name: &str, bytes: &[u8]) -> Artifact {
 }
 
 fn file_chunk(task_id: &str, bytes: &[u8], append: bool) -> Result<StreamResponse, A2AError> {
-    Ok(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-        task_id: task_id.to_string(),
-        context_id: format!("{task_id}-ctx"),
-        artifact: file_artifact("log.txt", bytes),
-        append: Some(append),
-        last_chunk: None,
-        metadata: None,
-    }))
+    Ok(StreamResponse::ArtifactUpdate(
+        TaskArtifactUpdateEvent::new(
+            task_id.to_string(),
+            format!("{task_id}-ctx"),
+            file_artifact("log.txt", bytes),
+        )
+        .with_append(append),
+    ))
 }
 
 fn task_with_file(
@@ -287,23 +287,21 @@ fn task_with_file(
 }
 
 fn artifact_update(task_id: &str) -> Result<StreamResponse, A2AError> {
-    Ok(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-        task_id: task_id.to_string(),
-        context_id: format!("{task_id}-ctx"),
-        artifact: Artifact::new("artifact-1", vec![Part::text("partial output")]),
-        append: None,
-        last_chunk: None,
-        metadata: None,
-    }))
+    Ok(StreamResponse::ArtifactUpdate(
+        TaskArtifactUpdateEvent::new(
+            task_id.to_string(),
+            format!("{task_id}-ctx"),
+            Artifact::new("artifact-1", vec![Part::text("partial output")]),
+        ),
+    ))
 }
 
 fn working_status_update(task_id: &str) -> Result<StreamResponse, A2AError> {
-    Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-        task_id: task_id.to_string(),
-        context_id: format!("{task_id}-ctx"),
-        status: TaskStatus::new(TaskState::Working),
-        metadata: None,
-    }))
+    Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+        task_id.to_string(),
+        format!("{task_id}-ctx"),
+        TaskStatus::new(TaskState::Working),
+    )))
 }
 
 fn task_event(task_id: &str, state: TaskState) -> Result<StreamResponse, A2AError> {
@@ -755,12 +753,11 @@ impl RequestHandler for TestHandler {
             .insert(task_id.clone(), task.clone());
 
         Ok(Box::pin(stream::iter(vec![
-            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
                 task_id,
                 context_id,
-                status: TaskStatus::new(TaskState::Working),
-                metadata: None,
-            })),
+                TaskStatus::new(TaskState::Working),
+            ))),
             Ok(StreamResponse::Task(task)),
         ])))
     }
@@ -876,12 +873,11 @@ impl RequestHandler for TestHandler {
             .ok_or_else(|| A2AError::task_not_found(&req.id))?;
 
         Ok(Box::pin(stream::iter(vec![
-            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: req.id.clone(),
-                context_id: task.context_id.clone(),
-                status: TaskStatus::new(TaskState::Working),
-                metadata: None,
-            })),
+            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                req.id.clone(),
+                task.context_id.clone(),
+                TaskStatus::new(TaskState::Working),
+            ))),
             Ok(StreamResponse::Task(task)),
         ])))
     }

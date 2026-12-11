@@ -41,12 +41,11 @@ impl AgentExecutor for EchoExecutor {
             .map(|t| t.starts_with("wait:"))
             .unwrap_or(false);
 
-        let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: task_id.clone(),
-            context_id: context_id.clone(),
-            status: TaskStatus::new(TaskState::Working).with_timestamp(chrono::Utc::now()),
-            metadata: None,
-        });
+        let working = StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            task_id.clone(),
+            context_id.clone(),
+            TaskStatus::new(TaskState::Working).with_timestamp(chrono::Utc::now()),
+        ));
 
         if should_wait {
             let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -92,12 +91,11 @@ impl AgentExecutor for EchoExecutor {
         let context_id = ctx.context_id.clone();
 
         Box::pin(stream::once(async {
-            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
                 task_id,
                 context_id,
-                status: TaskStatus::new(TaskState::Canceled).with_timestamp(chrono::Utc::now()),
-                metadata: None,
-            }))
+                TaskStatus::new(TaskState::Canceled).with_timestamp(chrono::Utc::now()),
+            )))
         }))
     }
 }
@@ -318,6 +316,7 @@ pub async fn exercise_client<T: Transport>(protocol: &str, client: &A2AClient<T>
                     Ok(StreamResponse::ArtifactUpdate(a)) => {
                         sub_row!(n, "artifact", &a.artifact.artifact_id)
                     }
+                    Ok(_) => println!("  [{n:>2}] an event this example does not know"),
                     Err(e) => eprintln!("  [{n:>2}] ✗  {e}"),
                 }
             }

@@ -394,12 +394,11 @@ mod tests {
 
     fn sample_status_update() -> StreamResponse {
         use a2a::event::*;
-        StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-            task_id: "t1".into(),
-            context_id: "c1".into(),
-            status: TaskStatus::new(TaskState::Working),
-            metadata: None,
-        })
+        StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+            "t1",
+            "c1",
+            TaskStatus::new(TaskState::Working),
+        ))
     }
 
     /// The webhook body is the HTTP binding's JSON, which is ProtoJSON.
@@ -446,20 +445,15 @@ mod tests {
                     .with_metadata(meta.clone()),
             ),
             StreamResponse::Message(message),
-            StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: "t1".into(),
-                context_id: "c1".into(),
-                status,
-                metadata: Some(meta.clone()),
-            }),
-            StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
-                task_id: "t1".into(),
-                context_id: "c1".into(),
-                artifact,
-                append: Some(true),
-                last_chunk: Some(false),
-                metadata: Some(meta),
-            }),
+            StreamResponse::StatusUpdate(
+                TaskStatusUpdateEvent::new("t1", "c1", status).with_metadata(meta.clone()),
+            ),
+            StreamResponse::ArtifactUpdate(
+                TaskArtifactUpdateEvent::new("t1", "c1", artifact)
+                    .with_append(true)
+                    .with_last_chunk(false)
+                    .with_metadata(meta),
+            ),
         ];
         // The text differs only where ProtoJSON allows it: integral Struct
         // numbers (1, not 1.0) and explicit false flags. A receiver decoding

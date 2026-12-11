@@ -29,12 +29,11 @@ impl AgentExecutor for ThreeSteps {
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
         let status = |state| TaskStatus::new(state).with_timestamp(chrono::Utc::now());
         let update = |state| {
-            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
-                task_id: ctx.task_id.clone(),
-                context_id: ctx.context_id.clone(),
-                status: status(state),
-                metadata: None,
-            }))
+            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                status(state),
+            )))
         };
         let events = vec![
             Ok(StreamResponse::Task(Task::new(
