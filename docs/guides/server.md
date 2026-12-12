@@ -97,14 +97,16 @@ Three things in that signature are worth more than a skim:
   stale one with `task_store::conflict`, in the same atomic step as the write,
   and refuses a second `create` of an id the same way. The handler writes over
   the version it last saw, so two servers sharing a store cannot overwrite each
-  other: the later write fails, and its execution ends with the conflict. The
-  version is the store's own, such as a row version, not the task's
-  `generation`.
-- **`begin_cancel` exists to close a race.** Checking that a task is not
-  terminal and then writing the transition is a check-then-act race between two
-  concurrent cancels. The method must perform both under one lock or one
-  transaction, and move the version; `InMemoryTaskStore` holds its write lock
-  across both.
+  other. On a conflict it reads the task again and applies its change once
+  more, over the other server's. A message that continues a task is the
+  exception: it was accepted for the task as read, so it fails with the
+  conflict, before its turn runs. The version is the store's own, such as a row
+  version, not the task's `generation`.
+- **`begin_cancel` closes a race.** Checking that a task is not terminal and
+  then writing the transition is a check-then-act race between two concurrent
+  cancels. The method must perform both under one lock or one transaction, and
+  move the version; `InMemoryTaskStore` holds its write lock across both.
+  `DefaultRequestHandler` no longer calls it, and cancels with `update`.
 - **`get` returns `Option`, not an error, for a missing task.** Absence is a
   normal answer; an error means the store itself failed.
 
