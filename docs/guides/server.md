@@ -74,6 +74,14 @@ events is narrower, and worth knowing before you write one:
 - **A terminal task takes no new message.** `SendMessage` for a task that has
   already reached a terminal state is refused with "has already reached a
   terminal state" instead of restarting it.
+- **A follow-up can name the generation it expects.** A 1.1 caller may set
+  `ifGenerationMatch` on a message that continues a task. If the task is at
+  another generation, the message is refused with `TaskGenerationMismatchError`
+  (JSON-RPC -32010, HTTP 409, gRPC `ABORTED`) before its turn runs, and before
+  it could be refused as busy or ended. The check is part of the write that
+  saves the message, so of two clients that send the same generation one wins,
+  on one server or on several sharing a store. A message that creates a task,
+  or comes from a 1.0 caller, is not checked.
 
 [`InMemoryTaskStore`](https://docs.rs/a2a-server-lf/latest/a2a_server/task_store/struct.InMemoryTaskStore.html)
 keeps every task it is given for the life of the process.
@@ -100,8 +108,9 @@ Three things in that signature are worth more than a skim:
   other. On a conflict it reads the task again and applies its change once
   more, over the other server's. A message that continues a task is the
   exception: it was accepted for the task as read, so it fails with the
-  conflict, before its turn runs. The version is the store's own, such as a row
-  version, not the task's `generation`.
+  conflict, or with the generation mismatch when it named a generation, before
+  its turn runs. The version is the store's own, such as a row version, not the
+  task's `generation`.
 - **`begin_cancel` closes a race.** Checking that a task is not terminal and
   then writing the transition is a check-then-act race between two concurrent
   cancels. The method must perform both under one lock or one transaction, and

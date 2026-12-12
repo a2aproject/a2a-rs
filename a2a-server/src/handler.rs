@@ -20,7 +20,9 @@ use crate::compat;
 use crate::middleware::{CallContext, ServiceParams};
 use crate::pagination::{resolve_page_offset, resolve_page_size};
 use crate::task_store::{StoredTask, apply_history_length};
-use crate::writer::{Committed, Mutation, Precondition, TaskLock, TaskLocks, TaskWriter};
+use crate::writer::{
+    Committed, Mutation, Precondition, TaskLock, TaskLocks, TaskWriter, check_generation,
+};
 
 const EXECUTION_BUFFER_CAPACITY: usize = 32;
 
@@ -1305,6 +1307,7 @@ impl DefaultRequestHandler {
     async fn prepare_task_for_execution(
         &self,
         req: &SendMessageRequest,
+        if_generation_match: Option<i64>,
     ) -> Result<(Task, Option<StoredTask>, String), A2AError> {
         // A2A §3.4.2: a client-provided taskId MUST reference an existing task,
         // and client-provided ids for *creating* tasks are not supported. Only
@@ -1316,6 +1319,10 @@ impl DefaultRequestHandler {
         let stored = self.task_store.get(&task_id).await?;
         if stored.is_none() && req.message.task_id.is_some() {
             return Err(A2AError::task_not_found(&task_id));
+        }
+        // §3.2.2: a stale generation is refused as such, a terminal task's too.
+        if let (Some(stored), Some(expected)) = (&stored, if_generation_match) {
+            check_generation(&stored.task, expected)?;
         }
         if stored
             .as_ref()
@@ -1413,6 +1420,13 @@ impl DefaultRequestHandler {
             )));
         }
         self.validate_content_types(&req.message)?;
+        // §3.2.2: a 1.1 caller's precondition on the task the message
+        // continues. A new task ignores it.
+        let if_generation_match = req
+            .configuration
+            .as_ref()
+            .and_then(|configuration| configuration.if_generation_match)
+            .filter(|_| compat::checks_if_generation_match(ctx.version));
         // A continuation reads the task and registers its execution under the
         // task's admission lock: another turn of the task cannot run between
         // the read and the registration.
@@ -1428,6 +1442,11 @@ impl DefaultRequestHandler {
                     // A task its first event has yet to create is not found,
                     // which the read below reports.
                     if active.has_task().await && !active.gave_way().await {
+                        // A stale generation is refused as such, not as busy.
+                        if let Some(expected) = if_generation_match {
+                            let task = self.load_task(task_id).await?;
+                            check_generation(&task, expected)?;
+                        }
                         return Err(A2AError::invalid_request(format!(
                             "task execution is already in progress: {task_id}"
                         )));
@@ -1437,7 +1456,9 @@ impl DefaultRequestHandler {
             }
             None => None,
         };
-        let (task, stored, context_id) = self.prepare_task_for_execution(&req).await?;
+        let (task, stored, context_id) = self
+            .prepare_task_for_execution(&req, if_generation_match)
+            .await?;
         let task_id = task.id.clone();
         let push_config = self.request_push_config(&task_id, &req, ctx.version)?;
         // A continuation's task exists; a new one waits for its first event.
@@ -1450,13 +1471,21 @@ impl DefaultRequestHandler {
                 // Saved on arrival, over the task as admitted: a message that
                 // another process saved first moved it on, and this one fails.
                 // Its `MessageUpdate` reaches streams once they are task-scoped.
+                // A client's generation is checked in the same write.
+                let precondition = match if_generation_match {
+                    Some(generation) => Precondition::Generation {
+                        generation,
+                        version: stored.version,
+                    },
+                    None => Precondition::Version(stored.version),
+                };
                 let committed = self
                     .writer
                     .commit(
                         self.task_store.as_ref(),
                         &task_id,
                         Some(stored.clone()),
-                        Precondition::Version(stored.version),
+                        precondition,
                         vec![Mutation::ClientMessage(req.message.clone())],
                     )
                     .await?;

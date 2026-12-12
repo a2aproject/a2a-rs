@@ -351,6 +351,25 @@ pub(crate) enum Precondition {
     Cancelable,
     /// The task is still at this version: the caller decided on that read.
     Version(TaskVersion),
+    /// A client's `ifGenerationMatch` (§3.2.2): the task is at `generation`,
+    /// then still at `version`. Always checked over a fresh read.
+    Generation {
+        generation: i64,
+        version: TaskVersion,
+    },
+}
+
+/// Whether the task is at `expected`, the generation a client named in
+/// `ifGenerationMatch` (§3.2.2). A task saved before 1.1 is at 0.
+pub(crate) fn check_generation(task: &Task, expected: i64) -> Result<(), A2AError> {
+    let current = task.generation.unwrap_or(0);
+    if current == expected {
+        Ok(())
+    } else {
+        Err(A2AError::task_generation_mismatch(
+            &task.id, expected, current,
+        ))
+    }
 }
 
 impl Precondition {
@@ -371,6 +390,13 @@ impl Precondition {
                 Err(A2AError::task_not_cancelable(&task.id))
             }
             Precondition::Version(version) if stored.version != version => Err(conflict(&task.id)),
+            Precondition::Generation {
+                generation,
+                version,
+            } => {
+                check_generation(task, generation)?;
+                Precondition::Version(version).check(stored, mutations)
+            }
             _ => Ok(()),
         }
     }
@@ -432,6 +458,7 @@ impl TaskWriter {
     /// `precondition`. They apply over `known`, the task as the caller last
     /// read or wrote it, or over a fresh read when there is none. A conflict,
     /// another writer's change since, reads the task again and retries once.
+    /// A [`Precondition::Generation`] ignores `known` and reads the task.
     pub(crate) async fn commit(
         &self,
         store: &dyn TaskStore,
@@ -441,7 +468,8 @@ impl TaskWriter {
         mutations: Vec<Mutation>,
     ) -> Result<Committed, A2AError> {
         let _lock = self.locks.lock(task_id).await;
-        let mut known = known;
+        // A client's generation is compared with the task as stored now.
+        let mut known = known.filter(|_| !matches!(precondition, Precondition::Generation { .. }));
         let mut retried = false;
         loop {
             let stored = match known.take() {
@@ -937,5 +965,135 @@ mod tests {
         drop(first);
         drop(second);
         assert!(locks.is_empty());
+    }
+
+    fn answer(generation: i64, version: TaskVersion) -> (Precondition, Vec<Mutation>) {
+        let precondition = Precondition::Generation {
+            generation,
+            version,
+        };
+        (precondition, vec![Mutation::ClientMessage(user("that"))])
+    }
+
+    // §3.2.2: a client's generation is compared with the task as stored now,
+    // not as the caller read it.
+    #[tokio::test]
+    async fn a_generation_is_checked_over_a_fresh_read() {
+        let store = InMemoryTaskStore::new();
+        let read = stored(&store, TaskState::InputRequired).await;
+        let writer = writer();
+        let commit = |(precondition, mutations)| {
+            writer.commit(&store, "t", Some(read.clone()), precondition, mutations)
+        };
+        let first = commit(answer(1, read.version)).await.unwrap();
+        // Checked over `read`, at 1, this one would fail.
+        let second = commit(answer(2, first.stored.version)).await.unwrap();
+        assert_eq!(second.stored.task.generation, Some(3));
+
+        let error = commit(answer(2, second.stored.version)).await.unwrap_err();
+        assert_eq!(error.code, error_code::TASK_GENERATION_MISMATCH);
+        assert_eq!(
+            error.message,
+            "task generation mismatch: expected 2 but current generation is 3"
+        );
+        // A matching generation still needs the version the caller read.
+        let error = commit(answer(3, first.stored.version)).await.unwrap_err();
+        assert!(is_conflict(&error), "{error:?}");
+
+        // A task saved before 1.1 is at 0.
+        let mut task = created();
+        task.generation = None;
+        assert!(check_generation(&task, 0).is_ok());
+        let error = check_generation(&task, 1).unwrap_err();
+        assert!(error.message.ends_with("current generation is 0"));
+    }
+
+    /// The in-memory store; its next `armed` updates wait for each other, so
+    /// racing writers have all read the task before any writes it.
+    struct BarrierStore {
+        inner: InMemoryTaskStore,
+        barrier: tokio::sync::Barrier,
+        armed: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskStore for BarrierStore {
+        async fn create(&self, task: &Task) -> Result<TaskVersion, A2AError> {
+            self.inner.create(task).await
+        }
+
+        async fn update(
+            &self,
+            task: &Task,
+            expected: TaskVersion,
+        ) -> Result<TaskVersion, A2AError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            // Takes one of the armed waits, if any is left.
+            let mut armed = self.armed.load(SeqCst);
+            while armed > 0 {
+                match self
+                    .armed
+                    .compare_exchange(armed, armed - 1, SeqCst, SeqCst)
+                {
+                    Ok(_) => break,
+                    Err(seen) => armed = seen,
+                }
+            }
+            if armed > 0 {
+                self.barrier.wait().await;
+            }
+            self.inner.update(task, expected).await
+        }
+
+        async fn get(&self, id: &str) -> Result<Option<StoredTask>, A2AError> {
+            self.inner.get(id).await
+        }
+
+        async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
+            self.inner.list(req).await
+        }
+
+        async fn begin_cancel(&self, id: &str) -> Result<Task, A2AError> {
+            self.inner.begin_cancel(id).await
+        }
+    }
+
+    // Two answers with one generation: through one writer, its lock orders
+    // them; through two on one store, as in two processes, the loser's
+    // conflict reads the task again and finds the winner's message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_answers_with_one_generation_have_one_winner() {
+        for processes in [1, 2] {
+            let store = BarrierStore {
+                inner: InMemoryTaskStore::new(),
+                barrier: tokio::sync::Barrier::new(2),
+                armed: (if processes == 2 { 2 } else { 0 }).into(),
+            };
+            let read = stored(&store.inner, TaskState::InputRequired).await;
+            let writers = [writer(), writer()];
+            let second = &writers[processes - 1];
+            let (a, b) = tokio::join!(
+                {
+                    let (precondition, mutations) = answer(1, read.version);
+                    writers[0].commit(&store, "t", None, precondition, mutations)
+                },
+                {
+                    let (precondition, mutations) = answer(1, read.version);
+                    second.commit(&store, "t", None, precondition, mutations)
+                },
+            );
+            let error = match (a, b) {
+                (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
+                other => panic!("{processes} processes: {other:?}"),
+            };
+            assert_eq!(error.code, error_code::TASK_GENERATION_MISMATCH);
+            assert!(
+                error
+                    .message
+                    .ends_with("expected 1 but current generation is 2")
+            );
+            let task = store.get("t").await.unwrap().unwrap().task;
+            assert_eq!(task.generation, Some(2), "{processes} processes");
+        }
     }
 }
