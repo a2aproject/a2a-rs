@@ -3,23 +3,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Agent Card validation against the vendored A2A JSON Schema (§10.1).
 
-use std::collections::HashMap;
-
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-/// The canonical A2A schema bundle, vendored byte-identical to upstream so a
-/// reviewer can diff it. Its `$ref`s are retargeted at load time rather than
-/// in the file, keeping the copy honest.
+/// The A2A schema bundle, regenerated from the pinned proto by
+/// `scripts/sync_card_schema.sh` with upstream's own generator, so it matches
+/// what the A2A docs site publishes and a reviewer can diff it.
 const BUNDLE: &str = include_str!("../schema/a2a.json");
 
 /// Which A2A the vendored bundle came from: "valid" says nothing without
 /// naming what it was valid against.
-pub const SCHEMA_A2A_VERSION: &str = "v1.0.1-48-g2b93e318";
+pub const SCHEMA_A2A_VERSION: &str = "v1.1.0-rc-8-g97914c1b";
 
-/// The bundle's name for an Agent Card. Its definitions are spaced words
-/// rather than type names.
-const AGENT_CARD: &str = "Agent Card";
+/// The bundle's name for an Agent Card.
+const AGENT_CARD: &str = "AgentCard";
+
+const DEFS_PREFIX: &str = "#/$defs/";
 
 /// One schema violation, located by JSON pointer into the card.
 ///
@@ -33,59 +32,26 @@ pub struct Violation {
     pub message: String,
 }
 
-/// Normalised key for matching a `$ref` filename to a definition name:
-/// upstream spells the same type `APIKeySecurityScheme` in a ref and
-/// `API Key Security Scheme` in a definition, and its own splitting is not
-/// consistent (`Authorization CodeO Auth Flow`), so compare on letters alone.
-fn normalise(name: &str) -> String {
-    name.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
-
-/// The normalised key a `$ref` names, if the bundle has a definition for it.
-///
-/// A ref is one of two shapes: an internal `#/definitions/Agent Card`
-/// (the bundle's own definitions cross-reference each other this way), or an
-/// external sibling file the bundle does not ship
-/// (`a2a.v1.AgentSkill.jsonschema.json`, `google.protobuf.Struct.jsonschema.json`).
-/// Both name a definition by a spelling that differs from its key, so both
-/// are redirected to the same normalised key the definitions are rehoused
-/// under -- which also sidesteps the definitions' names containing spaces,
-/// not legal in a URI fragment (`#/definitions/Agent Card` does not parse).
-fn definition_key(reference: &str, index: &HashMap<String, String>) -> Option<String> {
-    let name = reference
-        .strip_prefix("#/definitions/")
-        .unwrap_or(reference);
-    let base = name.strip_suffix(".jsonschema.json").unwrap_or(name);
-    let type_name = base.rsplit('.').next()?;
-    let key = normalise(type_name);
-    index.contains_key(&key).then_some(key)
-}
-
-/// Rewrites every `$ref` -- internal or external -- to the matching
-/// normalised key. Returns the refs it could not place, so a bundle update
-/// cannot silently leave part of the card unvalidated.
-fn retarget_refs(node: &mut Value, index: &HashMap<String, String>, unresolved: &mut Vec<String>) {
+/// Collects every `$ref` that does not name one of `defs`, so a bundle
+/// update cannot silently leave part of the card unvalidated.
+fn unresolved_refs(node: &Value, defs: &Map<String, Value>, unresolved: &mut Vec<String>) {
     match node {
         Value::Object(map) => {
             if let Some(Value::String(reference)) = map.get("$ref") {
-                match definition_key(reference, index) {
-                    Some(key) => {
-                        let pointer = format!("#/definitions/{key}");
-                        map.insert("$ref".to_string(), Value::String(pointer));
-                    }
-                    None => unresolved.push(reference.clone()),
+                let known = reference
+                    .strip_prefix(DEFS_PREFIX)
+                    .is_some_and(|name| defs.contains_key(name));
+                if !known {
+                    unresolved.push(reference.clone());
                 }
             }
-            for value in map.values_mut() {
-                retarget_refs(value, index, unresolved);
+            for value in map.values() {
+                unresolved_refs(value, defs, unresolved);
             }
         }
         Value::Array(items) => {
             for item in items {
-                retarget_refs(item, index, unresolved);
+                unresolved_refs(item, defs, unresolved);
             }
         }
         _ => {}
@@ -93,10 +59,6 @@ fn retarget_refs(node: &mut Value, index: &HashMap<String, String>, unresolved: 
 }
 
 /// The Agent Card schema, as a self-contained document.
-///
-/// The bundle's definitions are rehoused under normalised, space-free keys
-/// before anything references them, since `Agent Card` and its siblings
-/// cannot appear in a `$ref` as spelled.
 fn agent_card_schema() -> Result<Value, String> {
     let bundle: Value =
         serde_json::from_str(BUNDLE).map_err(|e| format!("vendored schema is not JSON: {e}"))?;
@@ -105,43 +67,28 @@ fn agent_card_schema() -> Result<Value, String> {
 
 /// The guts of [`agent_card_schema`], taking the bundle as a `Value` rather
 /// than reading the vendored file, so its defensive paths -- a bundle update
-/// that drops the `Agent Card` definition, or adds a `$ref` this index can't
-/// place -- are exercised against a deliberately broken fixture instead of
-/// staying dead code no real (i.e. currently valid) bundle would reach.
-fn build_schema(mut bundle: Value) -> Result<Value, String> {
-    let original = bundle
-        .get("definitions")
+/// that drops the `AgentCard` definition, or adds a `$ref` nothing defines --
+/// are exercised against a deliberately broken fixture instead of staying
+/// dead code no real (i.e. currently valid) bundle would reach.
+fn build_schema(bundle: Value) -> Result<Value, String> {
+    let defs = bundle
+        .get("$defs")
         .and_then(Value::as_object)
-        .ok_or("vendored schema has no definitions")?
-        .clone();
-    let index: HashMap<String, String> = original
-        .keys()
-        .map(|name| (normalise(name), name.clone()))
-        .collect();
-
-    let card_key = normalise(AGENT_CARD);
-    if !index.contains_key(&card_key) {
+        .ok_or("vendored schema has no $defs")?;
+    if !defs.contains_key(AGENT_CARD) {
         return Err(format!("vendored schema has no {AGENT_CARD} definition"));
     }
 
     let mut unresolved = Vec::new();
-    retarget_refs(&mut bundle, &index, &mut unresolved);
+    unresolved_refs(&bundle, defs, &mut unresolved);
     if !unresolved.is_empty() {
         unresolved.sort();
         unresolved.dedup();
         return Err(format!(
-            "vendored schema has unplaceable references: {}",
+            "vendored schema has unresolved references: {}",
             unresolved.join(", ")
         ));
     }
-
-    let rehoused: Map<String, Value> = bundle
-        .get("definitions")
-        .and_then(Value::as_object)
-        .ok_or("vendored schema has no definitions")?
-        .iter()
-        .map(|(name, schema)| (normalise(name), schema.clone()))
-        .collect();
 
     let mut document = Map::new();
     document.insert(
@@ -150,9 +97,9 @@ fn build_schema(mut bundle: Value) -> Result<Value, String> {
     );
     document.insert(
         "$ref".to_string(),
-        Value::String(format!("#/definitions/{card_key}")),
+        Value::String(format!("{DEFS_PREFIX}{AGENT_CARD}")),
     );
-    document.insert("definitions".to_string(), Value::Object(rehoused));
+    document.insert("$defs".to_string(), Value::Object(defs.clone()));
     Ok(Value::Object(document))
 }
 
@@ -197,49 +144,63 @@ mod tests {
         })
     }
 
-    /// The bundle ships refs to sibling files it does not contain, so this is
-    /// the load-bearing step: if a future update adds a type the index cannot
-    /// place, it must fail loudly rather than skip validating that subtree.
     #[test]
     fn every_reference_in_the_bundle_resolves() {
         let schema = agent_card_schema().expect("bundle should load");
-        let rendered = serde_json::to_string(&schema).unwrap();
-        assert!(
-            !rendered.contains(".jsonschema.json"),
-            "an external reference survived retargeting"
-        );
         assert!(jsonschema::validator_for(&schema).is_ok());
     }
 
-    /// The real vendored bundle always has an `Agent Card` definition, so
+    /// The real vendored bundle always has an `AgentCard` definition, so
     /// this defensive check needs a fixture that deliberately lacks one.
     #[test]
     fn a_bundle_missing_the_agent_card_definition_is_rejected() {
         let bundle = json!({
-            "definitions": {
-                "Something Else": {"type": "object"}
+            "$defs": {
+                "SomethingElse": {"type": "object"}
             }
         });
         let error = build_schema(bundle).unwrap_err();
-        assert!(error.contains("Agent Card"), "{error}");
+        assert!(error.contains("AgentCard"), "{error}");
+    }
+
+    #[test]
+    fn a_bundle_without_defs_is_rejected() {
+        let error = build_schema(json!({"definitions": {}})).unwrap_err();
+        assert!(error.contains("$defs"), "{error}");
     }
 
     /// Likewise, the real bundle's refs always resolve; this needs one that
     /// deliberately doesn't.
     #[test]
-    fn a_bundle_with_an_unplaceable_reference_is_rejected() {
+    fn a_bundle_with_an_unresolved_reference_is_rejected() {
         let bundle = json!({
-            "definitions": {
-                "Agent Card": {"$ref": "#/definitions/NoSuchType"}
+            "$defs": {
+                "AgentCard": {"$ref": "#/$defs/NoSuchType"},
+                "Other": {"$ref": "a2a.v1.Other.jsonschema.json"}
             }
         });
         let error = build_schema(bundle).unwrap_err();
         assert!(error.contains("NoSuchType"), "{error}");
+        assert!(error.contains("a2a.v1.Other"), "{error}");
     }
 
     #[test]
     fn a_valid_card_has_no_violations() {
         assert_eq!(validate_agent_card(&valid_card()).unwrap(), vec![]);
+    }
+
+    /// 1.1 adds `capabilities.userArtifacts`; a 1.0 bundle rejects it as
+    /// an unknown property.
+    #[test]
+    fn a_1_1_card_declaring_user_artifacts_is_valid() {
+        let mut card = valid_card();
+        card["capabilities"]["userArtifacts"] = json!(true);
+        assert_eq!(validate_agent_card(&card).unwrap(), vec![]);
+
+        card["capabilities"]["userArtifacts"] = json!("yes");
+        let violations = validate_agent_card(&card).unwrap();
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].path, "/capabilities/userArtifacts");
     }
 
     #[test]
@@ -302,8 +263,20 @@ mod tests {
         );
     }
 
+    /// A spec pin bump must regenerate the bundle with
+    /// `scripts/sync_card_schema.sh` and update the version here.
     #[test]
-    fn the_schema_records_which_a2a_it_came_from() {
-        assert!(SCHEMA_A2A_VERSION.starts_with("v1."));
+    fn the_schema_comes_from_the_pinned_spec() {
+        let pin = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../spec/PIN"))
+            .expect("spec/PIN should be readable");
+        let commit = pin
+            .lines()
+            .find_map(|line| line.strip_prefix("commit="))
+            .expect("spec/PIN should name a commit");
+        let suffix = format!("-g{}", &commit[..8]);
+        assert!(
+            SCHEMA_A2A_VERSION.ends_with(&suffix),
+            "{SCHEMA_A2A_VERSION} is not from the pinned {commit}"
+        );
     }
 }

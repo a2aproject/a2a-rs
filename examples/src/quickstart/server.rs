@@ -10,7 +10,7 @@
 // --8<-- [start:imports]
 use std::sync::Arc;
 
-use a2a_server::agent_card::agent_card_router;
+use a2a_server::agent_card::{agent_card_root_router, agent_card_router};
 use a2a_server::jsonrpc::jsonrpc_router;
 use a2a_server::rest::rest_router;
 use a2a_server::{DefaultRequestHandler, InMemoryTaskStore, StaticAgentCard};
@@ -27,10 +27,17 @@ async fn main() {
     ));
     let card = Arc::new(StaticAgentCard::new(agent_card("http://localhost:9999")));
 
-    // One route per binding, and the card under /.well-known/.
+    // One route per binding, each also serving the card at its own URL,
+    // and the card under /.well-known/.
     let app = axum::Router::new()
-        .nest("/jsonrpc", jsonrpc_router(handler.clone()))
-        .nest("/rest", rest_router(handler))
+        .nest(
+            "/jsonrpc",
+            jsonrpc_router(handler.clone()).merge(agent_card_root_router(card.clone())),
+        )
+        .nest(
+            "/rest",
+            rest_router(handler).merge(agent_card_root_router(card.clone())),
+        )
         .merge(agent_card_router(card));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:9999")

@@ -47,6 +47,33 @@ pub fn agent_card_router<P: AgentCardProducer>(producer: Arc<P>) -> axum::Router
         .with_state(producer)
 }
 
+/// Create an axum router serving the agent card at `GET /`, with the same
+/// headers as [`agent_card_router`]. Merge it into an HTTP transport's router
+/// before nesting that at its `AgentInterface.url` path, so a client holding
+/// only the interface URL can fetch the card (spec §8.1).
+///
+/// ```no_run
+/// # use std::sync::Arc;
+/// # use a2a_server::{RequestHandler, agent_card::*, jsonrpc::jsonrpc_router, rest::rest_router};
+/// fn app<H: RequestHandler, P: AgentCardProducer>(handler: Arc<H>, card: Arc<P>) -> axum::Router {
+///     axum::Router::new()
+///         .nest(
+///             "/jsonrpc",
+///             jsonrpc_router(handler.clone()).merge(agent_card_root_router(card.clone())),
+///         )
+///         .nest(
+///             "/rest",
+///             rest_router(handler).merge(agent_card_root_router(card.clone())),
+///         )
+///         .merge(agent_card_router(card))
+/// }
+/// ```
+pub fn agent_card_root_router<P: AgentCardProducer>(producer: Arc<P>) -> axum::Router {
+    axum::Router::new()
+        .route("/", axum::routing::get(handle_agent_card::<P>))
+        .with_state(producer)
+}
+
 async fn handle_agent_card<P: AgentCardProducer>(
     State(producer): State<Arc<P>>,
     headers: HeaderMap,
@@ -88,8 +115,13 @@ async fn handle_agent_card<P: AgentCardProducer>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jsonrpc::jsonrpc_router;
+    use crate::rest::rest_router;
+    use crate::test_util::CapturingHandler;
     use axum::body::Body;
     use axum::http::Request;
+    use http_body_util::BodyExt;
+    use serde_json::Value;
     use tower::ServiceExt;
 
     fn test_card() -> AgentCard {
@@ -192,5 +224,60 @@ mod tests {
             resp.headers().get("etag").unwrap().to_str().unwrap(),
             "\"1.0\""
         );
+    }
+
+    async fn send(app: &axum::Router, req: Request<Body>) -> (StatusCode, HeaderMap, Value) {
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_the_card_is_served_at_each_http_interface_url() {
+        let (handler, _) = CapturingHandler::new();
+        let card = Arc::new(StaticAgentCard::new(test_card()));
+        let app = axum::Router::new()
+            .nest(
+                "/jsonrpc",
+                jsonrpc_router(handler.clone()).merge(agent_card_root_router(card.clone())),
+            )
+            .nest(
+                "/rest",
+                rest_router(handler).merge(agent_card_root_router(card)),
+            );
+
+        for uri in ["/jsonrpc", "/rest"] {
+            let (status, headers, body) = send(&app, get(uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(body["name"], "TestAgent", "{uri}");
+            assert!(headers.contains_key(header::CACHE_CONTROL), "{uri}");
+            assert!(headers.contains_key(header::ETAG), "{uri}");
+        }
+
+        // The transports still answer beside the card.
+        let rpc = Request::post("/jsonrpc")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("A2A-Version", "1.0")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"ListTasks","params":{}}"#,
+            ))
+            .unwrap();
+        let (status, _, body) = send(&app, rpc).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["result"].is_object(), "{body}");
+
+        let tasks = Request::get("/rest/tasks")
+            .header("A2A-Version", "1.0")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, body) = send(&app, tasks).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.get("name").is_none(), "{body}");
     }
 }

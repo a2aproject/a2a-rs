@@ -25,7 +25,8 @@
 //!    `a2a-grpc` and `a2a-slimrpc` crates.
 //! 4. Serve the agent card at [`WELL_KNOWN_AGENT_CARD_PATH`] with
 //!    [`agent_card::agent_card_router`], from a [`StaticAgentCard`] or your
-//!    own [`AgentCardProducer`].
+//!    own [`AgentCardProducer`]. [`agent_card::agent_card_root_router`] also
+//!    serves it at each HTTP binding's own URL.
 //!
 //! # Also in this crate
 //!
