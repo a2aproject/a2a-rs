@@ -15,8 +15,8 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_MANIFEST = ROOT / "Cargo.toml"
-MACOS_ARM64_TARGET = "aarch64-apple-darwin"
-MACOS_X86_64_TARGET = "x86_64-apple-darwin"
+# Apple Silicon only: Intel Macs build from source with `cargo install`.
+MACOS_TARGET = "aarch64-apple-darwin"
 RELEASE_BASE_URL = "https://github.com/a2aproject/a2a-rs/releases/download"
 
 
@@ -139,8 +139,7 @@ def render_formula(tag: str) -> str:
     homepage = resolve_workspace_value(package, workspace_package, "repository")
     license_id = resolve_workspace_value(package, workspace_package, "license")
 
-    arm64_sha256 = fetch_release_sha256(formula, tag, version, MACOS_ARM64_TARGET)
-    x86_64_sha256 = fetch_release_sha256(formula, tag, version, MACOS_X86_64_TARGET)
+    sha256 = fetch_release_sha256(formula, tag, version, MACOS_TARGET)
 
     archive = f"{RELEASE_BASE_URL}/{formula.tag_prefix}#{{version}}/{formula.binary}-v#{{version}}"
     caveats = ""
@@ -163,20 +162,12 @@ def render_formula(tag: str) -> str:
         f'  desc "{ruby_string(description)}"\n'
         f'  homepage "{ruby_string(homepage)}"\n'
         f'  version "{version}"\n'
+        f'  url "{archive}-{MACOS_TARGET}.tar.gz"\n'
+        f'  sha256 "{sha256}"\n'
         f'  license "{ruby_string(license_id)}"\n'
+        f"\n"
+        f"  depends_on arch: :arm64\n"
         f"  depends_on :macos\n"
-        f"\n"
-        f"  on_macos do\n"
-        f"    on_arm do\n"
-        f'      url "{archive}-{MACOS_ARM64_TARGET}.tar.gz"\n'
-        f'      sha256 "{arm64_sha256}"\n'
-        f"    end\n"
-        f"\n"
-        f"    on_intel do\n"
-        f'      url "{archive}-{MACOS_X86_64_TARGET}.tar.gz"\n'
-        f'      sha256 "{x86_64_sha256}"\n'
-        f"    end\n"
-        f"  end\n"
         f"\n"
         f"  def install\n"
         f'    bin.install "{formula.binary}"\n'

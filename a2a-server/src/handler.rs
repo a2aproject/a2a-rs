@@ -10,14 +10,20 @@ use futures::{
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
-use tokio::sync::{RwLock, broadcast, oneshot};
+use tokio::sync::{OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
+use tokio::time::Instant;
 
 use crate::middleware::ServiceParams;
-use crate::pagination::resolve_page_size;
+use crate::pagination::{resolve_page_offset, resolve_page_size};
 use crate::task_store::apply_history_length;
 
 const EXECUTION_BUFFER_CAPACITY: usize = 32;
+
+/// How long a reply waits, by default, for the turn that asked for input to
+/// end its stream; see [`DefaultRequestHandler::with_input_required_grace`].
+const DEFAULT_INPUT_REQUIRED_GRACE: Duration = Duration::from_secs(5);
 
 /// What a subscription attaches to: the events to come, the task as of the
 /// last event already published, and that event's sequence.
@@ -43,9 +49,28 @@ struct ActiveExecutionState {
     snapshot_task: Option<Task>,
 }
 
+/// Where a registered execution stands for a message that continues its task.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// The executor is at work: the message is refused.
+    Working,
+    /// The executor asked for input; the question is still being stored,
+    /// pushed and published: the message waits.
+    Asked,
+    /// The question is stored, pushed and published, and the executor has
+    /// yet to end its stream: the message waits until `until` at most.
+    Published { until: Instant },
+    /// The execution is no longer registered.
+    Over,
+    /// The driver stopped without deregistering the execution: its executor
+    /// panicked.
+    Abandoned,
+}
+
 struct ActiveExecution {
     sender: broadcast::Sender<ExecutionEvent>,
     state: RwLock<ActiveExecutionState>,
+    turn: watch::Sender<Turn>,
 }
 
 impl ActiveExecution {
@@ -57,7 +82,74 @@ impl ActiveExecution {
                 sequence: 0,
                 snapshot_task: Some(task),
             }),
+            turn: watch::Sender::new(Turn::Working),
         })
+    }
+
+    /// Records where the turn stands as its executor reports a status.
+    fn follow(&self, event: &StreamResponse) {
+        let state = match event {
+            StreamResponse::Task(task) => &task.status.state,
+            StreamResponse::StatusUpdate(update) => &update.status.state,
+            _ => return,
+        };
+        let turn = match state {
+            TaskState::InputRequired => Turn::Asked,
+            _ => Turn::Working,
+        };
+        // `Over` stays: a cancel may have deregistered the execution already.
+        self.turn.send_if_modified(|current| {
+            let changed = *current != Turn::Over && *current != turn;
+            if changed {
+                *current = turn;
+            }
+            changed
+        });
+    }
+
+    /// Starts the grace of a turn whose question has just been published.
+    /// Only a turn still at `Asked`: one that is over or abandoned stays so.
+    fn published(&self, grace: Duration) {
+        // A grace beyond the clock's range leaves the wait unbounded.
+        let Some(until) = Instant::now().checked_add(grace) else {
+            return;
+        };
+        self.turn.send_if_modified(|turn| {
+            let asked = *turn == Turn::Asked;
+            if asked {
+                *turn = Turn::Published { until };
+            }
+            asked
+        });
+    }
+
+    /// Whether a message may continue the task: waits while the turn has
+    /// asked for input, until the turn's grace runs out once the question is
+    /// published, then tells whether the execution deregistered (true) or is
+    /// still registered, its executor back at work, gone or slow to end its
+    /// stream (false).
+    async fn gave_way(&self) -> bool {
+        let mut turn = self.turn.subscribe();
+        loop {
+            let current = *turn.borrow_and_update();
+            let changed = match current {
+                Turn::Over => return true,
+                Turn::Working | Turn::Abandoned => return false,
+                // Storing and pushing the question have bounds of their own.
+                Turn::Asked => turn.changed().await,
+                // Fixed when the question was published: a message that
+                // arrives later is refused at once.
+                Turn::Published { until } => {
+                    match tokio::time::timeout_at(until, turn.changed()).await {
+                        Ok(changed) => changed,
+                        Err(_) => return false,
+                    }
+                }
+            };
+            if changed.is_err() {
+                return false;
+            }
+        }
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ExecutionEvent> {
@@ -123,9 +215,60 @@ struct ExecutionManager {
     /// `subscribe`, alone by `Waiter::drop` and `release`, never across an
     /// await.
     waiting: Mutex<HashMap<TaskId, Vec<oneshot::Sender<Resubscription>>>>,
+    /// One admission lock per task with a message in admission: a message
+    /// that continues a task reads the task and registers its execution under
+    /// it, so no other turn of that task can run between the read and the
+    /// registration. Entries are dropped by the last holder or waiter.
+    admissions: Mutex<HashMap<TaskId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Holds a task's admission lock; see `ExecutionManager::admissions`.
+struct Admission {
+    manager: Arc<ExecutionManager>,
+    task_id: TaskId,
+    /// `None` while the lock is awaited.
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut admissions = self
+            .manager
+            .admissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // This holder's reference is gone, and new ones are only taken under
+        // the map's lock: the map alone means nobody holds or waits.
+        if admissions
+            .get(&self.task_id)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            admissions.remove(&self.task_id);
+        }
+    }
 }
 
 impl ExecutionManager {
+    async fn admit(self: &Arc<Self>, task_id: &str) -> Admission {
+        let lock = {
+            let mut admissions = self
+                .admissions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(admissions.entry(task_id.to_owned()).or_default())
+        };
+        // Built before the wait, so a waiter dropped at any point, even with
+        // the lock just handed to it, still clears its entry.
+        let mut admission = Admission {
+            manager: Arc::clone(self),
+            task_id: task_id.to_owned(),
+            guard: None,
+        };
+        admission.guard = Some(lock.lock_owned().await);
+        admission
+    }
+
     fn waiting(&self) -> MutexGuard<'_, HashMap<TaskId, Vec<oneshot::Sender<Resubscription>>>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -182,12 +325,29 @@ impl ExecutionManager {
 
     /// Ends the subscriptions still waiting for the task's next execution
     /// with its final snapshot: a canceled task has no execution for them to
-    /// follow, and a terminal snapshot closes their streams.
+    /// follow, and a terminal snapshot closes their streams. A cancel takes the
+    /// subscriptions waiting when it starts (`get_or_take_waiting`) and gives
+    /// them its events (`ParkedCancel`); this ends those registered later.
     fn release(&self, task: &Task) {
         let waiting = self.waiting().remove(&task.id).unwrap_or_default();
         for waiter in waiting {
             let (_, events) = broadcast::channel(1);
             let _ = waiter.send((events, Some(task.clone()), 0));
+        }
+    }
+
+    /// The task's registered execution or, when none is registered, the
+    /// subscriptions waiting for its next one, taken out under the registry
+    /// lock: an execution `start`ing concurrently registers under the write
+    /// lock, so it either is found here or finds no waiters to take over.
+    async fn get_or_take_waiting(
+        &self,
+        task_id: &str,
+    ) -> Result<Arc<ActiveExecution>, Vec<oneshot::Sender<Resubscription>>> {
+        let executions = self.executions.read().await;
+        match executions.get(task_id) {
+            Some(active) => Ok(active.clone()),
+            None => Err(self.waiting().remove(task_id).unwrap_or_default()),
         }
     }
 
@@ -198,6 +358,68 @@ impl ExecutionManager {
             .is_some_and(|current| Arc::ptr_eq(current, active));
         if should_remove {
             executions.remove(task_id);
+        }
+        // Under the registry lock: a message that waited for this turn goes
+        // on to its own registration only after this one is gone.
+        active.turn.send_replace(Turn::Over);
+    }
+}
+
+/// Marks a turn abandoned if its driver stops without deregistering the
+/// execution, as when the executor panics: a message that waits for the turn
+/// must not wait for a driver that is gone.
+struct AbandonOnDrop(Arc<ActiveExecution>);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0.turn.send_if_modified(|turn| {
+            let abandoned = *turn != Turn::Over;
+            if abandoned {
+                *turn = Turn::Abandoned;
+            }
+            abandoned
+        });
+    }
+}
+
+/// The subscriptions a cancel took while the task was between turns, and the
+/// cancellation's items for them (§3.5.2: events are broadcast to all active
+/// streams for a task). When dropped, however the cancel ends, each gets the
+/// items in order, as a subscription attached to an execution would. Unless they
+/// end with a terminal event or an error, the committed CANCELED follows as a
+/// status update, as `FinishCancelOnDrop` publishes it to an attached execution
+/// on every exit. Built only when at least one subscription was waiting.
+struct ParkedCancel {
+    waiters: Vec<oneshot::Sender<Resubscription>>,
+    items: Vec<Result<StreamResponse, A2AError>>,
+    /// The task `begin_cancel` returned.
+    task: Task,
+}
+
+impl Drop for ParkedCancel {
+    fn drop(&mut self) {
+        let waiters = std::mem::take(&mut self.waiters);
+        let mut items = std::mem::take(&mut self.items);
+        let closed = items.last().is_some_and(|item| match item {
+            Ok(event) => is_terminal_event(event),
+            Err(_) => true,
+        });
+        if !closed {
+            items.push(Ok(status_update(&self.task)));
+        }
+        let (sender, _) = broadcast::channel(items.len());
+        let receivers: Vec<_> = waiters.iter().map(|_| sender.subscribe()).collect();
+        for (i, item) in items.into_iter().enumerate() {
+            let _ = sender.send(ExecutionEvent {
+                sequence: i as u64 + 1,
+                result: item,
+            });
+        }
+        drop(sender);
+        // No snapshot: the stream already began with the task (see
+        // `subscribe_to_task`, which adds it when this release comes first).
+        for (waiter, receiver) in waiters.into_iter().zip(receivers) {
+            let _ = waiter.send((receiver, None, 0));
         }
     }
 }
@@ -317,6 +539,7 @@ struct ExecutionRuntime {
     push_config_store: Option<Arc<dyn crate::PushConfigStore>>,
     push_sender: Option<Arc<crate::HttpPushSender>>,
     execution_manager: Arc<ExecutionManager>,
+    input_required_grace: Duration,
 }
 
 struct SubscriptionState {
@@ -523,6 +746,23 @@ fn status_update(task: &Task) -> StreamResponse {
     })
 }
 
+/// A subscription released by a cancel between turns before its stream began:
+/// the task as read first (§3.1.6), then the cancellation's events. A task
+/// already terminal ends the stream, as a terminal snapshot does in
+/// [`subscription_stream`] (§3.1.6: the stream terminates at a terminal state).
+fn task_then_events(
+    task: Task,
+    receiver: broadcast::Receiver<ExecutionEvent>,
+    sequence: u64,
+) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+    if task.status.state.is_terminal() {
+        return stream::once(async move { Ok(StreamResponse::Task(task)) }).boxed();
+    }
+    stream::once(async move { Ok(StreamResponse::Task(task)) })
+        .chain(subscription_stream(receiver, None, sequence))
+        .boxed()
+}
+
 fn subscription_stream(
     receiver: broadcast::Receiver<ExecutionEvent>,
     snapshot_task: Option<Task>,
@@ -614,6 +854,7 @@ async fn drive_execution(
     active: Arc<ActiveExecution>,
     exec_ctx: crate::ExecutorContext,
 ) {
+    let _abandon = AbandonOnDrop(Arc::clone(&active));
     let mut current_task = {
         let state = active.state.read().await;
         state.snapshot_task.clone()
@@ -638,6 +879,9 @@ async fn drive_execution(
                 answered = message;
                 tracked |= !message;
                 backfill_status_timestamp(&mut event);
+                // Before the status is stored, so a reply to it finds the turn
+                // at `Asked`.
+                active.follow(&event);
                 match apply_event_to_task(runtime.task_store.as_ref(), current_task.clone(), &event)
                     .await
                 {
@@ -655,6 +899,8 @@ async fn drive_execution(
                             break;
                         }
                         active.publish(Ok(&event), updated_task).await;
+                        // Only now: a slow push must not use up the grace.
+                        active.published(runtime.input_required_grace);
                         if is_terminal_event(&event) {
                             break;
                         }
@@ -783,6 +1029,7 @@ pub struct DefaultRequestHandler {
     default_input_modes: Vec<String>,
     authorizer: Option<Arc<dyn RequestAuthorizer>>,
     extended_agent_card: Option<Arc<dyn ExtendedAgentCardResolver>>,
+    input_required_grace: Duration,
 }
 
 /// Supplies the authenticated extended Agent Card (§12.4, §10.1).
@@ -818,6 +1065,7 @@ impl DefaultRequestHandler {
             default_input_modes: Vec::new(),
             authorizer: None,
             extended_agent_card: None,
+            input_required_grace: DEFAULT_INPUT_REQUIRED_GRACE,
         }
     }
 
@@ -913,6 +1161,21 @@ impl DefaultRequestHandler {
     /// embedders that never call this see no change in behavior.
     pub fn with_default_input_modes(mut self, modes: impl Into<Vec<String>>) -> Self {
         self.default_input_modes = modes.into();
+        self
+    }
+
+    /// How long a reply to a task in `INPUT_REQUIRED` waits for the turn
+    /// that asked to end its executor's stream, counted from when the
+    /// question is published to subscribers. Storing and pushing the
+    /// question come before and do not count. A reply still waiting when the
+    /// grace runs out, or arriving after it, is refused as in progress, and
+    /// so is one whose turn goes back to work meanwhile. Zero refuses a
+    /// reply as soon as the question is published while the stream is still
+    /// open. Each question the turn publishes starts the grace again. A
+    /// grace too long to add to the clock leaves the wait unbounded.
+    /// Defaults to 5 seconds.
+    pub fn with_input_required_grace(mut self, grace: Duration) -> Self {
+        self.input_required_grace = grace;
         self
     }
 
@@ -1111,10 +1374,33 @@ impl DefaultRequestHandler {
             )));
         }
         self.validate_content_types(&req.message)?;
+        // A continuation reads the task and registers its execution under the
+        // task's admission lock: another turn of the task cannot run between
+        // the read and the registration.
+        // The registry is checked first: while an earlier turn runs, its
+        // events could be persisted between this read and the registration.
+        // A turn that asked for input stays registered until its executor
+        // ends its stream; a reply waits for that, within the grace, instead
+        // of being refused. Refused, it drops the admission with it.
+        let admission = match req.message.task_id.as_deref() {
+            Some(task_id) => {
+                let admission = self.execution_manager.admit(task_id).await;
+                if let Some(active) = self.execution_manager.get(task_id).await {
+                    if !active.gave_way().await {
+                        return Err(A2AError::invalid_request(format!(
+                            "task execution is already in progress: {task_id}"
+                        )));
+                    }
+                }
+                Some(admission)
+            }
+            None => None,
+        };
         let (task, stored_task, context_id) = self.prepare_task_for_execution(&req).await?;
         let task_id = task.id.clone();
         self.save_request_push_config(&task_id, &req).await?;
         let active = self.execution_manager.start(task.clone()).await?;
+        drop(admission);
         let receiver = active.subscribe();
 
         let exec_ctx = crate::ExecutorContext {
@@ -1138,6 +1424,7 @@ impl DefaultRequestHandler {
             push_config_store: self.push_config_store.clone(),
             push_sender: self.push_sender.clone(),
             execution_manager: Arc::clone(&self.execution_manager),
+            input_required_grace: self.input_required_grace,
         };
         let active_execution = active.clone();
         let execution_task_id = task_id.clone();
@@ -1333,7 +1620,19 @@ impl RequestHandler for DefaultRequestHandler {
             armed: true,
             runtime: tokio::runtime::Handle::try_current().ok(),
         };
-        let active_execution = self.execution_manager.get(&req.id).await;
+        let (active_execution, mut parked) =
+            match self.execution_manager.get_or_take_waiting(&req.id).await {
+                Ok(active) => (Some(active), None),
+                Err(waiters) if waiters.is_empty() => (None, None),
+                Err(waiters) => (
+                    None,
+                    Some(ParkedCancel {
+                        waiters,
+                        items: Vec::new(),
+                        task: task.clone(),
+                    }),
+                ),
+            };
         finish_cancel_guard.active = active_execution.clone();
 
         let exec_ctx = crate::ExecutorContext {
@@ -1386,6 +1685,8 @@ impl RequestHandler for DefaultRequestHandler {
 
                     if let Some(active) = &active_execution {
                         active.publish(Ok(&event), updated_task).await;
+                    } else if let Some(parked) = &mut parked {
+                        parked.items.push(Ok(event.clone()));
                     }
 
                     if is_terminal_event(&event) {
@@ -1396,6 +1697,8 @@ impl RequestHandler for DefaultRequestHandler {
                 Err(error) => {
                     if let Some(active) = &active_execution {
                         active.publish(Err(&error), None).await;
+                    } else if let Some(parked) = &mut parked {
+                        parked.items.push(Err(error.clone()));
                     }
                     // CANCELED is committed: push it before the error returns,
                     // without letting a failed push replace that error.
@@ -1414,12 +1717,10 @@ impl RequestHandler for DefaultRequestHandler {
         }
 
         finish_cancel_guard.finish(!terminal_pushed).await;
-
-        // A subscription to a task between turns has no execution to follow
-        // into the cancel; the final snapshot ends it. Subscriptions register
-        // before reading the store, so one that read the task before
-        // `begin_cancel` is waiting now, and one that reads it later finds it
-        // terminal.
+        // The subscriptions taken above get the cancellation's events when
+        // `parked` is dropped. One that registers later read the store after
+        // `begin_cancel`, so it finds the task terminal; `release` ends any
+        // still waiting with the final snapshot.
         let task = self.load_task(&req.id).await?;
         // `begin_cancel` committed CANCELED on its own; an executor whose
         // cancel emits no terminal event leaves that update to push here.
@@ -1432,6 +1733,7 @@ impl RequestHandler for DefaultRequestHandler {
             )
             .await?;
         }
+        drop(parked);
         self.execution_manager.release(&task);
         Ok(task)
     }
@@ -1447,6 +1749,14 @@ impl RequestHandler for DefaultRequestHandler {
         // here on attaches this subscription itself, so nothing is missed.
         let mut waiter = self.execution_manager.subscribe(&req.id).await;
         if let Some((receiver, snapshot_task, sequence)) = waiter.attached() {
+            if snapshot_task.is_none() {
+                // Released by a cancel between turns before this stream began:
+                // the Task first (§3.1.6), then the cancellation's events. The
+                // store is read after the cancel, so this Task is CANCELED and
+                // ends the stream (`task_then_events`).
+                let task = self.load_task(&req.id).await?;
+                return Ok(task_then_events(task, receiver, sequence));
+            }
             return Ok(subscription_stream(receiver, snapshot_task, sequence));
         }
 
@@ -1458,6 +1768,11 @@ impl RequestHandler for DefaultRequestHandler {
         // An execution that started while the store was read may have moved
         // the task on already; the waiter has everything it published.
         if let Some((receiver, snapshot_task, sequence)) = waiter.attached() {
+            if snapshot_task.is_none() {
+                // Released by a cancel between turns while the store was read:
+                // the Task first (§3.1.6), then the cancellation's events.
+                return Ok(task_then_events(task, receiver, sequence));
+            }
             return Ok(subscription_stream(receiver, snapshot_task, sequence));
         }
         if task.status.state.is_terminal() {
@@ -1510,13 +1825,7 @@ impl RequestHandler for DefaultRequestHandler {
         // that. PushConfigStore is public, so this clamp is what bounds the
         // response for an implementation with no per-task limit of its own.
         let page_size = resolve_page_size(req.page_size);
-        let start = if let Some(ref token) = req.page_token {
-            token
-                .parse::<usize>()
-                .map_err(|_| A2AError::invalid_params("invalid page token"))?
-        } else {
-            0
-        };
+        let start = resolve_page_offset(req.page_token.as_deref())?;
         let start = start.min(configs.len());
         let end = (start + page_size).min(configs.len());
         let next_page_token = (end < configs.len()).then(|| end.to_string());
@@ -1549,13 +1858,23 @@ impl RequestHandler for DefaultRequestHandler {
                 "the agent card does not declare an extended agent card",
             )
         })?;
-        match &self.extended_agent_card {
-            Some(resolver) => resolver.resolve(params),
-            // A2A defines a code for exactly this condition.
-            // UNSUPPORTED_OPERATION would say the agent does not do extended
-            // cards at all, when the truth is that this deployment has not
-            // configured one — the client can act on that difference.
-            None => Err(A2AError::extended_card_not_configured()),
+        match (
+            &self.extended_agent_card,
+            self.capabilities.extended_agent_card,
+        ) {
+            (Some(resolver), _) => resolver.resolve(params),
+            // A2A defines a code for exactly this condition: the card
+            // declares an extended card, but this deployment has not
+            // configured one. The client can act on that difference.
+            (None, Some(true)) => Err(A2AError::extended_card_not_configured()),
+            // §3.3.4: when `extendedAgentCard` is "false or not present" the
+            // operation MUST be UNSUPPORTED_OPERATION. Undeclared stays
+            // permissive above when a card is configured (no embedder that
+            // serves one breaks); with none configured the call could never
+            // succeed, so it says what the spec says instead.
+            (None, _) => Err(A2AError::unsupported_operation(
+                "the agent card does not declare an extended agent card",
+            )),
         }
     }
 }
@@ -2197,6 +2516,63 @@ mod tests {
         assert_eq!(task.status.state, TaskState::InputRequired);
         assert!(handler.execution_manager.get(&task.id).await.is_none());
         task
+    }
+
+    #[tokio::test]
+    async fn an_admission_dropped_while_waiting_leaves_no_entry() {
+        let manager = Arc::new(ExecutionManager::default());
+        let first = manager.admit("t").await;
+        let mut second = Box::pin(manager.admit("t"));
+        assert!(futures::poll!(&mut second).is_pending());
+
+        // The lock is handed to the waiter, which is dropped before it runs
+        // again.
+        drop(first);
+        drop(second);
+
+        assert!(manager.admissions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_continuation_holds_its_admission_until_it_is_registered() {
+        let handler = Arc::new(make_input_required_handler());
+        let task = task_awaiting_input(&handler).await;
+
+        // Registration takes the registry's write lock, held back here.
+        let registry = handler.execution_manager.executions.read().await;
+        let answer = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            let req = send_req(Some(&task.id), None);
+            async move { handler.send_message(&ServiceParams::new(), req).await }
+        });
+        // Readers queue behind a waiting writer: the answer is at its
+        // registration once a read is no longer granted.
+        timeout(Duration::from_secs(5), async {
+            while handler.execution_manager.executions.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the answer did not reach its registration");
+
+        let mut next = Box::pin(handler.execution_manager.admit(&task.id));
+        assert!(
+            futures::poll!(&mut next).is_pending(),
+            "the admission was released before the execution was registered"
+        );
+        drop(next);
+        drop(registry);
+
+        let answered = timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the answer did not finish")
+            .unwrap()
+            .unwrap();
+        let mut state = None;
+        if let SendMessageResponse::Task(task) = answered {
+            state = Some(task.status.state);
+        }
+        assert_eq!(state, Some(TaskState::Completed));
     }
 
     fn make_message() -> Message {
@@ -4892,13 +5268,14 @@ mod tests {
             .unwrap();
         assert_eq!(canceled.status.state, TaskState::Canceled);
 
-        // The stored task, then the canceled one, and the stream ends.
+        // The stored task, then the executor's CANCELED update, and the stream ends.
+        // §3.5.2: "Events MUST be broadcast to all active streams for that task".
         let events: Vec<_> = timeout(Duration::from_secs(5), subscription.collect())
             .await
             .expect("the subscription outlived the canceled task");
         assert!(matches!(
             events.as_slice(),
-            [Ok(StreamResponse::Task(stored)), Ok(StreamResponse::Task(last))]
+            [Ok(StreamResponse::Task(stored)), Ok(StreamResponse::StatusUpdate(last))]
                 if stored.status.state == TaskState::InputRequired
                     && last.status.state == TaskState::Canceled
         ));
@@ -4914,6 +5291,7 @@ mod tests {
                 error_code::INVALID_AGENT_RESPONSE,
             ),
         ] {
+            let fails = matches!(cancel, Cancel::Fails);
             let handler = DefaultRequestHandler::new(
                 InputRequiredExecutor { cancel },
                 InMemoryTaskStore::new(),
@@ -4948,14 +5326,869 @@ mod tests {
             let events: Vec<_> = timeout(Duration::from_secs(5), subscription.collect())
                 .await
                 .expect("the subscription outlived the canceled task");
-            assert!(matches!(
-                events.as_slice(),
-                [Ok(StreamResponse::Task(stored)), Ok(StreamResponse::Task(last))]
-                    if stored.status.state == TaskState::InputRequired
-                        && last.status.state == TaskState::Canceled
-            ));
+            // §3.5.2: the waiting subscription gets what an attached one gets on
+            // the same failure: the executor's error, or, for an inapplicable event, the committed CANCELED; then the stream ends.
+            if fails {
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [Ok(StreamResponse::Task(stored)), Err(error)]
+                            if stored.status.state == TaskState::InputRequired
+                                && error.code == error_code::INTERNAL_ERROR
+                    ),
+                    "{events:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [Ok(StreamResponse::Task(stored)), Ok(StreamResponse::StatusUpdate(last))]
+                            if stored.status.state == TaskState::InputRequired
+                                && last.status.state == TaskState::Canceled
+                    ),
+                    "{events:?}"
+                );
+            }
             assert!(handler.execution_manager.waiting().is_empty());
         }
+    }
+
+    // §3.5.2 (S:668): "Events MUST be broadcast to all active streams for that
+    // task". A cancel between turns gives each subscription waiting for the
+    // task's next turn every event of the cancellation, in order.
+    struct ArtifactThenCancelExecutor;
+
+    impl crate::AgentExecutor for ArtifactThenCancelExecutor {
+        fn execute(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            InputRequiredExecutor {
+                cancel: Cancel::Cancels,
+            }
+            .execute(ctx)
+        }
+
+        fn cancel(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            let artifact = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
+                task_id: ctx.task_id.clone(),
+                context_id: ctx.context_id.clone(),
+                artifact: Artifact {
+                    artifact_id: "cancel-note".into(),
+                    name: None,
+                    description: None,
+                    parts: vec![Part::text("canceling")],
+                    metadata: None,
+                    extensions: None,
+                },
+                append: None,
+                last_chunk: Some(true),
+                metadata: None,
+            });
+            let canceled = StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+                task_id: ctx.task_id,
+                context_id: ctx.context_id,
+                status: TaskStatus {
+                    state: TaskState::Canceled,
+                    message: None,
+                    timestamp: None,
+                },
+                metadata: None,
+            });
+            Box::pin(stream::iter([Ok(artifact), Ok(canceled)]))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancel_between_turns_gives_waiting_subscriptions_all_its_events() {
+        let handler =
+            DefaultRequestHandler::new(ArtifactThenCancelExecutor, InMemoryTaskStore::new());
+        let params = ServiceParams::new();
+        let task = task_awaiting_input(&handler).await;
+        let mut subscriptions = Vec::new();
+        for _ in 0..2 {
+            subscriptions.push(
+                handler
+                    .subscribe_to_task(
+                        &params,
+                        SubscribeToTaskRequest {
+                            id: task.id.clone(),
+                            tenant: None,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let canceled = handler
+            .cancel_task(
+                &params,
+                CancelTaskRequest {
+                    id: task.id.clone(),
+                    metadata: None,
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(canceled.status.state, TaskState::Canceled);
+
+        for subscription in subscriptions {
+            let events: Vec<_> = timeout(Duration::from_secs(5), subscription.collect())
+                .await
+                .expect("the subscription outlived the canceled task");
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [
+                        Ok(StreamResponse::Task(stored)),
+                        Ok(StreamResponse::ArtifactUpdate(update)),
+                        Ok(StreamResponse::StatusUpdate(last)),
+                    ] if stored.status.state == TaskState::InputRequired
+                        && update.artifact.artifact_id == "cancel-note"
+                        && last.status.state == TaskState::Canceled
+                ),
+                "{events:?}"
+            );
+        }
+        assert!(handler.execution_manager.waiting().is_empty());
+    }
+
+    /// Holds the next `get` once armed: it reads the store (before or after
+    /// waiting, as set), signals `entered`, and returns only after `release`.
+    #[derive(Default)]
+    struct StoreGate {
+        armed: std::sync::atomic::AtomicBool,
+        read_after_release: std::sync::atomic::AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+
+    struct GatedTaskStore {
+        inner: InMemoryTaskStore,
+        gate: Arc<StoreGate>,
+    }
+
+    #[async_trait]
+    impl TaskStore for GatedTaskStore {
+        async fn create(&self, task: Task) -> Result<TaskVersion, A2AError> {
+            self.inner.create(task).await
+        }
+
+        async fn update(&self, task: Task) -> Result<TaskVersion, A2AError> {
+            self.inner.update(task).await
+        }
+
+        async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+            if !self.gate.armed.swap(false, Ordering::SeqCst) {
+                return self.inner.get(task_id).await;
+            }
+            if self.gate.read_after_release.load(Ordering::SeqCst) {
+                self.gate.entered.notify_one();
+                self.gate.release.notified().await;
+                self.inner.get(task_id).await
+            } else {
+                let read = self.inner.get(task_id).await;
+                self.gate.entered.notify_one();
+                self.gate.release.notified().await;
+                read
+            }
+        }
+
+        async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
+            self.inner.begin_cancel(task_id).await
+        }
+
+        async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
+            self.inner.list(req).await
+        }
+    }
+
+    // The double's unarmed calls pass through: tasks created through it are
+    // listed through it.
+    #[tokio::test]
+    async fn test_gated_task_store_lists_the_tasks_created_through_it() {
+        let store = GatedTaskStore {
+            inner: InMemoryTaskStore::new(),
+            gate: Arc::new(StoreGate::default()),
+        };
+        store.create(task_with_history("a", "c", 0)).await.unwrap();
+        store.create(task_with_history("b", "c", 0)).await.unwrap();
+        let listed = store
+            .list(&ListTasksRequest {
+                context_id: None,
+                status: None,
+                page_size: None,
+                page_token: None,
+                history_length: None,
+                status_timestamp_after: None,
+                include_artifacts: None,
+                tenant: None,
+            })
+            .await
+            .unwrap();
+        let mut ids: Vec<&str> = listed.tasks.iter().map(|t| t.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["a", "b"]);
+    }
+
+    // A subscription whose waiter a cancel between turns releases while
+    // `subscribe_to_task` reads the store still begins with the Task (§3.1.6),
+    // then gets the cancellation's events (§3.5.2).
+    #[tokio::test]
+    async fn test_subscription_released_by_a_cancel_while_subscribing_starts_with_the_task() {
+        for read_after_release in [false, true] {
+            let gate = Arc::new(StoreGate::default());
+            let handler = Arc::new(DefaultRequestHandler::new(
+                InputRequiredExecutor {
+                    cancel: Cancel::Cancels,
+                },
+                GatedTaskStore {
+                    inner: InMemoryTaskStore::new(),
+                    gate: gate.clone(),
+                },
+            ));
+            let task = task_awaiting_input(&handler).await;
+            gate.read_after_release
+                .store(read_after_release, Ordering::SeqCst);
+            gate.armed.store(true, Ordering::SeqCst);
+            let subscribing = tokio::spawn({
+                let handler = handler.clone();
+                let id = task.id.clone();
+                async move {
+                    handler
+                        .subscribe_to_task(
+                            &ServiceParams::new(),
+                            SubscribeToTaskRequest { id, tenant: None },
+                        )
+                        .await
+                }
+            });
+            // Its waiter is registered: `subscribe_to_task` is reading the store.
+            timeout(Duration::from_secs(5), gate.entered.notified())
+                .await
+                .expect("subscribe_to_task did not read the store");
+
+            let canceled = handler
+                .cancel_task(
+                    &ServiceParams::new(),
+                    CancelTaskRequest {
+                        id: task.id.clone(),
+                        metadata: None,
+                        tenant: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(canceled.status.state, TaskState::Canceled);
+            gate.release.notify_one();
+
+            let subscription = timeout(Duration::from_secs(5), subscribing)
+                .await
+                .expect("subscribe_to_task did not return")
+                .unwrap()
+                .expect("subscribe_to_task failed");
+            let events: Vec<_> = timeout(Duration::from_secs(5), subscription.collect())
+                .await
+                .expect("the subscription outlived the canceled task");
+            if read_after_release {
+                // Read after the cancel committed CANCELED: a stream that opens
+                // with a terminal Task ends there (§3.1.6).
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [Ok(StreamResponse::Task(first))]
+                            if first.status.state == TaskState::Canceled
+                    ),
+                    "{events:?}"
+                );
+            } else {
+                // Read before the cancel: the Task, then the cancellation's events.
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [Ok(StreamResponse::Task(first)), Ok(StreamResponse::StatusUpdate(last))]
+                            if first.status.state == TaskState::InputRequired
+                                && last.status.state == TaskState::Canceled
+                    ),
+                    "{events:?}"
+                );
+            }
+            assert!(handler.execution_manager.waiting().is_empty());
+        }
+    }
+
+    /// Cancels only once `release` is notified, signalling `started` first.
+    struct HeldCancelExecutor {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl crate::AgentExecutor for HeldCancelExecutor {
+        fn execute(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            InputRequiredExecutor {
+                cancel: Cancel::Cancels,
+            }
+            .execute(ctx)
+        }
+
+        fn cancel(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            let (started, release) = (self.started.clone(), self.release.clone());
+            Box::pin(stream::once(async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+                    task_id: ctx.task_id,
+                    context_id: ctx.context_id,
+                    status: TaskStatus {
+                        state: TaskState::Canceled,
+                        message: None,
+                        timestamp: None,
+                    },
+                    metadata: None,
+                }))
+            }))
+        }
+    }
+
+    // A continuation that read the task before the cancel and starts its turn
+    // while the cancel runs between turns does not take the cancel's waiting
+    // subscriptions: they get the cancellation's events (§3.5.2).
+    #[tokio::test]
+    async fn test_turn_started_during_a_cancel_between_turns_leaves_its_subscriptions() {
+        let gate = Arc::new(StoreGate::default());
+        let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let handler = Arc::new(DefaultRequestHandler::new(
+            HeldCancelExecutor {
+                started: started.clone(),
+                release: release.clone(),
+            },
+            GatedTaskStore {
+                inner: InMemoryTaskStore::new(),
+                gate: gate.clone(),
+            },
+        ));
+        let task = task_awaiting_input(&handler).await;
+        let subscription = handler
+            .subscribe_to_task(
+                &ServiceParams::new(),
+                SubscribeToTaskRequest {
+                    id: task.id.clone(),
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // The continuation reads the task awaiting input, then waits.
+        gate.armed.store(true, Ordering::SeqCst);
+        let continuing = tokio::spawn({
+            let handler = handler.clone();
+            let id = task.id.clone();
+            async move {
+                let mut message = make_message();
+                message.task_id = Some(id);
+                handler
+                    .send_message(
+                        &ServiceParams::new(),
+                        SendMessageRequest {
+                            message,
+                            configuration: None,
+                            metadata: None,
+                            tenant: None,
+                        },
+                    )
+                    .await
+            }
+        });
+        timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("the continuation did not read the store");
+
+        // The cancel commits CANCELED, finds no execution, and runs the executor.
+        let canceling = tokio::spawn({
+            let handler = handler.clone();
+            let id = task.id.clone();
+            async move {
+                handler
+                    .cancel_task(
+                        &ServiceParams::new(),
+                        CancelTaskRequest {
+                            id,
+                            metadata: None,
+                            tenant: None,
+                        },
+                    )
+                    .await
+            }
+        });
+        timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the executor's cancel did not start");
+
+        // The continuation starts its turn while the cancel runs.
+        gate.release.notify_one();
+        // Its outcome is not this test's concern, only that it returns.
+        let _continued = timeout(Duration::from_secs(5), continuing)
+            .await
+            .expect("the continuation did not return")
+            .unwrap();
+
+        release.notify_one();
+        let canceled = timeout(Duration::from_secs(5), canceling)
+            .await
+            .expect("the cancel did not return")
+            .unwrap()
+            .unwrap();
+        assert_eq!(canceled.status.state, TaskState::Canceled);
+
+        let events: Vec<_> = timeout(Duration::from_secs(5), subscription.collect())
+            .await
+            .expect("the subscription outlived the canceled task");
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Ok(StreamResponse::Task(stored)), Ok(StreamResponse::StatusUpdate(last))]
+                    if stored.status.state == TaskState::InputRequired
+                        && last.status.state == TaskState::Canceled
+            ),
+            "{events:?}"
+        );
+        let stored = handler
+            .get_task(
+                &ServiceParams::new(),
+                GetTaskRequest {
+                    id: task.id.clone(),
+                    history_length: None,
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored.status.state, TaskState::Canceled);
+        assert!(handler.execution_manager.waiting().is_empty());
+    }
+
+    /// How the cancel of a `PrefixCancelExecutor` goes on after its artifact.
+    enum CancelTail {
+        /// Reports the task canceled.
+        Cancels,
+        /// Fails.
+        Fails,
+        /// Ends without a terminal event.
+        Ends,
+        /// Signals `started`, then never yields again.
+        Pends(Arc<Notify>),
+        /// Emits no artifact: signals `started`, then never yields.
+        PendsAtOnce(Arc<Notify>),
+    }
+
+    /// Runs its turn as `InputRequiredExecutor`. Its cancel emits an artifact
+    /// update, then goes on as `tail` says.
+    struct PrefixCancelExecutor {
+        tail: CancelTail,
+    }
+
+    fn prefix_status(ctx: &ExecutorContext, state: TaskState) -> StreamResponse {
+        StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+            task_id: ctx.task_id.clone(),
+            context_id: ctx.context_id.clone(),
+            status: TaskStatus {
+                state,
+                message: None,
+                timestamp: None,
+            },
+            metadata: None,
+        })
+    }
+
+    /// Signals `started` when first polled, then never yields.
+    fn notify_then_pend(
+        started: Arc<Notify>,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        stream::once(async move {
+            started.notify_one();
+            None
+        })
+        .filter_map(futures::future::ready)
+        .chain(stream::pending())
+        .boxed()
+    }
+
+    impl crate::AgentExecutor for PrefixCancelExecutor {
+        fn execute(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            InputRequiredExecutor {
+                cancel: Cancel::Cancels,
+            }
+            .execute(ctx)
+        }
+
+        fn cancel(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            let artifact = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
+                task_id: ctx.task_id.clone(),
+                context_id: ctx.context_id.clone(),
+                artifact: Artifact {
+                    artifact_id: "cancel-note".into(),
+                    name: None,
+                    description: None,
+                    parts: vec![Part::text("canceling")],
+                    metadata: None,
+                    extensions: None,
+                },
+                append: None,
+                last_chunk: Some(true),
+                metadata: None,
+            });
+            let tail = match &self.tail {
+                CancelTail::PendsAtOnce(started) => return notify_then_pend(started.clone()),
+                CancelTail::Cancels => {
+                    let canceled = prefix_status(&ctx, TaskState::Canceled);
+                    stream::once(async move { Ok(canceled) }).boxed()
+                }
+                CancelTail::Fails => {
+                    stream::once(async { Err(A2AError::internal("cancel failed")) }).boxed()
+                }
+                CancelTail::Ends => stream::empty().boxed(),
+                CancelTail::Pends(started) => notify_then_pend(started.clone()),
+            };
+            stream::once(async move { Ok(artifact) })
+                .chain(tail)
+                .boxed()
+        }
+    }
+
+    /// Lists no push configuration until armed; from the second armed call
+    /// on, one whose loopback URL the sender refuses.
+    struct SecondPushFailsStore {
+        inner: InMemoryPushConfigStore,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        calls: AtomicI32,
+    }
+
+    #[async_trait]
+    impl PushConfigStore for SecondPushFailsStore {
+        async fn save(
+            &self,
+            config: TaskPushNotificationConfig,
+        ) -> Result<TaskPushNotificationConfig, A2AError> {
+            self.inner.save(config).await
+        }
+
+        async fn get(
+            &self,
+            task_id: &str,
+            config_id: &str,
+        ) -> Result<TaskPushNotificationConfig, A2AError> {
+            self.inner.get(task_id, config_id).await
+        }
+
+        async fn list(&self, task_id: &str) -> Result<Vec<TaskPushNotificationConfig>, A2AError> {
+            if !self.armed.load(Ordering::SeqCst) || self.calls.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                return Ok(Vec::new());
+            }
+            Ok(vec![TaskPushNotificationConfig {
+                url: "http://127.0.0.1:9/callback".into(),
+                ..push_config(task_id)
+            }])
+        }
+
+        async fn delete(&self, task_id: &str, config_id: &str) -> Result<(), A2AError> {
+            self.inner.delete(task_id, config_id).await
+        }
+
+        async fn delete_all(&self, task_id: &str) -> Result<(), A2AError> {
+            self.inner.delete_all(task_id).await
+        }
+    }
+
+    fn second_push_fails_store(armed: Arc<std::sync::atomic::AtomicBool>) -> SecondPushFailsStore {
+        SecondPushFailsStore {
+            inner: InMemoryPushConfigStore::new(),
+            armed,
+            calls: AtomicI32::new(0),
+        }
+    }
+
+    // `save`, `get`, `delete` and `delete_all` pass through to the inner
+    // store (its own `list` shows them; the double's `list` is overridden).
+    #[tokio::test]
+    async fn test_second_push_fails_store_passes_save_get_and_deletes_through() {
+        let store = second_push_fails_store(Default::default());
+        let one = push_config("t1");
+        let two = TaskPushNotificationConfig {
+            id: Some("cfg-2".into()),
+            ..push_config("t1")
+        };
+        assert_eq!(store.save(one.clone()).await.unwrap(), one);
+        assert_eq!(store.save(two.clone()).await.unwrap(), two);
+        assert_eq!(store.inner.list("t1").await.unwrap().len(), 2);
+        assert_eq!(store.get("t1", "cfg-1").await.unwrap(), one);
+        assert_eq!(store.get("t1", "cfg-2").await.unwrap(), two);
+        store.delete("t1", "cfg-1").await.unwrap();
+        assert!(store.get("t1", "cfg-1").await.is_err());
+        assert_eq!(store.inner.list("t1").await.unwrap(), vec![two.clone()]);
+        store.delete_all("t1").await.unwrap();
+        assert!(store.get("t1", "cfg-2").await.is_err());
+        assert!(store.inner.list("t1").await.unwrap().is_empty());
+    }
+
+    // The double's own `list`: nothing while unarmed (whatever is saved),
+    // nothing on the first armed call, then the loopback configuration.
+    #[tokio::test]
+    async fn test_second_push_fails_store_lists_the_loopback_config_from_the_second_armed_call() {
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = second_push_fails_store(armed.clone());
+        store.save(push_config("t1")).await.unwrap();
+        assert!(store.list("t1").await.unwrap().is_empty());
+        assert!(store.list("t1").await.unwrap().is_empty());
+        armed.store(true, Ordering::SeqCst);
+        assert!(store.list("t1").await.unwrap().is_empty());
+        let loopback = vec![TaskPushNotificationConfig {
+            url: "http://127.0.0.1:9/callback".into(),
+            ..push_config("t1")
+        }];
+        assert_eq!(store.list("t1").await.unwrap(), loopback);
+        assert_eq!(store.list("t1").await.unwrap(), loopback);
+    }
+
+    async fn subscribe_to(
+        handler: &DefaultRequestHandler,
+        task_id: &str,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        handler
+            .subscribe_to_task(
+                &ServiceParams::new(),
+                SubscribeToTaskRequest {
+                    id: task_id.into(),
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    fn cancel_request(task_id: &str) -> CancelTaskRequest {
+        CancelTaskRequest {
+            id: task_id.into(),
+            metadata: None,
+            tenant: None,
+        }
+    }
+
+    async fn collect_ended(
+        subscription: BoxStream<'static, Result<StreamResponse, A2AError>>,
+    ) -> Vec<Result<StreamResponse, A2AError>> {
+        timeout(Duration::from_secs(5), subscription.collect())
+            .await
+            .expect("the subscription outlived the canceled task")
+    }
+
+    fn is_cancel_note(event: &StreamResponse) -> bool {
+        matches!(event, StreamResponse::ArtifactUpdate(update)
+            if update.artifact.artifact_id == "cancel-note")
+    }
+
+    #[tokio::test]
+    async fn test_parked_cancel_failing_after_an_artifact() {
+        let handler = DefaultRequestHandler::new(
+            PrefixCancelExecutor {
+                tail: CancelTail::Fails,
+            },
+            InMemoryTaskStore::new(),
+        );
+        let task = task_awaiting_input(&handler).await;
+        let subscription = subscribe_to(&handler, &task.id).await;
+        let error = handler
+            .cancel_task(&ServiceParams::new(), cancel_request(&task.id))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::INTERNAL_ERROR);
+        let events = collect_ended(subscription).await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Ok(StreamResponse::Task(stored)), Ok(note), Err(error)]
+                    if stored.status.state == TaskState::InputRequired
+                        && is_cancel_note(note)
+                        && error.code == error_code::INTERNAL_ERROR
+            ),
+            "{events:?}"
+        );
+        assert!(handler.execution_manager.waiting().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_parked_cancel_ending_after_an_artifact() {
+        let handler = DefaultRequestHandler::new(
+            PrefixCancelExecutor {
+                tail: CancelTail::Ends,
+            },
+            InMemoryTaskStore::new(),
+        );
+        let task = task_awaiting_input(&handler).await;
+        let subscription = subscribe_to(&handler, &task.id).await;
+        let canceled = handler
+            .cancel_task(&ServiceParams::new(), cancel_request(&task.id))
+            .await
+            .unwrap();
+        assert_eq!(canceled.status.state, TaskState::Canceled);
+        let events = collect_ended(subscription).await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Ok(StreamResponse::Task(stored)), Ok(note), Ok(StreamResponse::StatusUpdate(last))]
+                    if stored.status.state == TaskState::InputRequired
+                        && is_cancel_note(note)
+                        && last.status.state == TaskState::Canceled
+            ),
+            "{events:?}"
+        );
+        assert!(handler.execution_manager.waiting().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_parked_cancel_push_failing_after_an_artifact() {
+        install_crypto_provider();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let push_store = second_push_fails_store(armed.clone());
+        let handler = DefaultRequestHandler::new(
+            PrefixCancelExecutor {
+                tail: CancelTail::Cancels,
+            },
+            InMemoryTaskStore::new(),
+        )
+        .with_push_notifications(push_store, crate::HttpPushSender::new(None));
+        let task = task_awaiting_input(&handler).await;
+        let subscription = subscribe_to(&handler, &task.id).await;
+        // The artifact's push goes nowhere; CANCELED's push is refused.
+        armed.store(true, Ordering::SeqCst);
+        let error = handler
+            .cancel_task(&ServiceParams::new(), cancel_request(&task.id))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::INVALID_PARAMS, "{error:?}");
+        let events = collect_ended(subscription).await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Ok(StreamResponse::Task(stored)), Ok(note), Ok(StreamResponse::StatusUpdate(last))]
+                    if stored.status.state == TaskState::InputRequired
+                        && is_cancel_note(note)
+                        && last.status.state == TaskState::Canceled
+            ),
+            "{events:?}"
+        );
+        assert!(handler.execution_manager.waiting().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_parked_cancel_dropped_after_an_artifact() {
+        let started = Arc::new(Notify::new());
+        let handler = Arc::new(DefaultRequestHandler::new(
+            PrefixCancelExecutor {
+                tail: CancelTail::Pends(started.clone()),
+            },
+            InMemoryTaskStore::new(),
+        ));
+        let task = task_awaiting_input(&handler).await;
+        let subscription = subscribe_to(&handler, &task.id).await;
+        // The cancel runs until `stop`, which drops it unfinished (`None`).
+        let stop = Arc::new(Notify::new());
+        let canceling = tokio::spawn({
+            let handler = handler.clone();
+            let id = task.id.clone();
+            let stop = stop.clone();
+            async move {
+                let params = ServiceParams::new();
+                let cancel = handler.cancel_task(&params, cancel_request(&id));
+                tokio::select! {
+                    r = cancel => Some(r),
+                    () = stop.notified() => None,
+                }
+            }
+        });
+        // The artifact is handled; the executor's cancel now never yields.
+        timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the executor's cancel did not go past its artifact");
+        stop.notify_one();
+        assert!(canceling.await.unwrap().is_none(), "the cancel finished");
+        let events = collect_ended(subscription).await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Ok(StreamResponse::Task(stored)), Ok(note), Ok(StreamResponse::StatusUpdate(last))]
+                    if stored.status.state == TaskState::InputRequired
+                        && is_cancel_note(note)
+                        && last.status.state == TaskState::Canceled
+            ),
+            "{events:?}"
+        );
+        assert!(handler.execution_manager.waiting().is_empty());
+    }
+
+    // A cancel dropped before its executor yields anything still ends the
+    // parked streams, as this version closes an attached execution's.
+    #[tokio::test]
+    async fn test_parked_cancel_dropped_before_any_event() {
+        let started = Arc::new(Notify::new());
+        let handler = Arc::new(DefaultRequestHandler::new(
+            PrefixCancelExecutor {
+                tail: CancelTail::PendsAtOnce(started.clone()),
+            },
+            InMemoryTaskStore::new(),
+        ));
+        let task = task_awaiting_input(&handler).await;
+        let subscription = subscribe_to(&handler, &task.id).await;
+        // The cancel runs until `stop`, which drops it unfinished (`None`).
+        let stop = Arc::new(Notify::new());
+        let canceling = tokio::spawn({
+            let handler = handler.clone();
+            let id = task.id.clone();
+            let stop = stop.clone();
+            async move {
+                let params = ServiceParams::new();
+                let cancel = handler.cancel_task(&params, cancel_request(&id));
+                tokio::select! {
+                    r = cancel => Some(r),
+                    () = stop.notified() => None,
+                }
+            }
+        });
+        // The executor's cancel is pending and has yielded nothing.
+        timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the executor's cancel was not polled");
+        stop.notify_one();
+        assert!(canceling.await.unwrap().is_none(), "the cancel finished");
+        let events = collect_ended(subscription).await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Ok(StreamResponse::Task(stored)), Ok(StreamResponse::StatusUpdate(last))]
+                    if stored.status.state == TaskState::InputRequired
+                        && last.status.state == TaskState::Canceled
+            ),
+            "{events:?}"
+        );
+        assert!(handler.execution_manager.waiting().is_empty());
     }
 
     #[tokio::test]
@@ -5134,6 +6367,54 @@ mod tests {
             )
             .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_list_push_configs_empty_page_token_is_the_first_page() {
+        install_crypto_provider();
+        let handler = make_handler_with_push_configs();
+        let params = ServiceParams::new();
+        for id in ["cfg-1", "cfg-2"] {
+            handler
+                .create_push_config(
+                    &params,
+                    TaskPushNotificationConfig {
+                        task_id: "t1".into(),
+                        url: "https://example.com/callback".into(),
+                        id: Some(id.into()),
+                        token: None,
+                        authentication: None,
+                        tenant: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let list = |page_token: Option<String>| {
+            handler.list_push_configs(
+                &params,
+                ListTaskPushNotificationConfigsRequest {
+                    task_id: "t1".into(),
+                    page_size: Some(1),
+                    page_token,
+                    tenant: None,
+                },
+            )
+        };
+
+        let first = list(None).await.unwrap();
+        let empty = list(Some(String::new())).await.unwrap();
+
+        let ids = |resp: &ListTaskPushNotificationConfigsResponse| {
+            resp.configs
+                .iter()
+                .map(|c| c.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&empty), ids(&first));
+        assert_eq!(ids(&first), vec![Some("cfg-1".to_string())]);
+        assert_eq!(empty.next_page_token, first.next_page_token);
+        assert!(first.next_page_token.is_some());
     }
 
     #[tokio::test]
@@ -7015,6 +8296,46 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, error_code::EXTENDED_CARD_NOT_CONFIGURED);
         assert_ne!(error.code, error_code::UNSUPPORTED_OPERATION);
+    }
+
+    /// §3.3.4: `extendedAgentCard` "false or not present" MUST answer
+    /// UNSUPPORTED_OPERATION. An embedder that never mentions extended cards
+    /// (the default handler) does not support them, so it must not claim the
+    /// card is merely unconfigured.
+    #[tokio::test]
+    async fn test_undeclared_and_unconfigured_extended_card_is_unsupported() {
+        let error = make_handler()
+            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
+
+        // The same when other capabilities are declared but this one is not.
+        let error = make_handler()
+            .with_capabilities(AgentCapabilities {
+                streaming: Some(true),
+                push_notifications: Some(false),
+                extensions: None,
+                extended_agent_card: None,
+            })
+            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
+    }
+
+    /// Undeclared stays permissive when a card is configured: replacing the
+    /// capabilities after configuring a card (leaving the field `None`) must
+    /// not stop the card from being served.
+    #[tokio::test]
+    async fn test_undeclared_but_configured_extended_card_is_still_served() {
+        let card = make_handler()
+            .with_extended_agent_card(extended_card("secret skills"))
+            .with_capabilities(AgentCapabilities::default())
+            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .await
+            .unwrap();
+        assert_eq!(card.name, "secret skills");
     }
 
     /// The capability gate from #203 runs first: a card declaring

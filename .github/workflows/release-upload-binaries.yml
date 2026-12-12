@@ -7,6 +7,10 @@ name: Upload Release Binaries
 # Builds, signs and attests the binaries of whichever crate the tag names:
 # a2a-cli-v* or a2acli-transport-slimrpc-v*. Callable from release-rust.yml and
 # by hand, to recover a release that never got its binaries.
+#
+# Each target builds on its own native runner. One Linux job then signs,
+# attests and uploads them all, so signing does not depend on what a build
+# runner can install.
 on:
   workflow_call:
     inputs:
@@ -26,13 +30,11 @@ permissions:
   contents: read
 
 jobs:
-  upload-binaries:
-    name: Upload binaries (${{ matrix.name }})
+  build:
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     permissions:
-      contents: write      # gh release upload
-      id-token: write      # cosign keyless signing + provenance, via OIDC
-      attestations: write  # actions/attest-build-provenance
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -46,17 +48,20 @@ jobs:
           - name: macOS arm64
             runner: macos-26
             target: aarch64-apple-darwin
-          - name: macOS x86_64
-            runner: macos-26-intel
-            target: x86_64-apple-darwin
           - name: Windows x86_64
             runner: windows-2025
             target: x86_64-pc-windows-msvc
+          - name: Windows arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
     steps:
+      # The tag, not the branch head: this can run after main has moved on,
+      # and must not ship newer code under an older version's name.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.release_tag }}
+          persist-credentials: false
 
       - name: Setup Rust
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
@@ -76,11 +81,14 @@ jobs:
       - name: Resolve release metadata
         id: metadata
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET: ${{ matrix.target }}
         run: |
           python scripts/resolve_a2acli_release_metadata.py \
             --event-name release \
-            --release-tag "${{ inputs.release_tag }}" \
-            --target "${{ matrix.target }}" \
+            --release-tag "$RELEASE_TAG" \
+            --target "$TARGET" \
             --github-output "$GITHUB_OUTPUT"
 
       - name: Build ${{ steps.metadata.outputs.cargo_package }}
@@ -99,51 +107,56 @@ jobs:
             --output-dir dist \
             --github-output "$GITHUB_OUTPUT"
 
+      - name: Keep the archive for signing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-archive-${{ matrix.target }}
+          path: |
+            ${{ steps.package.outputs.archive_path }}
+            ${{ steps.package.outputs.checksum_path }}
+          if-no-files-found: error
+          retention-days: 1
+
+  # Runs only when every target built, so a release gets all of its binaries
+  # or none, and re-running the failed jobs completes it.
+  sign-and-upload:
+    name: Sign and upload
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write      # gh release upload
+      id-token: write      # cosign keyless signing + provenance, via OIDC
+      attestations: write  # actions/attest-build-provenance
+    steps:
+      # This workflow's own commit, not the tag: the script below is part of
+      # the release process, and an older tag may predate it.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-archive-*
+          merge-multiple: true
+          path: dist
+
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      - name: Sign release archive
-        id: sign
-        shell: bash
-        env:
-          ARCHIVE: ${{ steps.package.outputs.archive_path }}
-        run: |
-          # Keyless: the certificate binds the signature to this workflow's
-          # OIDC identity, so there is no private key to hold or rotate.
-          #
-          # One Sigstore bundle, not the older --output-signature plus
-          # --output-certificate pair: cosign v3 defaults --new-bundle-format
-          # to true, which ignores both of those and writes to --bundle.
-          cosign sign-blob --yes \
-            --bundle "${ARCHIVE}.sigstore.json" \
-            "$ARCHIVE"
-          echo "bundle_path=${ARCHIVE}.sigstore.json" >> "$GITHUB_OUTPUT"
 
       - name: Attest build provenance
         id: provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ${{ steps.package.outputs.archive_path }}
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
 
-      - name: Name the provenance bundle for the release
-        id: provenance_asset
-        shell: bash
-        env:
-          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
-          ARCHIVE: ${{ steps.package.outputs.archive_path }}
-        run: |
-          cp "$BUNDLE" "${ARCHIVE}.intoto.jsonl"
-          echo "path=${ARCHIVE}.intoto.jsonl" >> "$GITHUB_OUTPUT"
-
-      - name: Upload release assets
+      - name: Sign and upload release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          gh release upload "${{ inputs.release_tag }}" \
-            "${{ steps.package.outputs.archive_path }}" \
-            "${{ steps.package.outputs.checksum_path }}" \
-            "${{ steps.sign.outputs.bundle_path }}" \
-            "${{ steps.provenance_asset.outputs.path }}" \
-            --repo "${{ github.repository }}" \
-            --clobber
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          PROVENANCE: ${{ steps.provenance.outputs.bundle-path }}
+        run: scripts/sign_and_upload_release.sh "$RELEASE_TAG" dist "$PROVENANCE"
