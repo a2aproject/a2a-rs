@@ -118,10 +118,8 @@ pub fn a2a_error_to_status(err: &A2AError) -> tonic::Status {
         })
         .filter_map(|detail| {
             if detail.type_url != errordetails::STRUCT_TYPE {
-                tracing::warn!(
-                    type_url = %detail.type_url,
-                    "error detail type has no gRPC encoding, dropping it"
-                );
+                let type_url = &detail.type_url;
+                tracing::warn!(%type_url, "error detail type has no gRPC encoding, dropping it");
                 return None;
             }
             Some(prost_types::Any {
@@ -151,11 +149,8 @@ pub fn a2a_error_to_status(err: &A2AError) -> tonic::Status {
         dropped += 1;
     }
     if dropped > 0 {
-        tracing::warn!(
-            dropped,
-            limit = MAX_ERROR_TRAILER_BYTES,
-            "gRPC error trailers over the size limit, dropping the extra details"
-        );
+        let limit = MAX_ERROR_TRAILER_BYTES;
+        tracing::warn!(dropped, limit, "gRPC trailers too large, dropping details");
     }
     status
 }
