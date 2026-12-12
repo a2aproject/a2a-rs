@@ -8,8 +8,8 @@
 
 use a2a::*;
 use a2a_server::{
-    AgentExecutor, CallContext, DefaultRequestHandler, ExecutorContext, InMemoryTaskStore,
-    RequestHandler,
+    AgentExecutor, CallContext, DefaultRequestHandler, ExecutorContext, HttpPushSender,
+    HttpPushSenderConfig, InMemoryPushConfigStore, InMemoryTaskStore, RequestHandler,
 };
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
@@ -440,4 +440,81 @@ async fn a_message_and_its_artifacts_apply_in_order() {
     assert_eq!(artifact(&stored, "x").start_generation, Some(base + 2));
     assert_eq!(artifact(&stored, "y").start_generation, Some(base + 3));
     assert_eq!(status_text(&stored), Some("artifact-received:y"));
+}
+
+/// Each push a webhook receives, as the event it carries.
+async fn start_hook() -> (String, tokio::sync::mpsc::UnboundedReceiver<StreamResponse>) {
+    let (seen, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let hook = move |body: axum::body::Bytes| async move {
+        seen.send(serde_json::from_slice(&body).unwrap()).unwrap();
+        axum::http::StatusCode::OK
+    };
+    let app = axum::Router::new().route("/hook", axum::routing::post(hook));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (format!("http://{address}/hook"), receiver)
+}
+
+fn pushing_handler() -> DefaultRequestHandler {
+    #[cfg(feature = "rustls-tls")]
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    handler(Some(true)).with_push_notifications(
+        InMemoryPushConfigStore::new(),
+        HttpPushSender::new(Some(HttpPushSenderConfig {
+            validate_urls: false,
+            ..Default::default()
+        })),
+    )
+}
+
+fn pushed_to(url: &str) -> SendMessageConfiguration {
+    let config = TaskPushNotificationConfig::new(String::new(), url);
+    SendMessageConfiguration::default().with_task_push_notification_config(config)
+}
+
+/// A client's artifacts reach the task's webhooks on a later turn too, as
+/// they do with the message that creates the task.
+#[tokio::test]
+async fn the_clients_artifacts_are_pushed_on_every_turn() {
+    let (url, mut seen) = start_hook().await;
+    let handler = pushing_handler();
+    let request = SendMessageRequest::new(message("create"))
+        .with_artifact_updates(vec![update("first", "one")])
+        .with_configuration(pushed_to(&url));
+    let created = send(&handler, request).await;
+    let request =
+        SendMessageRequest::from_artifact_updates(vec![to(&created, update("second", "two"))]);
+    send(&handler, request).await;
+
+    let mut pushed = Vec::new();
+    while pushed.len() < 2 {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), seen.recv())
+            .await
+            .unwrap_or_else(|_| panic!("pushed only {pushed:?}"))
+            .unwrap();
+        if let StreamResponse::ArtifactUpdate(update) = event {
+            pushed.push(update.artifact.artifact_id);
+        }
+    }
+    pushed.sort();
+    assert_eq!(pushed, ["first", "second"]);
+}
+
+/// A refused update leaves no webhook behind: the request's push config is
+/// saved only once its message and artifacts are.
+#[tokio::test]
+async fn a_refused_update_registers_no_webhook() {
+    let handler = pushing_handler();
+    let created = send(&handler, SendMessageRequest::new(message("owned"))).await;
+    let edit = to(&created, update("agent-artifact", "client edit"));
+    let request = SendMessageRequest::new(continuing(&created.id, "edit"))
+        .with_artifact_updates(vec![edit])
+        .with_configuration(pushed_to("http://127.0.0.1:9/hook"));
+    let error = handler.send_message(&v1_1(), request).await.unwrap_err();
+    assert_eq!(error.code, error_code::INVALID_PARAMS);
+
+    let request = ListTaskPushNotificationConfigsRequest::new(&created.id);
+    let listed = handler.list_push_configs(&v1_1(), request).await.unwrap();
+    assert!(listed.configs.is_empty(), "{listed:?}");
 }
