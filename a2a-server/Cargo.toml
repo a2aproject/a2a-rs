@@ -63,4 +63,5 @@ prost = { workspace = true }
 prost-types = { workspace = true }
 protoc-bin-vendored = { workspace = true }
 rustls = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }

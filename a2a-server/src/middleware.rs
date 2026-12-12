@@ -7,6 +7,7 @@ use axum::extract::Query;
 use axum::http::{HeaderMap, Uri};
 use serde_json::Value;
 use std::collections::HashMap;
+use tokio::time::Instant;
 
 /// Service parameters — metadata from HTTP headers or gRPC metadata.
 pub type ServiceParams = HashMap<String, Vec<String>>;
@@ -98,6 +99,10 @@ pub struct CallContext {
     pub service_params: ServiceParams,
     pub tenant: Option<String>,
     pub user: Option<User>,
+    /// When the caller stops waiting for the response, if it said: gRPC
+    /// sets it from `grpc-timeout`; the HTTP bindings set none. A long-poll
+    /// `GetTask` returns before it.
+    pub deadline: Option<Instant>,
 }
 
 impl CallContext {
@@ -109,11 +114,18 @@ impl CallContext {
             service_params: params,
             tenant: None,
             user: None,
+            deadline: None,
         }
     }
 
     pub fn with_version(mut self, version: A2AVersion) -> Self {
         self.version = version;
+        self
+    }
+
+    /// Sets [`deadline`](Self::deadline): when the caller stops waiting.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
         self
     }
 }

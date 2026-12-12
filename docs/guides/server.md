@@ -91,6 +91,18 @@ events is narrower, and worth knowing before you write one:
   request it answers and no other 1.1 stream. A 1.0 caller's stream closes at
   an interrupted state, as the 1.0 specification says, or when its turn ends.
   A stream more than 32 events behind ends with an error.
+- **A 1.1 caller can wait for a change, and resume a stream.** `GetTask` with
+  `currentGeneration` holds the request until the task's generation passes it
+  or the task ends, then returns the task. It waits 30 seconds at most by
+  default (`with_long_poll_timeout`), and returns a second before a gRPC
+  caller's deadline when that comes first. Only this server's writes end the
+  wait early: with several servers on one store, another's write is seen at
+  the timeout. `SubscribeToTask` with `lastSeenGeneration` goes on from that
+  generation with no `Task` snapshot when the caller is at the task's
+  generation, or when the task's channel still keeps every event since: it
+  keeps the last 64 while a turn runs or a stream listens. Otherwise the
+  stream opens with the task, as without the field. A stream that fell behind
+  and ended can resume this way.
 
 [`InMemoryTaskStore`](https://docs.rs/a2a-server-lf/latest/a2a_server/task_store/struct.InMemoryTaskStore.html)
 keeps every task it is given for the life of the process.

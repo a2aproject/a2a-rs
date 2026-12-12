@@ -10,14 +10,15 @@
 //! generation after it (spec §3.2.7, §3.2.8).
 //!
 //! [`TaskWriter`] reads the task, applies changes to it and saves it with the
-//! store's compare-and-swap, one write per task at a time.
+//! store's compare-and-swap, one write per task at a time, and wakes the
+//! long-polls that wait for the task to change.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use a2a::*;
 use chrono::{DateTime, Utc};
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, watch};
 
 use crate::TaskStore;
 use crate::task_store::{StoredTask, TaskVersion, conflict, is_conflict};
@@ -404,6 +405,92 @@ impl Drop for TaskLock {
     }
 }
 
+/// The generation each watched task was last saved at, for the long-polls
+/// that wait on it (§3.2.7). An entry is dropped with its last watcher.
+#[derive(Default)]
+struct GenerationWatches {
+    watches: Mutex<HashMap<TaskId, Watched>>,
+}
+
+/// A task's watch and the number of watchers that keep it.
+struct Watched {
+    sender: watch::Sender<i64>,
+    watchers: usize,
+}
+
+/// Wakes when its task is saved; it misses no save made after it was taken.
+pub(crate) struct GenerationWatch {
+    watches: Arc<GenerationWatches>,
+    task_id: TaskId,
+    receiver: watch::Receiver<i64>,
+}
+
+impl GenerationWatches {
+    fn lock(&self) -> MutexGuard<'_, HashMap<TaskId, Watched>> {
+        self.watches.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Watches the task's saves from now on, opening its watch if needed.
+    fn watch(self: &Arc<Self>, task_id: &str) -> GenerationWatch {
+        let mut watches = self.lock();
+        let watched = watches
+            .entry(task_id.to_owned())
+            .or_insert_with(|| Watched {
+                sender: watch::Sender::new(0),
+                watchers: 0,
+            });
+        watched.watchers += 1;
+        GenerationWatch {
+            watches: Arc::clone(self),
+            task_id: task_id.to_owned(),
+            receiver: watched.sender.subscribe(),
+        }
+    }
+
+    /// Tells the task's watchers, if it has any, that it was saved at
+    /// `generation`.
+    fn saved(&self, task_id: &str, generation: i64) {
+        if let Some(watched) = self.lock().get(task_id) {
+            watched.sender.send_replace(generation);
+        }
+    }
+
+    /// The number of watchers of the task.
+    #[cfg(test)]
+    fn watchers(&self, task_id: &str) -> usize {
+        self.lock()
+            .get(task_id)
+            .map_or(0, |watched| watched.watchers)
+    }
+}
+
+impl GenerationWatch {
+    /// Waits for the task's next save; false if no save can come any more.
+    pub(crate) async fn changed(&mut self) -> bool {
+        self.receiver.changed().await.is_ok()
+    }
+
+    /// The generation of the task's last save seen, 0 before any.
+    #[cfg(test)]
+    fn generation(&self) -> i64 {
+        *self.receiver.borrow()
+    }
+}
+
+impl Drop for GenerationWatch {
+    fn drop(&mut self) {
+        let mut watches = self.watches.lock();
+        // Watchers are counted under the map's lock, so of two dropped at
+        // once the last one removes the entry.
+        if let Some(watched) = watches.get_mut(&self.task_id) {
+            watched.watchers -= 1;
+            if watched.watchers == 0 {
+                watches.remove(&self.task_id);
+            }
+        }
+    }
+}
+
 /// What a write needs to find before it goes ahead.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Precondition {
@@ -487,6 +574,7 @@ impl Committed {
 /// each over the task as stored just before it.
 pub(crate) struct TaskWriter {
     locks: Arc<TaskLocks>,
+    watches: Arc<GenerationWatches>,
     clock: Clock,
 }
 
@@ -494,8 +582,20 @@ impl TaskWriter {
     pub(crate) fn new(clock: Clock) -> Self {
         TaskWriter {
             locks: Arc::default(),
+            watches: Arc::default(),
             clock,
         }
+    }
+
+    /// Watches the task's saves through this writer from now on.
+    pub(crate) fn watch(&self, task_id: &str) -> GenerationWatch {
+        self.watches.watch(task_id)
+    }
+
+    /// The number of watchers of the task.
+    #[cfg(test)]
+    pub(crate) fn watchers(&self, task_id: &str) -> usize {
+        self.watches.watchers(task_id)
     }
 
     /// Saves `task`, new, with `mutations` applied in order: the client's
@@ -521,6 +621,7 @@ impl TaskWriter {
             .map(|mutation| apply(&mut task, mutation, now))
             .collect::<Result<Vec<_>, _>>()?;
         let version = store.create(&task).await?;
+        self.watches.saved(&task.id, task.generation.unwrap_or(0));
         let committed = Committed {
             stored: StoredTask::new(task, version),
             events,
@@ -563,6 +664,7 @@ impl TaskWriter {
                 .collect::<Result<Vec<_>, _>>()?;
             match store.update(&task, stored.version).await {
                 Ok(version) => {
+                    self.watches.saved(task_id, task.generation.unwrap_or(0));
                     return Ok(Committed {
                         stored: StoredTask::new(task, version),
                         events,
@@ -1231,6 +1333,67 @@ mod tests {
         drop(first);
         drop(second);
         assert!(locks.is_empty());
+    }
+
+    // A watch wakes at every save made after it was taken, with the
+    // generation saved; a save made before is not news to it.
+    #[tokio::test]
+    async fn a_watch_wakes_at_every_save_after_it_was_taken() {
+        let store = InMemoryTaskStore::new();
+        let writer = writer();
+        let mut first = writer.watch("t");
+        let task = Task::new("t", "c", TaskStatus::new(TaskState::Submitted));
+        let created = writer.create(&store, task, vec![status(TaskState::Working)]);
+        created.await.unwrap();
+        assert!(first.changed().await);
+        assert_eq!(first.generation(), 2);
+
+        let mut second = writer.watch("t");
+        assert!(futures::poll!(Box::pin(second.changed())).is_pending());
+        let added = vec![artifact("a", "x", false)];
+        writer
+            .commit(&store, "t", None, Precondition::Open, added)
+            .await
+            .unwrap();
+        for watch in [&mut first, &mut second] {
+            assert!(watch.changed().await);
+            assert_eq!(watch.generation(), 3);
+        }
+    }
+
+    // Watchers are counted under the registry's lock: of two dropped at once
+    // on two threads, the last removes the entry. A save opens none.
+    #[tokio::test]
+    async fn the_last_watcher_dropped_removes_the_entry() {
+        let writer = writer();
+        for _ in 0..500 {
+            let watches = [writer.watch("t"), writer.watch("t")];
+            assert_eq!(writer.watchers("t"), 2);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let threads: Vec<_> = watches
+                .into_iter()
+                .map(|watch| {
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        drop(watch);
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert!(writer.watches.lock().is_empty());
+        }
+
+        let store = InMemoryTaskStore::new();
+        stored(&store, TaskState::Working).await;
+        let added = vec![artifact("a", "x", false)];
+        writer
+            .commit(&store, "t", None, Precondition::Open, added)
+            .await
+            .unwrap();
+        assert!(writer.watches.lock().is_empty());
     }
 
     fn answer(generation: i64, version: TaskVersion) -> (Precondition, Vec<Mutation>) {

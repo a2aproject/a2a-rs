@@ -1219,6 +1219,47 @@ mod tests {
         }
     }
 
+    /// `currentGeneration` and `lastSeenGeneration` reach the handler.
+    #[tokio::test]
+    async fn test_generation_fields_reach_the_handler() {
+        for (method, captured_as, params, expected) in [
+            (
+                methods::GET_TASK,
+                "get_task",
+                serde_json::json!({"id": "t1", "currentGeneration": "5"}),
+                Some(5),
+            ),
+            (
+                methods::GET_TASK,
+                "get_task",
+                serde_json::json!({"id": "t1"}),
+                None,
+            ),
+            (
+                methods::SUBSCRIBE_TO_TASK,
+                "subscribe_to_task",
+                serde_json::json!({"id": "t1", "lastSeenGeneration": 7}),
+                Some(7),
+            ),
+        ] {
+            let (handler, _) = CapturingHandler::supporting(&[A2AVersion::V1_0, A2AVersion::V1_1]);
+            let rpc = JsonRpcRequest::new(JsonRpcId::Number(1), method, Some(params.clone()));
+            let req = Request::builder()
+                .uri("/")
+                .method("POST")
+                .header("content-type", "application/json")
+                .header("a2a-version", "1.1")
+                .body(Body::from(serde_json::to_string(&rpc).unwrap()))
+                .unwrap();
+            let resp = jsonrpc_router(handler.clone()).oneshot(req).await.unwrap();
+            let _ = resp.into_body().collect().await.unwrap();
+            let generation = handler
+                .take_generation_and_view(captured_as)
+                .map(|(generation, _)| generation);
+            assert_eq!(generation, Some(expected), "{method} {params}");
+        }
+    }
+
     #[tokio::test]
     async fn test_streaming_send_message_propagates_headers_as_service_params() {
         let (handler, captured) = CapturingHandler::new();
