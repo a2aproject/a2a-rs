@@ -67,7 +67,10 @@ impl RequestHandler for TestHandler {
         _ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError> {
-        let task_id = req.message.task_id.unwrap_or_else(|| "task-1".to_string());
+        let task_id = req
+            .message
+            .and_then(|m| m.task_id)
+            .unwrap_or_else(|| "task-1".to_string());
         Ok(SendMessageResponse::Task(sample_task(
             &task_id,
             TaskState::Completed,

@@ -279,13 +279,13 @@ impl RequestHandler for TestHandler {
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError> {
         let params = &ctx.service_params;
-        if req.message.task_id.as_deref() == Some("metadata-required")
+        if req.message.as_ref().and_then(|m| m.task_id.as_deref()) == Some("metadata-required")
             && params.get("x-trace") != Some(&vec!["alpha, beta".to_string()])
         {
             return Err(A2AError::invalid_params("missing x-trace metadata"));
         }
 
-        if req.message.task_id.as_deref() == Some("identity-required") {
+        if req.message.as_ref().and_then(|m| m.task_id.as_deref()) == Some("identity-required") {
             // The caller's identity comes from the session: its SLIM name and
             // the verified subject and issuer of its token (both its own
             // `did:key`, not the server's or anyone else's), never the spoofed values it sent.
@@ -310,7 +310,7 @@ impl RequestHandler for TestHandler {
             }
         }
 
-        if req.message.task_id.as_deref() == Some("message-response") {
+        if req.message.as_ref().and_then(|m| m.task_id.as_deref()) == Some("message-response") {
             return Ok(SendMessageResponse::Message(sample_message(
                 Role::Agent,
                 "pong",
@@ -320,8 +320,7 @@ impl RequestHandler for TestHandler {
 
         let task_id = req
             .message
-            .task_id
-            .clone()
+            .and_then(|message| message.task_id)
             .unwrap_or_else(|| "task-1".to_string());
 
         Ok(SendMessageResponse::Task(sample_task(
@@ -335,7 +334,7 @@ impl RequestHandler for TestHandler {
         _ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-        if req.message.task_id.as_deref() == Some("stream-error") {
+        if req.message.as_ref().and_then(|m| m.task_id.as_deref()) == Some("stream-error") {
             return Ok(Box::pin(stream::iter(vec![
                 Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
                     "task-1",

@@ -20,6 +20,7 @@ use crate::compat;
 use crate::middleware::{CallContext, ServiceParams};
 use crate::pagination::{resolve_page_offset, resolve_page_size};
 use crate::task_store::{StoredTask, apply_history_length};
+use crate::user_artifacts;
 use crate::writer::{
     Committed, Mutation, Precondition, TaskLock, TaskLocks, TaskWriter, check_generation,
 };
@@ -644,6 +645,8 @@ struct PendingTask {
     task: Task,
     /// The push config the request carried, saved with the task.
     push_config: Option<TaskPushNotificationConfig>,
+    /// The client's artifacts, applied after the message (A2A 1.1).
+    artifact_updates: Vec<TaskArtifactUpdateEvent>,
 }
 
 /// Saves a new task as its first event leaves it, and returns it as created
@@ -655,8 +658,14 @@ async fn create_task(
     first: Mutation,
 ) -> Result<(Task, Committed), A2AError> {
     let store = runtime.task_store.as_ref();
+    // The message is the task's history; the client's artifacts follow it.
+    let client_artifacts = pending.artifact_updates.into_iter();
+    let mutations = client_artifacts
+        .map(Mutation::ClientArtifact)
+        .chain([first])
+        .collect();
     let Some(config) = pending.push_config else {
-        return runtime.writer.create(store, pending.task, first).await;
+        return runtime.writer.create(store, pending.task, mutations).await;
     };
     let push_config_store = runtime
         .push_config_store
@@ -664,12 +673,36 @@ async fn create_task(
         .ok_or_else(A2AError::push_notification_not_supported)?;
     let config_task_id = config.task_id.clone();
     push_config_store.save(config).await?;
-    match runtime.writer.create(store, pending.task, first).await {
+    match runtime.writer.create(store, pending.task, mutations).await {
         Ok(created) => Ok(created),
         Err(error) => {
             let _ = push_config_store.delete_all(&config_task_id).await;
             Err(error)
         }
+    }
+}
+
+/// Publishes and pushes the events a write has before its own: the client's
+/// artifacts a new task is created with.
+async fn publish_client_artifacts(
+    runtime: &ExecutionRuntime,
+    task_id: &str,
+    active: &ActiveExecution,
+    committed: &Committed,
+) {
+    let leading = committed
+        .events
+        .split_last()
+        .map_or(&[][..], |(_, rest)| rest);
+    for event in leading {
+        active.publish(Ok(event), None).await;
+        queue_push(
+            task_id,
+            runtime.push_config_store.as_deref(),
+            runtime.push_worker.as_deref(),
+            event,
+        )
+        .await;
     }
 }
 
@@ -871,9 +904,10 @@ async fn drive_execution(
                     (None, _) => Ok(None),
                     (Some(first), Some(pending)) => {
                         // A Task event opens the response stream itself; a
-                        // status or artifact update follows the task as
-                        // created, at generation 1. Never pushed.
-                        let opens = !matches!(first, Mutation::Snapshot(_));
+                        // status or artifact update, or the client's artifacts,
+                        // follow the task as created, at generation 1. Never pushed.
+                        let opens = !matches!(first, Mutation::Snapshot(_))
+                            || !pending.artifact_updates.is_empty();
                         match create_task(&runtime, pending, first).await {
                             Ok((created, committed)) => {
                                 if opens {
@@ -899,6 +933,9 @@ async fn drive_execution(
                 };
                 match committed {
                     Ok(committed) => {
+                        if let Some(committed) = &committed {
+                            publish_client_artifacts(&runtime, &task_id, &active, committed).await;
+                        }
                         // The event as stored, stamped with its generation.
                         let event = match committed {
                             Some(committed) => {
@@ -1250,6 +1287,9 @@ impl DefaultRequestHandler {
         }
     }
 
+    /// The capabilities the card declares, which the handler enforces
+    /// (§13.3): one set to `false` is refused. Client-written artifacts are
+    /// taken only when `user_artifacts` is `true`.
     pub fn with_capabilities(mut self, capabilities: AgentCapabilities) -> Self {
         self.capabilities = capabilities;
         self
@@ -1267,10 +1307,14 @@ impl DefaultRequestHandler {
     /// advertised `defaultInputModes` is rejected; a part that declares none
     /// is unrestricted, and so is every part when no modes were declared.
     fn validate_content_types(&self, message: &Message) -> Result<(), A2AError> {
+        self.validate_part_types(&message.parts)
+    }
+
+    fn validate_part_types(&self, parts: &[Part]) -> Result<(), A2AError> {
         if self.default_input_modes.is_empty() {
             return Ok(());
         }
-        let supported = message.parts.iter().all(|part| {
+        let supported = parts.iter().all(|part| {
             part.media_type.as_deref().is_none_or(|media_type| {
                 media_type.is_empty() || self.default_input_modes.iter().any(|m| m == media_type)
             })
@@ -1377,12 +1421,13 @@ impl DefaultRequestHandler {
         // A2A §3.4.2: a client-provided taskId MUST reference an existing task,
         // and client-provided ids for *creating* tasks are not supported. Only
         // an absent taskId may mint a new one.
-        let task_id = match req.message.task_id.clone() {
-            Some(id) => id,
+        let requested = user_artifacts::task_id(req);
+        let task_id = match requested {
+            Some(id) => id.to_owned(),
             None => new_task_id(),
         };
         let stored = self.task_store.get(&task_id).await?;
-        if stored.is_none() && req.message.task_id.is_some() {
+        if stored.is_none() && requested.is_some() {
             return Err(A2AError::task_not_found(&task_id));
         }
         // §3.2.2: a stale generation is refused as such, a terminal task's too.
@@ -1400,9 +1445,10 @@ impl DefaultRequestHandler {
 
         // A2A §3.4.3: reject a mismatching contextId/taskId pair, and infer
         // contextId from the task when only taskId is given.
+        let message_context = req.message.as_ref().and_then(|m| m.context_id.as_deref());
         let context_id = match stored.as_ref().map(|stored| &stored.task) {
             Some(task) => {
-                if let Some(requested) = req.message.context_id.as_deref() {
+                if let Some(requested) = message_context {
                     if requested != task.context_id {
                         return Err(A2AError::invalid_params(format!(
                             "contextId {requested} does not match task {task_id}, \
@@ -1413,11 +1459,7 @@ impl DefaultRequestHandler {
                 }
                 task.context_id.clone()
             }
-            None => req
-                .message
-                .context_id
-                .clone()
-                .unwrap_or_else(new_context_id),
+            None => message_context.map_or_else(new_context_id, str::to_owned),
         };
 
         // A continuation's message is saved on arrival, by `start_execution`.
@@ -1431,7 +1473,7 @@ impl DefaultRequestHandler {
                 context_id.clone(),
                 TaskStatus::new(TaskState::Submitted).with_timestamp(chrono::Utc::now()),
             )
-            .with_history(vec![req.message.clone()])
+            .with_history(req.message.iter().cloned().collect())
         };
 
         Ok((task, stored, context_id))
@@ -1468,25 +1510,21 @@ impl DefaultRequestHandler {
         include_task_snapshot_in_context: bool,
         policy: ClosePolicy,
     ) -> Result<StartedExecution, A2AError> {
-        // Client-written artifacts need the user-artifacts work (#656):
-        // refused rather than dropped.
-        if req
-            .artifact_updates
-            .as_ref()
-            .is_some_and(|updates| !updates.is_empty())
-        {
-            return Err(A2AError::unsupported_operation(
-                "this server does not accept client-written artifacts",
-            ));
+        // Client-written artifacts: refused unless the card declares them.
+        user_artifacts::check(&req, ctx.version, self.capabilities.user_artifacts)?;
+        if let Some(message) = &req.message {
+            if message.role != Role::User {
+                let received = message.role.as_str();
+                return Err(A2AError::invalid_params(format!(
+                    "client messages must have role ROLE_USER, got decoded role {received}"
+                )));
+            }
+            self.validate_content_types(message)?;
         }
-        if req.message.role != Role::User {
-            let received = req.message.role.as_str();
-            return Err(A2AError::invalid_params(format!(
-                "client messages must have role ROLE_USER, got decoded role {received}"
-            )));
+        for update in req.artifact_updates.iter().flatten() {
+            self.validate_part_types(&update.artifact.parts)?;
         }
-        self.validate_content_types(&req.message)?;
-        // §3.2.2: a 1.1 caller's precondition on the task the message
+        // §3.2.2: a 1.1 caller's precondition on the task the request
         // continues. A new task ignores it.
         let if_generation_match = req
             .configuration
@@ -1501,7 +1539,7 @@ impl DefaultRequestHandler {
         // A turn that asked for input stays registered until its executor
         // ends its stream; a reply waits for that, within the grace, instead
         // of being refused. Refused, it drops the admission with it.
-        let admission = match req.message.task_id.as_deref() {
+        let admission = match user_artifacts::task_id(&req) {
             Some(task_id) => {
                 let admission = self.execution_manager.admit(task_id).await;
                 if let Some(active) = self.execution_manager.get(task_id).await {
@@ -1526,6 +1564,7 @@ impl DefaultRequestHandler {
             .prepare_task_for_execution(&req, if_generation_match)
             .await?;
         let task_id = task.id.clone();
+        let artifact_updates = user_artifacts::bind(&req, &task, stored.is_none())?;
         let push_config = self.request_push_config(&task_id, &req, ctx.version)?;
         // Before the message is saved: the response misses nothing after it.
         let events = self.execution_manager.subscribe(&task_id);
@@ -1554,7 +1593,7 @@ impl DefaultRequestHandler {
                         &task_id,
                         Some(stored.clone()),
                         precondition,
-                        vec![Mutation::ClientMessage(req.message.clone())],
+                        user_artifacts::mutations(req.message.clone(), &artifact_updates),
                     )
                     .await?;
                 let task = committed.stored.task.clone();
@@ -1565,6 +1604,7 @@ impl DefaultRequestHandler {
                 let pending = PendingTask {
                     task: task.clone(),
                     push_config,
+                    artifact_updates: artifact_updates.clone(),
                 };
                 (task, None, Some(pending), None)
             }
@@ -1582,7 +1622,8 @@ impl DefaultRequestHandler {
         }
 
         let exec_ctx = crate::ExecutorContext {
-            message: Some(req.message),
+            message: req.message,
+            artifact_updates,
             task_id: task_id.clone(),
             stored_task: if include_task_snapshot_in_context {
                 Some(task.clone())
@@ -1664,7 +1705,7 @@ impl RequestHandler for DefaultRequestHandler {
         ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError> {
-        self.authorize(&ctx.service_params, req.message.task_id.as_deref())?;
+        self.authorize(&ctx.service_params, user_artifacts::task_id(&req))?;
         // ACTS CORE-HIST-003: configuration.historyLength governs this
         // response's own inline task the same way it governs a later
         // GetTask, so it has to be applied here too, not just there.
@@ -1718,7 +1759,7 @@ impl RequestHandler for DefaultRequestHandler {
         ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-        self.authorize(&ctx.service_params, req.message.task_id.as_deref())?;
+        self.authorize(&ctx.service_params, user_artifacts::task_id(&req))?;
         self.require_streaming()?;
         // The history cap binds every Task in the response, streamed ones too.
         let history_length = req
@@ -1864,6 +1905,7 @@ impl RequestHandler for DefaultRequestHandler {
 
         let exec_ctx = crate::ExecutorContext {
             message: None,
+            artifact_updates: Vec::new(),
             task_id: req.id.clone(),
             stored_task: Some(task.clone()),
             context_id: task.context_id.clone(),
@@ -3187,7 +3229,7 @@ mod tests {
         let ctx = CallContext::default();
         let ask = {
             let mut request = send_request();
-            request.message = Message::new(Role::User, vec![Part::text("ask")]);
+            request.message = Some(Message::new(Role::User, vec![Part::text("ask")]));
             request
         };
         handler.send_message(&ctx, ask).await.unwrap();
@@ -3200,11 +3242,11 @@ mod tests {
             .clone();
         let answer = {
             let mut request = send_request();
-            request.message = {
+            request.message = Some({
                 let mut message = Message::new(Role::User, vec![Part::text("main.rs")]);
                 message.task_id = Some(task_id.clone());
                 message
-            };
+            });
             request
         };
         handler.send_message(&ctx, answer).await.unwrap();
@@ -3265,7 +3307,7 @@ mod tests {
             let ctx = CallContext::default();
             let request = {
                 let mut request = send_request();
-                request.message = message;
+                request.message = Some(message);
                 request
             };
             if streaming {
@@ -3388,45 +3430,66 @@ mod tests {
         assert_eq!(error.code, error_code::INVALID_AGENT_RESPONSE);
     }
 
-    /// Client-written artifacts are refused, not dropped: the handler cannot
-    /// act on them yet, so the executor never runs. An empty list is no write.
+    /// Client-written artifacts are refused, not dropped, unless the card
+    /// declares them (UA-1); a 1.0 caller's are refused as before. The
+    /// executor never runs. An empty list is no write.
     #[tokio::test]
-    async fn test_client_written_artifacts_are_an_unsupported_operation() {
+    async fn test_client_written_artifacts_are_refused_unless_declared() {
         let runs = Arc::new(AtomicI32::new(0));
-        let handler = DefaultRequestHandler::new(
-            ScriptedExecutor({
-                let runs = runs.clone();
-                move |_: &ExecutorContext| {
-                    runs.fetch_add(1, Ordering::SeqCst);
-                    let reply = Message::new(Role::Agent, vec![Part::text("ok")]);
-                    vec![(None, Ok(StreamResponse::Message(reply)))]
-                }
-            }),
-            InMemoryTaskStore::new(),
-        );
+        let handler = |declared: Option<bool>| {
+            let runs = runs.clone();
+            let executor = ScriptedExecutor(move |_: &ExecutorContext| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                let reply = Message::new(Role::Agent, vec![Part::text("ok")]);
+                vec![(None, Ok(StreamResponse::Message(reply)))]
+            });
+            let mut capabilities = AgentCapabilities::default();
+            capabilities.user_artifacts = declared;
+            DefaultRequestHandler::new(executor, InMemoryTaskStore::new())
+                .with_capabilities(capabilities)
+        };
         let update =
-            TaskArtifactUpdateEvent::new("t1", "c1", Artifact::new("a1", vec![Part::text("x")]));
+            TaskArtifactUpdateEvent::new("", "", Artifact::new("a1", vec![Part::text("x")]));
         let refused = send_request().with_artifact_updates(vec![update]);
-        let error = handler
-            .send_message(&CallContext::default(), refused.clone())
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
-        let error = handler
-            .send_streaming_message(&CallContext::default(), refused)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
+        let v1_1 = CallContext::default().with_version(A2AVersion::V1_1);
+        for (declared, ctx) in [
+            (Some(true), CallContext::default()),
+            (None, v1_1.clone()),
+            (Some(false), v1_1.clone()),
+        ] {
+            let handler = handler(declared);
+            let error = handler
+                .send_message(&ctx, refused.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
+            let error = handler
+                .send_streaming_message(&ctx, refused.clone())
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION);
+        }
         assert_eq!(runs.load(Ordering::SeqCst), 0);
 
         let empty = send_request().with_artifact_updates(Vec::new());
-        let response = handler
+        let response = handler(None)
             .send_message(&CallContext::default(), empty)
             .await
             .unwrap();
         assert!(matches!(response, SendMessageResponse::Message(_)));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // Declared, a 1.1 caller's are taken; a Message answer saves nothing.
+        let handler = handler(Some(true));
+        let response = handler.send_message(&v1_1, refused).await.unwrap();
+        assert!(matches!(response, SendMessageResponse::Message(_)));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        let listed = handler
+            .list_tasks(&v1_1, ListTasksRequest::default())
+            .await
+            .unwrap();
+        assert!(listed.tasks.is_empty());
     }
 
     /// A payload only the server sends: a `MessageUpdate`, or with `error`
@@ -3569,7 +3632,7 @@ mod tests {
     async fn ask_for_input(handler: &DefaultRequestHandler) -> Task {
         let ask = {
             let mut request = send_request();
-            request.message = Message::new(Role::User, vec![Part::text("ask")]);
+            request.message = Some(Message::new(Role::User, vec![Part::text("ask")]));
             request
         };
         let response = handler.send_message(&CallContext::default(), ask).await;
@@ -3583,11 +3646,11 @@ mod tests {
     /// A message that continues the task.
     fn follow_up(task_id: &str) -> SendMessageRequest {
         let mut request = send_request();
-        request.message = {
+        request.message = Some({
             let mut message = Message::new(Role::User, vec![Part::text("go")]);
             message.task_id = Some(task_id.into());
             message
-        };
+        });
         request
     }
 
@@ -4043,11 +4106,11 @@ mod tests {
 
         let answer = {
             let mut request = send_request();
-            request.message = {
+            request.message = Some({
                 let mut message = Message::new(Role::User, vec![Part::text("done")]);
                 message.task_id = Some(task.id.clone());
                 message
-            };
+            });
             request
         };
         let second = streamed(&handler, answer).await;
@@ -4174,7 +4237,7 @@ mod tests {
         install_crypto_provider();
         let handler = make_handler().with_default_input_modes(vec!["text/plain".into()]);
         let mut req = send_req(None, None);
-        req.message.parts = vec![
+        req.message.as_mut().unwrap().parts = vec![
             Part::data(serde_json::json!({"value": "unsupported"}))
                 .with_media_type("application/x-unsupported-type-12345"),
         ];
@@ -4190,7 +4253,8 @@ mod tests {
         install_crypto_provider();
         let handler = make_handler().with_default_input_modes(vec!["text/plain".into()]);
         let mut req = send_req(None, None);
-        req.message.parts = vec![Part::text("hello").with_media_type("text/plain")];
+        req.message.as_mut().unwrap().parts =
+            vec![Part::text("hello").with_media_type("text/plain")];
         handler
             .send_message(&CallContext::default(), req)
             .await
@@ -4202,7 +4266,7 @@ mod tests {
         install_crypto_provider();
         let handler = make_handler();
         let mut req = send_req(None, None);
-        req.message.parts = vec![
+        req.message.as_mut().unwrap().parts = vec![
             Part::data(serde_json::json!({"value": "x"})).with_media_type("application/x-anything"),
         ];
         handler
@@ -6649,7 +6713,7 @@ mod tests {
                 .unwrap();
         }
         let mut request = send_request();
-        request.message.task_id = Some("t-push-race".into());
+        request.message.as_mut().unwrap().task_id = Some("t-push-race".into());
         let _stream = handler.send_streaming_message(&ctx, request).await.unwrap();
         timeout(Duration::from_secs(5), started.notified())
             .await
@@ -7848,6 +7912,7 @@ mod tests {
         };
         let pending = PendingTask {
             task,
+            artifact_updates: Vec::new(),
             push_config: Some(push_config("t-taken")),
         };
         let event = status_event(

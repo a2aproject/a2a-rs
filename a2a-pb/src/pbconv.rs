@@ -652,7 +652,7 @@ pub fn from_proto_send_message_configuration(
 pub fn to_proto_send_message_request(r: &SendMessageRequest) -> proto::SendMessageRequest {
     proto::SendMessageRequest {
         tenant: r.tenant.clone().unwrap_or_default(),
-        message: Some(to_proto_message(&r.message)),
+        message: r.message.as_ref().map(to_proto_message),
         configuration: r
             .configuration
             .as_ref()
@@ -667,17 +667,19 @@ pub fn to_proto_send_message_request(r: &SendMessageRequest) -> proto::SendMessa
     }
 }
 
-/// `message` is REQUIRED in a2a.proto: a request without one is invalid, as
-/// it is for a2a-go, not a request to send an empty user message.
+/// `message` may be absent only when `artifact_updates` are sent (A2A 1.1):
+/// otherwise a request without one is invalid, as it is for a2a-go, not a
+/// request to send an empty user message.
 pub fn from_proto_send_message_request(
     r: &proto::SendMessageRequest,
 ) -> Result<SendMessageRequest, FieldViolation> {
-    let mut request = SendMessageRequest::new(
-        r.message
-            .as_ref()
-            .ok_or_else(|| required("message"))
-            .and_then(|message| from_proto_message(message).map_err(|v| within("message", v)))?,
-    );
+    let mut request = match &r.message {
+        Some(message) => {
+            SendMessageRequest::new(from_proto_message(message).map_err(|v| within("message", v))?)
+        }
+        None if r.artifact_updates.is_empty() => return Err(required("message")),
+        None => SendMessageRequest::from_artifact_updates(Vec::new()),
+    };
     request.tenant = empty_to_none(&r.tenant);
     request.configuration = r
         .configuration
@@ -1834,7 +1836,10 @@ mod tests {
         let proto = to_proto_send_message_request(&req);
         let back = from_proto_send_message_request(&proto).unwrap();
         assert_eq!(req.tenant, back.tenant);
-        assert_eq!(req.message.message_id, back.message.message_id);
+        assert_eq!(
+            req.message.unwrap().message_id,
+            back.message.unwrap().message_id
+        );
         assert_eq!(
             req.configuration.as_ref().unwrap().accepted_output_modes,
             back.configuration.as_ref().unwrap().accepted_output_modes
@@ -1860,7 +1865,7 @@ mod tests {
         };
         let back = from_proto_send_message_request(&proto).unwrap();
         assert!(back.tenant.is_none());
-        assert!(back.message.parts.is_empty());
+        assert!(back.message.unwrap().parts.is_empty());
         assert!(back.configuration.is_none());
     }
 
@@ -1870,6 +1875,18 @@ mod tests {
             from_proto_send_message_request(&proto::SendMessageRequest::default()).unwrap_err();
         assert_eq!(violation.field, "message");
         assert_eq!(violation.description, "is required");
+    }
+
+    // A2A 1.1: artifact updates to an existing task may come with no message.
+    #[test]
+    fn test_send_message_request_with_only_artifact_updates() {
+        let update =
+            TaskArtifactUpdateEvent::new("t1", "c1", Artifact::new("a1", vec![Part::text("x")]));
+        let req = SendMessageRequest::from_artifact_updates(vec![update]);
+        let proto = to_proto_send_message_request(&req);
+        assert!(proto.message.is_none());
+        assert_eq!(proto.artifact_updates.len(), 1);
+        assert_eq!(from_proto_send_message_request(&proto).unwrap(), req);
     }
 
     #[test]

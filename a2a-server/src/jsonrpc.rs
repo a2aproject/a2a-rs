@@ -400,7 +400,7 @@ mod tests {
     }
 
     /// `artifactUpdates` reach the handler through JSON-RPC, which refuses
-    /// them rather than dropping them.
+    /// a 1.0 caller's rather than dropping them.
     #[tokio::test]
     async fn test_artifact_updates_are_an_unsupported_operation_through_jsonrpc() {
         for method in [methods::SEND_MESSAGE, methods::SEND_STREAMING_MESSAGE] {

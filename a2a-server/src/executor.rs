@@ -22,8 +22,12 @@ use crate::middleware::{ServiceParams, User};
 /// ```
 #[non_exhaustive]
 pub struct ExecutorContext {
-    /// The message that triggered execution (None for cancellation without message).
+    /// The message that triggered execution. `None` for a cancellation, and
+    /// for a request that sends only artifact updates.
     pub message: Option<Message>,
+    /// The artifact updates the client sent with this request (A2A 1.1),
+    /// in order and bound to this task. Empty for most requests.
+    pub artifact_updates: Vec<TaskArtifactUpdateEvent>,
     /// The task ID being executed.
     pub task_id: TaskId,
     /// The existing task, if this is a continuation.
@@ -46,11 +50,13 @@ pub struct ExecutorContext {
 }
 
 impl ExecutorContext {
-    /// A context for `task_id` in `context_id`, with no message, stored task,
-    /// metadata, user, service parameters or tenant, and a fresh `cancel`.
+    /// A context for `task_id` in `context_id`, with no message, artifact
+    /// updates, stored task, metadata, user, service parameters or tenant,
+    /// and a fresh `cancel`.
     pub fn new(task_id: impl Into<TaskId>, context_id: impl Into<String>) -> Self {
         Self {
             message: None,
+            artifact_updates: Vec::new(),
             task_id: task_id.into(),
             stored_task: None,
             context_id: context_id.into(),
@@ -101,6 +107,7 @@ mod tests {
     fn test_executor_context_new_is_empty_and_not_canceled() {
         let ctx = ExecutorContext::new("t1", "c1");
         assert!(ctx.message.is_none());
+        assert!(ctx.artifact_updates.is_empty());
         assert!(ctx.stored_task.is_none());
         assert!(ctx.metadata.is_none());
         assert!(ctx.user.is_none());

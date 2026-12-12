@@ -96,6 +96,31 @@ keeps every task it is given for the life of the process.
 `InMemoryTaskStore::with_terminal_task_limit` bounds how many finished ones it
 retains; that is retention, not a limit on work in flight.
 
+### Artifacts the client writes
+
+An A2A 1.1 client may send artifacts of its own in
+`SendMessageRequest::artifact_updates`. The handler takes them only from a 1.1
+caller, and only when the card sets `capabilities.userArtifacts`
+(`AgentCapabilities::with_user_artifacts(true)`). Otherwise it refuses the
+request with `UnsupportedOperationError`, before the executor runs. Serving 1.1
+needs the `unstable-1-1` feature and `DefaultRequestHandler::with_protocol_versions`.
+
+- **They are saved with the request.** The message comes first, then the
+  updates in list order, one generation each, in one write. A new task saves
+  them with its first event, so a `Message` answer saves neither.
+- **They are the client's.** An artifact the client creates has `role` `User`.
+  The server sets each update's `taskId`, `contextId` and `generation`, whatever
+  the client sent.
+- **Artifacts alone continue a task.** A request with no message must name an
+  existing task on every update. It runs the executor as a message does, with
+  `ExecutorContext::message` unset.
+- **The executor sees them** in `ExecutorContext::artifact_updates`, bound to
+  the task.
+- **The agent's artifacts stay the agent's.** An update to an artifact the
+  agent wrote is refused with `InvalidParamsError`, and nothing of the request
+  is saved. A snapshot from the executor replaces the agent's artifacts, not the
+  client's.
+
 ## The store
 
 Every task the server keeps lives in a

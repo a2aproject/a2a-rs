@@ -345,7 +345,7 @@ fn integers_in_data_parts_stay_integers() {
     }))
     .unwrap();
 
-    let a2a::PartContent::Data(data) = &request.message.parts[0].content else {
+    let a2a::PartContent::Data(data) = &request.message.as_ref().unwrap().parts[0].content else {
         panic!("expected a data part");
     };
     assert_eq!(
@@ -381,7 +381,7 @@ fn a_null_data_part_round_trips() {
     assert_eq!(wire["message"]["parts"][0], json!({"data": null}));
 
     let back: a2a::SendMessageRequest = a2a_pb::protojson_conv::from_value(wire).unwrap();
-    assert_eq!(back.message.parts, message.parts);
+    assert_eq!(back.message.unwrap().parts, message.parts);
 }
 
 fn send_message_request_with_part(part: &str) -> String {
@@ -402,8 +402,12 @@ fn a_null_part_member_is_unset_in_any_key_order() {
         let from_str: a2a::SendMessageRequest = a2a_pb::protojson_conv::from_str(&body).unwrap();
         let from_value: a2a::SendMessageRequest =
             a2a_pb::protojson_conv::from_value(serde_json::from_str(&body).unwrap()).unwrap();
-        assert_eq!(from_str.message.parts, [a2a::Part::text("x")], "{part}");
-        assert_eq!(from_value.message.parts, from_str.message.parts, "{part}");
+        assert_eq!(from_str.message, from_value.message, "{part}");
+        assert_eq!(
+            from_str.message.unwrap().parts,
+            [a2a::Part::text("x")],
+            "{part}"
+        );
     }
 }
 
