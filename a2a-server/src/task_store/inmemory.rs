@@ -8,7 +8,7 @@ use tokio::sync::RwLock;
 
 use super::apply_history_length;
 use super::cursor::ListKey;
-use super::store::{TaskStore, TaskVersion};
+use super::store::{StoredTask, TaskStore, TaskVersion, conflict};
 use crate::pagination::resolve_page_size;
 
 struct StoredEntry {
@@ -74,28 +74,33 @@ impl Default for InMemoryTaskStore {
 
 #[async_trait]
 impl TaskStore for InMemoryTaskStore {
-    async fn create(&self, task: Task) -> Result<TaskVersion, A2AError> {
+    async fn create(&self, task: &Task) -> Result<TaskVersion, A2AError> {
         let mut store = self.tasks.write().await;
         if store.entries.contains_key(&task.id) {
-            return Err(crate::sanitized_internal_error("task already exists"));
+            return Err(conflict(&task.id));
         }
+        let version = TaskVersion::new(1);
         let id = task.id.clone();
-        let terminal = task.status.state.is_terminal();
-        store
-            .entries
-            .insert(id.clone(), StoredEntry { task, version: 1 });
-        if terminal {
+        let entry = StoredEntry {
+            task: task.clone(),
+            version,
+        };
+        store.entries.insert(id.clone(), entry);
+        if task.status.state.is_terminal() {
             store.retire(&id, self.terminal_task_limit);
         }
-        Ok(1)
+        Ok(version)
     }
 
-    async fn update(&self, task: Task) -> Result<TaskVersion, A2AError> {
+    async fn update(&self, task: &Task, expected: TaskVersion) -> Result<TaskVersion, A2AError> {
         let mut store = self.tasks.write().await;
         let entry = store
             .entries
             .get_mut(&task.id)
             .ok_or_else(|| A2AError::task_not_found(&task.id))?;
+        if entry.version != expected {
+            return Err(conflict(&task.id));
+        }
         // A terminal task's state is immutable. Re-applying the same
         // terminal state is allowed so idempotent re-emission (e.g. cancel
         // flows) keeps working, but a terminal state can never be overwritten
@@ -107,8 +112,8 @@ impl TaskStore for InMemoryTaskStore {
             )));
         }
         let retired = !entry.task.status.state.is_terminal() && task.status.state.is_terminal();
-        entry.version += 1;
-        entry.task = task;
+        entry.version = TaskVersion::new(entry.version.get() + 1);
+        entry.task = task.clone();
         let version = entry.version;
         if retired {
             let id = entry.task.id.clone();
@@ -129,7 +134,7 @@ impl TaskStore for InMemoryTaskStore {
         if entry.task.status.state.is_terminal() {
             return Err(A2AError::task_not_cancelable(task_id));
         }
-        entry.version += 1;
+        entry.version = TaskVersion::new(entry.version.get() + 1);
         entry.task.status.state = TaskState::Canceled;
         entry.task.status.timestamp = Some(chrono::Utc::now());
         let task = entry.task.clone();
@@ -137,9 +142,12 @@ impl TaskStore for InMemoryTaskStore {
         Ok(task)
     }
 
-    async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+    async fn get(&self, task_id: &str) -> Result<Option<StoredTask>, A2AError> {
         let store = self.tasks.read().await;
-        Ok(store.entries.get(task_id).map(|e| e.task.clone()))
+        Ok(store
+            .entries
+            .get(task_id)
+            .map(|e| StoredTask::new(e.task.clone(), e.version)))
     }
 
     async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
@@ -226,18 +234,34 @@ impl TaskStore for InMemoryTaskStore {
 mod tests {
     use super::*;
 
+    impl InMemoryTaskStore {
+        /// Updates `task` over whatever version is stored.
+        async fn overwrite(&self, task: Task) -> Result<TaskVersion, A2AError> {
+            let stored = self.get(&task.id).await?;
+            let version = stored.map_or(TaskVersion::new(0), |stored| stored.version);
+            self.update(&task, version).await
+        }
+    }
+
     fn make_task(id: &str, ctx: &str, state: TaskState) -> Task {
         Task::new(id.to_string(), ctx.to_string(), TaskStatus::new(state))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_the_store_keeps_the_contract() {
+        super::super::contract::check(InMemoryTaskStore::new).await;
+        let limited = || InMemoryTaskStore::new().with_terminal_task_limit(1_000);
+        super::super::contract::check(limited).await;
     }
 
     #[tokio::test]
     async fn test_create_and_get() {
         let store = InMemoryTaskStore::new();
         let task = make_task("t1", "c1", TaskState::Submitted);
-        let ver = store.create(task.clone()).await.unwrap();
-        assert_eq!(ver, 1);
+        let ver = store.create(&task).await.unwrap();
+        assert_eq!(ver, TaskVersion::new(1));
 
-        let got = store.get("t1").await.unwrap().unwrap();
+        let got = store.get("t1").await.unwrap().unwrap().task;
         assert_eq!(got.id, "t1");
         assert_eq!(got.context_id, "c1");
     }
@@ -246,9 +270,9 @@ mod tests {
     async fn test_create_duplicate() {
         let store = InMemoryTaskStore::new();
         let task = make_task("t1", "c1", TaskState::Submitted);
-        store.create(task.clone()).await.unwrap();
+        store.create(&task).await.unwrap();
 
-        let result = store.create(task).await;
+        let result = store.create(&task).await;
         assert!(result.is_err());
     }
 
@@ -256,13 +280,13 @@ mod tests {
     async fn test_update() {
         let store = InMemoryTaskStore::new();
         let task = make_task("t1", "c1", TaskState::Submitted);
-        store.create(task).await.unwrap();
+        store.create(&task).await.unwrap();
 
         let updated = make_task("t1", "c1", TaskState::Working);
-        let ver = store.update(updated).await.unwrap();
-        assert_eq!(ver, 2);
+        let ver = store.overwrite(updated).await.unwrap();
+        assert_eq!(ver, TaskVersion::new(2));
 
-        let got = store.get("t1").await.unwrap().unwrap();
+        let got = store.get("t1").await.unwrap().unwrap().task;
         assert_eq!(got.status.state, TaskState::Working);
     }
 
@@ -270,7 +294,7 @@ mod tests {
     async fn test_update_not_found() {
         let store = InMemoryTaskStore::new();
         let task = make_task("t1", "c1", TaskState::Working);
-        let result = store.update(task).await;
+        let result = store.overwrite(task).await;
         assert!(result.is_err());
     }
 
@@ -278,7 +302,7 @@ mod tests {
     async fn test_update_terminal_state_rejected() {
         let store = InMemoryTaskStore::new();
         store
-            .create(make_task("t1", "c1", TaskState::Completed))
+            .create(&make_task("t1", "c1", TaskState::Completed))
             .await
             .unwrap();
 
@@ -289,7 +313,7 @@ mod tests {
             TaskState::Canceled,
             TaskState::Failed,
         ] {
-            let result = store.update(make_task("t1", "c1", state.clone())).await;
+            let result = store.overwrite(make_task("t1", "c1", state.clone())).await;
             assert!(result.is_err(), "expected {state:?} update to be rejected");
             assert_eq!(
                 result.unwrap_err().code,
@@ -303,13 +327,13 @@ mod tests {
     async fn test_update_terminal_same_state_allowed() {
         let store = InMemoryTaskStore::new();
         let mut task = make_task("t1", "c1", TaskState::Canceled);
-        store.create(task.clone()).await.unwrap();
+        store.create(&task).await.unwrap();
 
         // Re-applying the same terminal state (idempotent re-emission) is fine.
         task.status.message = Some(Message::new(Role::Agent, vec![Part::text("after cancel")]));
-        let ver = store.update(task).await.unwrap();
-        assert_eq!(ver, 2);
-        let got = store.get("t1").await.unwrap().unwrap();
+        let ver = store.overwrite(task).await.unwrap();
+        assert_eq!(ver, TaskVersion::new(2));
+        let got = store.get("t1").await.unwrap().unwrap().task;
         assert_eq!(got.status.state, TaskState::Canceled);
         assert!(got.status.message.is_some());
     }
@@ -318,7 +342,7 @@ mod tests {
     async fn test_begin_cancel_transitions_non_terminal() {
         let store = InMemoryTaskStore::new();
         store
-            .create(make_task("t1", "c1", TaskState::Working))
+            .create(&make_task("t1", "c1", TaskState::Working))
             .await
             .unwrap();
 
@@ -335,7 +359,7 @@ mod tests {
     async fn test_begin_cancel_terminal_rejected() {
         let store = InMemoryTaskStore::new();
         store
-            .create(make_task("t1", "c1", TaskState::Completed))
+            .create(&make_task("t1", "c1", TaskState::Completed))
             .await
             .unwrap();
         let result = store.begin_cancel("t1").await;
@@ -355,22 +379,22 @@ mod tests {
     async fn test_terminal_task_limit_purges_the_oldest_finished_task() {
         let store = InMemoryTaskStore::new().with_terminal_task_limit(2);
         store
-            .create(make_task("working", "c1", TaskState::Working))
+            .create(&make_task("working", "c1", TaskState::Working))
             .await
             .unwrap();
         for id in ["t1", "t2", "t3"] {
             store
-                .create(make_task(id, "c1", TaskState::Working))
+                .create(&make_task(id, "c1", TaskState::Working))
                 .await
                 .unwrap();
             store
-                .update(make_task(id, "c1", TaskState::Completed))
+                .overwrite(make_task(id, "c1", TaskState::Completed))
                 .await
                 .unwrap();
         }
         // Re-applying a terminal state does not count the task twice.
         store
-            .update(make_task("t3", "c1", TaskState::Completed))
+            .overwrite(make_task("t3", "c1", TaskState::Completed))
             .await
             .unwrap();
 
@@ -384,7 +408,7 @@ mod tests {
         assert!(store.get("working").await.unwrap().is_some());
 
         store
-            .create(make_task("t4", "c1", TaskState::Failed))
+            .create(&make_task("t4", "c1", TaskState::Failed))
             .await
             .unwrap();
         assert!(store.get("t3").await.unwrap().is_none());
@@ -397,7 +421,7 @@ mod tests {
         for i in 0..100 {
             let id = format!("t{i}");
             store
-                .create(make_task(&id, "c1", TaskState::Completed))
+                .create(&make_task(&id, "c1", TaskState::Completed))
                 .await
                 .unwrap();
         }
@@ -416,15 +440,15 @@ mod tests {
     async fn test_list_filter_by_context() {
         let store = InMemoryTaskStore::new();
         store
-            .create(make_task("t1", "c1", TaskState::Submitted))
+            .create(&make_task("t1", "c1", TaskState::Submitted))
             .await
             .unwrap();
         store
-            .create(make_task("t2", "c2", TaskState::Working))
+            .create(&make_task("t2", "c2", TaskState::Working))
             .await
             .unwrap();
         store
-            .create(make_task("t3", "c1", TaskState::Completed))
+            .create(&make_task("t3", "c1", TaskState::Completed))
             .await
             .unwrap();
 
@@ -438,11 +462,11 @@ mod tests {
     async fn test_list_filter_by_status() {
         let store = InMemoryTaskStore::new();
         store
-            .create(make_task("t1", "c1", TaskState::Submitted))
+            .create(&make_task("t1", "c1", TaskState::Submitted))
             .await
             .unwrap();
         store
-            .create(make_task("t2", "c1", TaskState::Working))
+            .create(&make_task("t2", "c1", TaskState::Working))
             .await
             .unwrap();
 
@@ -461,20 +485,20 @@ mod tests {
 
         let mut old = make_task("old", "c1", TaskState::Completed);
         old.status.timestamp = Some(cutoff - chrono::Duration::seconds(1));
-        store.create(old).await.unwrap();
+        store.create(&old).await.unwrap();
 
         let mut recent = make_task("recent", "c1", TaskState::Completed);
         recent.status.timestamp = Some(cutoff + chrono::Duration::seconds(1));
-        store.create(recent).await.unwrap();
+        store.create(&recent).await.unwrap();
 
         // The bound itself is included: "greater than or equal".
         let mut at_cutoff = make_task("at-cutoff", "c1", TaskState::Completed);
         at_cutoff.status.timestamp = Some(cutoff);
-        store.create(at_cutoff).await.unwrap();
+        store.create(&at_cutoff).await.unwrap();
 
         // Missing timestamps do not satisfy an "after" filter.
         store
-            .create(make_task("missing", "c1", TaskState::Completed))
+            .create(&make_task("missing", "c1", TaskState::Completed))
             .await
             .unwrap();
 
@@ -498,7 +522,7 @@ mod tests {
         let store = InMemoryTaskStore::new();
         for i in 0..5 {
             store
-                .create(make_task(&format!("t{i}"), "c1", TaskState::Submitted))
+                .create(&make_task(&format!("t{i}"), "c1", TaskState::Submitted))
                 .await
                 .unwrap();
         }
@@ -525,7 +549,7 @@ mod tests {
         let store = InMemoryTaskStore::new();
         for i in 0..3 {
             store
-                .create(make_task(&format!("t{i}"), "c1", TaskState::Submitted))
+                .create(&make_task(&format!("t{i}"), "c1", TaskState::Submitted))
                 .await
                 .unwrap();
         }
@@ -545,7 +569,7 @@ mod tests {
             Message::new(Role::Agent, vec![Part::text("2")]),
             Message::new(Role::User, vec![Part::text("3")]),
         ]);
-        store.create(task).await.unwrap();
+        store.create(&task).await.unwrap();
 
         let req = ListTasksRequest::default().with_history_length(1);
         let resp = store.list(&req).await.unwrap();
@@ -577,7 +601,7 @@ mod tests {
     async fn test_list_negative_history_length_returns_empty_history() {
         let store = InMemoryTaskStore::new();
         store
-            .create(make_task_with_history("t1", vec!["1", "2", "3"]))
+            .create(&make_task_with_history("t1", vec!["1", "2", "3"]))
             .await
             .unwrap();
 
@@ -592,7 +616,7 @@ mod tests {
         let store = InMemoryTaskStore::new();
         for i in 0..150 {
             store
-                .create(make_task(&format!("t{i:03}"), "c1", TaskState::Submitted))
+                .create(&make_task(&format!("t{i:03}"), "c1", TaskState::Submitted))
                 .await
                 .unwrap();
         }
@@ -608,7 +632,7 @@ mod tests {
     async fn test_list_invalid_page_token_errors() {
         let store = InMemoryTaskStore::new();
         store
-            .create(make_task("t1", "c1", TaskState::Submitted))
+            .create(&make_task("t1", "c1", TaskState::Submitted))
             .await
             .unwrap();
 
@@ -633,7 +657,7 @@ mod tests {
         let store = InMemoryTaskStore::new();
         for i in 0..3 {
             store
-                .create(make_task(&format!("t{i}"), "c1", TaskState::Submitted))
+                .create(&make_task(&format!("t{i}"), "c1", TaskState::Submitted))
                 .await
                 .unwrap();
         }
@@ -672,7 +696,7 @@ mod tests {
     async fn test_list_is_newest_status_timestamp_first() {
         let store = InMemoryTaskStore::new();
         for (id, seconds) in [("a", 1), ("b", 3), ("c", 2)] {
-            store.create(stamped(id, seconds)).await.unwrap();
+            store.create(&stamped(id, seconds)).await.unwrap();
         }
 
         let resp = store.list(&list_request(None, None)).await.unwrap();
@@ -684,11 +708,11 @@ mod tests {
     async fn test_list_ties_break_by_id_and_missing_timestamps_sort_last() {
         let store = InMemoryTaskStore::new();
         store
-            .create(make_task("a-unstamped", "c1", TaskState::Working))
+            .create(&make_task("a-unstamped", "c1", TaskState::Working))
             .await
             .unwrap();
         for id in ["c", "b"] {
-            store.create(stamped(id, 5)).await.unwrap();
+            store.create(&stamped(id, 5)).await.unwrap();
         }
 
         let resp = store.list(&list_request(None, None)).await.unwrap();
@@ -700,15 +724,15 @@ mod tests {
     async fn test_list_pages_stay_stable_while_tasks_change() {
         let store = InMemoryTaskStore::new();
         for (id, seconds) in [("t-b", 4), ("t-c", 3), ("t-d", 2), ("t-e", 1)] {
-            store.create(stamped(id, seconds)).await.unwrap();
+            store.create(&stamped(id, seconds)).await.unwrap();
         }
         let first = store.list(&list_request(Some(2), None)).await.unwrap();
         assert_eq!(ids(&first), ["t-b", "t-c"]);
 
         // Between pages: a newer task arrives, one sorting first by id, and
         // an already listed task is updated, which moves it to the front.
-        store.create(stamped("a-new", 10)).await.unwrap();
-        store.update(stamped("t-b", 11)).await.unwrap();
+        store.create(&stamped("a-new", 10)).await.unwrap();
+        store.overwrite(stamped("t-b", 11)).await.unwrap();
 
         let second = store
             .list(&list_request(Some(2), Some(first.next_page_token)))
@@ -723,7 +747,7 @@ mod tests {
     async fn test_list_empty_page_token_starts_over() {
         let store = InMemoryTaskStore::new();
         for (id, seconds) in [("a", 1), ("b", 2), ("c", 3)] {
-            store.create(stamped(id, seconds)).await.unwrap();
+            store.create(&stamped(id, seconds)).await.unwrap();
         }
 
         let first = store.list(&list_request(Some(2), None)).await.unwrap();

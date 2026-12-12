@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::compat;
 use crate::middleware::{CallContext, ServiceParams};
 use crate::pagination::resolve_page_size;
-use crate::task_store::apply_history_length;
+use crate::task_store::{StoredTask, TaskVersion, apply_history_length, is_conflict};
 
 const EXECUTION_BUFFER_CAPACITY: usize = 32;
 
@@ -470,7 +470,18 @@ async fn queue_push(
     }
 }
 
-async fn save_task(task_store: &dyn crate::TaskStore, mut task: Task) -> Result<Task, A2AError> {
+/// Writes `task` over `seen`, the version the handler last read or wrote, or
+/// creates it when there is none.
+///
+/// When another writer got there first and ended the task, `task` is written
+/// once more over the new version, so the store's terminal guard decides as
+/// if nothing were stale. A task it left running is a parallel execution's:
+/// this write fails with the conflict and changes nothing.
+async fn save_task(
+    task_store: &dyn crate::TaskStore,
+    mut task: Task,
+    seen: Option<TaskVersion>,
+) -> Result<StoredTask, A2AError> {
     // DM-SERIAL-001: a persisted/returned task status must carry a timestamp.
     // This is the single persistence chokepoint for executor events, so
     // backfilling here covers the task-snapshot and status-update paths
@@ -478,13 +489,21 @@ async fn save_task(task_store: &dyn crate::TaskStore, mut task: Task) -> Result<
     if task.status.timestamp.is_none() {
         task.status.timestamp = Some(chrono::Utc::now());
     }
-    match task_store.update(task.clone()).await {
-        Ok(_) => Ok(task),
-        Err(error) if error.code == error_code::TASK_NOT_FOUND => {
-            task_store.create(task.clone()).await?;
-            Ok(task)
+    let written = match seen {
+        Some(version) => task_store.update(&task, version).await,
+        None => task_store.create(&task).await,
+    };
+    let conflict = match written {
+        Ok(version) => return Ok(StoredTask::new(task, version)),
+        Err(error) if is_conflict(&error) => error,
+        Err(error) => return Err(error),
+    };
+    match task_store.get(&task.id).await? {
+        Some(stored) if stored.task.status.state.is_terminal() => {
+            let version = task_store.update(&task, stored.version).await?;
+            Ok(StoredTask::new(task, version))
         }
-        Err(error) => Err(error),
+        _ => Err(conflict),
     }
 }
 
@@ -536,27 +555,35 @@ fn merge_event(task: &mut Task, event: &StreamResponse) -> Result<(), A2AError> 
     Ok(())
 }
 
+/// Applies `event` to `current`, the task as the handler last read or wrote
+/// it, read from the store when there is none, and saves the result.
 async fn apply_event_to_task(
     task_store: &dyn crate::TaskStore,
-    current_task: Option<Task>,
+    current: Option<StoredTask>,
     event: &StreamResponse,
-) -> Result<Option<Task>, A2AError> {
+) -> Result<Option<StoredTask>, A2AError> {
     let task_id = match event {
-        StreamResponse::Task(task) => return save_task(task_store, task.clone()).await.map(Some),
+        StreamResponse::Task(task) => &task.id,
         StreamResponse::StatusUpdate(update) => &update.task_id,
         StreamResponse::ArtifactUpdate(update) => &update.task_id,
         // A Message, or an event the handler does not know, leaves the task as it is.
-        _ => return Ok(current_task),
+        _ => return Ok(current),
     };
-    let mut task = match current_task {
-        Some(task) => task,
-        None => task_store
-            .get(task_id)
-            .await?
-            .ok_or_else(|| A2AError::task_not_found(task_id))?,
+    let current = match current {
+        Some(current) => Some(current),
+        None => task_store.get(task_id).await?,
     };
-    merge_event(&mut task, event)?;
-    save_task(task_store, task).await.map(Some)
+    let seen = current.as_ref().map(|current| current.version);
+    let task = match (event, current) {
+        (StreamResponse::Task(task), _) => task.clone(),
+        (_, None) => return Err(A2AError::task_not_found(task_id)),
+        (_, Some(current)) => {
+            let mut task = current.task;
+            merge_event(&mut task, event)?;
+            task
+        }
+    };
+    save_task(task_store, task, seen).await.map(Some)
 }
 
 /// A new task, not saved yet. The executor's first task, status or artifact
@@ -574,7 +601,7 @@ async fn create_task(
     runtime: &ExecutionRuntime,
     pending: PendingTask,
     event: &StreamResponse,
-) -> Result<Option<Task>, A2AError> {
+) -> Result<Option<StoredTask>, A2AError> {
     let task = match event {
         StreamResponse::Task(task) => task.clone(),
         _ => {
@@ -584,8 +611,8 @@ async fn create_task(
         }
     };
     let Some(config) = pending.push_config else {
-        runtime.task_store.create(task.clone()).await?;
-        return Ok(Some(task));
+        let version = runtime.task_store.create(&task).await?;
+        return Ok(Some(StoredTask::new(task, version)));
     };
     let push_config_store = runtime
         .push_config_store
@@ -593,11 +620,13 @@ async fn create_task(
         .ok_or_else(A2AError::push_notification_not_supported)?;
     let config_task_id = config.task_id.clone();
     push_config_store.save(config).await?;
-    if let Err(error) = runtime.task_store.create(task.clone()).await {
-        let _ = push_config_store.delete_all(&config_task_id).await;
-        return Err(error);
+    match runtime.task_store.create(&task).await {
+        Ok(version) => Ok(Some(StoredTask::new(task, version))),
+        Err(error) => {
+            let _ = push_config_store.delete_all(&config_task_id).await;
+            Err(error)
+        }
     }
-    Ok(Some(task))
 }
 
 /// The task an execution that failed midway leaves behind: FAILED, so a
@@ -606,10 +635,11 @@ async fn create_task(
 /// subscribers. A task already terminal (canceled meanwhile) is left alone.
 async fn fail_task(
     runtime: &ExecutionRuntime,
-    task: Option<Task>,
+    current: Option<StoredTask>,
     error: &A2AError,
 ) -> Option<Task> {
-    let mut task = task.filter(|task| !task.status.state.is_terminal())?;
+    let current = current.filter(|current| !current.task.status.state.is_terminal())?;
+    let mut task = current.task;
     let text = crate::sanitized_internal_error(&error.message).message;
     task.status = TaskStatus::new(TaskState::Failed)
         .with_message({
@@ -619,7 +649,8 @@ async fn fail_task(
             message
         })
         .with_timestamp(chrono::Utc::now());
-    save_task(runtime.task_store.as_ref(), task).await.ok()
+    let saved = save_task(runtime.task_store.as_ref(), task, Some(current.version)).await;
+    saved.ok().map(|saved| saved.task)
 }
 
 /// The status update that delivers a task's current status: the shape a
@@ -756,11 +787,15 @@ async fn drive_execution(
     active: Arc<ActiveExecution>,
     exec_ctx: crate::ExecutorContext,
     mut pending: Option<PendingTask>,
+    version: Option<TaskVersion>,
 ) {
+    // The task as this execution last read or wrote it, with its version:
+    // a write over it fails if another writer got there first.
     let mut current_task = {
         let state = active.state.read().await;
-        state.snapshot_task.clone()
-    };
+        state.snapshot_task.clone().zip(version)
+    }
+    .map(|(task, version)| StoredTask::new(task, version));
     let mut stream = runtime.executor.execute(exec_ctx);
     let mut failure = None;
     // §3.1.2: a response is one Message, or a Task and its updates, not both.
@@ -794,8 +829,9 @@ async fn drive_execution(
                 };
                 match applied {
                     Ok(updated_task) => {
-                        current_task = updated_task.clone();
-                        active.publish(Ok(&event), updated_task).await;
+                        current_task = updated_task;
+                        let snapshot = current_task.as_ref().map(|current| current.task.clone());
+                        active.publish(Ok(&event), snapshot).await;
                         queue_push(
                             &task_id,
                             runtime.push_config_store.as_deref(),
@@ -1214,13 +1250,14 @@ impl DefaultRequestHandler {
         self.task_store
             .get(task_id)
             .await?
+            .map(|stored| stored.task)
             .ok_or_else(|| A2AError::task_not_found(task_id))
     }
 
     async fn prepare_task_for_execution(
         &self,
         req: &SendMessageRequest,
-    ) -> Result<(Task, Option<Task>, String), A2AError> {
+    ) -> Result<(Task, Option<StoredTask>, String), A2AError> {
         // A2A §3.4.2: a client-provided taskId MUST reference an existing task,
         // and client-provided ids for *creating* tasks are not supported. Only
         // an absent taskId may mint a new one.
@@ -1234,7 +1271,7 @@ impl DefaultRequestHandler {
         }
         if stored
             .as_ref()
-            .is_some_and(|task| task.status.state.is_terminal())
+            .is_some_and(|stored| stored.task.status.state.is_terminal())
         {
             return Err(A2AError::unsupported_operation(format!(
                 "task {task_id} has already reached a terminal state"
@@ -1243,7 +1280,7 @@ impl DefaultRequestHandler {
 
         // A2A §3.4.3: reject a mismatching contextId/taskId pair, and infer
         // contextId from the task when only taskId is given.
-        let context_id = match stored.as_ref() {
+        let context_id = match stored.as_ref().map(|stored| &stored.task) {
             Some(task) => {
                 if let Some(requested) = req.message.context_id.as_deref() {
                     if requested != task.context_id {
@@ -1263,7 +1300,7 @@ impl DefaultRequestHandler {
                 .unwrap_or_else(new_context_id),
         };
 
-        let task = if let Some(mut existing) = stored.clone() {
+        let task = if let Some(mut existing) = stored.clone().map(|stored| stored.task) {
             // A continuation turn's own incoming message was never otherwise
             // recorded anywhere: the executor only sees it via `ctx.message`
             // for deciding this turn's behavior, and `apply_event_to_task`
@@ -1345,7 +1382,9 @@ impl DefaultRequestHandler {
             )));
         }
         self.validate_content_types(&req.message)?;
-        let (task, stored_task, context_id) = self.prepare_task_for_execution(&req).await?;
+        let (task, stored, context_id) = self.prepare_task_for_execution(&req).await?;
+        let version = stored.as_ref().map(|stored| stored.version);
+        let stored_task = stored.map(|stored| stored.task);
         let task_id = task.id.clone();
         let push_config = self.request_push_config(&task_id, &req, ctx.version)?;
         // A continuation's task exists; a new one waits for its first event.
@@ -1401,6 +1440,7 @@ impl DefaultRequestHandler {
                 active_execution,
                 exec_ctx,
                 pending,
+                version,
             )
             .await;
         });
@@ -1543,11 +1583,7 @@ impl RequestHandler for DefaultRequestHandler {
 
     async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
         self.authorize(&ctx.service_params, Some(&req.id))?;
-        let mut task = self
-            .task_store
-            .get(&req.id)
-            .await?
-            .ok_or_else(|| A2AError::task_not_found(&req.id))?;
+        let mut task = self.load_task(&req.id).await?;
         apply_history_length(&mut task, req.history_length);
         Ok(compat::task(task, ctx.version))
     }
@@ -1670,7 +1706,8 @@ impl RequestHandler for DefaultRequestHandler {
         };
 
         let mut stream = self.executor.cancel(exec_ctx);
-        let mut current_task = Some(task);
+        // `begin_cancel` gives no version: the first event reads it.
+        let mut current_task = None;
         let mut terminal_pushed = false;
 
         while let Some(event) = stream.next().await {
@@ -1690,7 +1727,8 @@ impl RequestHandler for DefaultRequestHandler {
                             return Err(error);
                         }
                     };
-                    current_task = updated_task.clone();
+                    current_task = updated_task;
+                    let updated_task = current_task.as_ref().map(|current| current.task.clone());
 
                     if let Some(active) = &active_execution {
                         active.publish(Ok(&event), updated_task).await;
@@ -2160,15 +2198,19 @@ mod tests {
 
     #[async_trait]
     impl TaskStore for PagingTaskStore {
-        async fn create(&self, task: Task) -> Result<TaskVersion, A2AError> {
+        async fn create(&self, task: &Task) -> Result<TaskVersion, A2AError> {
             self.inner.create(task).await
         }
 
-        async fn update(&self, task: Task) -> Result<TaskVersion, A2AError> {
-            self.inner.update(task).await
+        async fn update(
+            &self,
+            task: &Task,
+            expected: TaskVersion,
+        ) -> Result<TaskVersion, A2AError> {
+            self.inner.update(task, expected).await
         }
 
-        async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+        async fn get(&self, task_id: &str) -> Result<Option<StoredTask>, A2AError> {
             self.inner.get(task_id).await
         }
 
@@ -2322,7 +2364,7 @@ mod tests {
     async fn seed_task(handler: &DefaultRequestHandler, task_id: &str, context_id: &str) {
         handler
             .task_store
-            .create(Task::new(
+            .create(&Task::new(
                 task_id,
                 context_id,
                 TaskStatus::new(TaskState::Submitted),
@@ -2660,7 +2702,7 @@ mod tests {
     async fn test_status_update_backfills_missing_timestamp() {
         let store = InMemoryTaskStore::new();
         store
-            .create(Task::new(
+            .create(&Task::new(
                 "t-backfill",
                 "ctx",
                 TaskStatus::new(TaskState::Submitted).with_timestamp(chrono::Utc::now()),
@@ -2679,7 +2721,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("status update yields a task");
+        .expect("status update yields a task")
+        .task;
 
         assert_eq!(updated.status.state, TaskState::Working);
         assert!(
@@ -2694,7 +2737,7 @@ mod tests {
     async fn test_status_update_preserves_supplied_timestamp() {
         let store = InMemoryTaskStore::new();
         store
-            .create(Task::new(
+            .create(&Task::new(
                 "t-preserve",
                 "ctx",
                 TaskStatus::new(TaskState::Submitted),
@@ -2717,7 +2760,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("status update yields a task");
+        .expect("status update yields a task")
+        .task;
 
         assert_eq!(updated.status.timestamp, Some(supplied));
     }
@@ -2740,13 +2784,14 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("task event yields a task");
+        .expect("task event yields a task")
+        .task;
 
         assert!(
             returned.status.timestamp.is_some(),
             "missing status timestamp must be backfilled on the task-snapshot path"
         );
-        let persisted = store.get("t-snapshot").await.unwrap().unwrap();
+        let persisted = store.get("t-snapshot").await.unwrap().unwrap().task;
         assert!(
             persisted.status.timestamp.is_some(),
             "the persisted task must carry a timestamp"
@@ -2774,10 +2819,11 @@ mod tests {
         )
         .await
         .unwrap()
-        .expect("task event yields a task");
+        .expect("task event yields a task")
+        .task;
 
         assert_eq!(returned.status.timestamp, Some(supplied));
-        let persisted = store.get("t-snapshot-kept").await.unwrap().unwrap();
+        let persisted = store.get("t-snapshot-kept").await.unwrap().unwrap().task;
         assert_eq!(persisted.status.timestamp, Some(supplied));
     }
 
@@ -3353,7 +3399,7 @@ mod tests {
                 InMemoryTaskStore::new(),
             );
             let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Working));
-            handler.task_store.create(task).await.unwrap();
+            handler.task_store.create(&task).await.unwrap();
             let code = handler
                 .cancel_task(&CallContext::default(), CancelTaskRequest::new("t1"))
                 .await
@@ -4094,7 +4140,7 @@ mod tests {
         let handler = make_handler();
         handler
             .task_store
-            .create(Task::new(
+            .create(&Task::new(
                 "t-done",
                 "c-done",
                 TaskStatus::new(TaskState::Completed),
@@ -4175,7 +4221,13 @@ mod tests {
                 .unwrap();
         }
 
-        let task = handler.task_store.get(&task_id).await.unwrap().unwrap();
+        let task = handler
+            .task_store
+            .get(&task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .task;
         let history = task.history.expect("history must accumulate across turns");
         let texts: Vec<_> = history.iter().map(|m| m.text()).collect();
         assert_eq!(
@@ -4222,7 +4274,13 @@ mod tests {
             .send_message(&CallContext::default(), send_req(Some("t-infer"), None))
             .await
             .unwrap();
-        let task = handler.task_store.get("t-infer").await.unwrap().unwrap();
+        let task = handler
+            .task_store
+            .get("t-infer")
+            .await
+            .unwrap()
+            .unwrap()
+            .task;
         assert_eq!(task.context_id, "c-infer");
     }
 
@@ -4278,7 +4336,7 @@ mod tests {
         let store = InMemoryTaskStore::new();
         store
             .create(
-                Task::new(
+                &Task::new(
                     "t-artifact",
                     "ctx",
                     TaskStatus::new(TaskState::Completed).with_timestamp(chrono::Utc::now()),
@@ -4323,7 +4381,7 @@ mod tests {
         let ctx = CallContext::default();
         // First create a task via the store directly
         let task = Task::new("t2", "c2", TaskStatus::new(TaskState::Working));
-        handler.task_store.create(task).await.unwrap();
+        handler.task_store.create(&task).await.unwrap();
         let req = CancelTaskRequest::new("t2");
         let result = handler.cancel_task(&ctx, req).await.unwrap();
         assert_eq!(result.status.state, TaskState::Canceled);
@@ -4340,7 +4398,7 @@ mod tests {
         ];
         for handler in handlers {
             let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Working));
-            handler.task_store.create(task).await.unwrap();
+            handler.task_store.create(&task).await.unwrap();
             let req = CancelTaskRequest::new("t1");
             let task = handler
                 .cancel_task(&CallContext::default(), req)
@@ -4355,7 +4413,7 @@ mod tests {
         let handler = Arc::new(make_handler());
         let ctx = CallContext::default();
         let task = Task::new("t-race", "c-race", TaskStatus::new(TaskState::Working));
-        handler.task_store.create(task).await.unwrap();
+        handler.task_store.create(&task).await.unwrap();
 
         let handlers = vec![Arc::clone(&handler), Arc::clone(&handler)];
         let mut results = Vec::new();
@@ -4377,7 +4435,7 @@ mod tests {
         let handler = make_handler();
         let ctx = CallContext::default();
         let task = Task::new("t3", "c3", TaskStatus::new(TaskState::Completed));
-        handler.task_store.create(task).await.unwrap();
+        handler.task_store.create(&task).await.unwrap();
         let req = CancelTaskRequest::new("t3");
         let result = handler.cancel_task(&ctx, req).await;
         match result {
@@ -4395,7 +4453,7 @@ mod tests {
             "c-canceled",
             TaskStatus::new(TaskState::Canceled),
         );
-        handler.task_store.create(task).await.unwrap();
+        handler.task_store.create(&task).await.unwrap();
         let req = CancelTaskRequest::new("t-canceled");
         let result = handler.cancel_task(&ctx, req).await.unwrap();
         assert_eq!(result.status.state, TaskState::Canceled);
@@ -4411,7 +4469,7 @@ mod tests {
         ] {
             handler
                 .task_store
-                .create(Task::new(id, format!("c-{id}"), TaskStatus::new(state)))
+                .create(&Task::new(id, format!("c-{id}"), TaskStatus::new(state)))
                 .await
                 .unwrap();
             let result = handler.cancel_task(&ctx, CancelTaskRequest::new(id)).await;
@@ -4436,7 +4494,7 @@ mod tests {
         let ctx = CallContext::default();
         handler
             .task_store
-            .create(task_with_history("hist", "c", 3))
+            .create(&task_with_history("hist", "c", 3))
             .await
             .unwrap();
 
@@ -4564,7 +4622,7 @@ mod tests {
         let handler = make_handler();
         handler
             .task_store
-            .create(Task::new(
+            .create(&Task::new(
                 "t-done",
                 "c-done",
                 TaskStatus::new(TaskState::Completed),
@@ -4790,15 +4848,19 @@ mod tests {
 
     #[async_trait]
     impl TaskStore for GatedTaskStore {
-        async fn create(&self, task: Task) -> Result<TaskVersion, A2AError> {
+        async fn create(&self, task: &Task) -> Result<TaskVersion, A2AError> {
             self.inner.create(task).await
         }
 
-        async fn update(&self, task: Task) -> Result<TaskVersion, A2AError> {
-            self.inner.update(task).await
+        async fn update(
+            &self,
+            task: &Task,
+            expected: TaskVersion,
+        ) -> Result<TaskVersion, A2AError> {
+            self.inner.update(task, expected).await
         }
 
-        async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+        async fn get(&self, task_id: &str) -> Result<Option<StoredTask>, A2AError> {
             if !self.gate.armed.swap(false, Ordering::SeqCst) {
                 return self.inner.get(task_id).await;
             }
@@ -4831,8 +4893,8 @@ mod tests {
             inner: InMemoryTaskStore::new(),
             gate: Arc::new(StoreGate::default()),
         };
-        store.create(task_with_history("a", "c", 0)).await.unwrap();
-        store.create(task_with_history("b", "c", 0)).await.unwrap();
+        store.create(&task_with_history("a", "c", 0)).await.unwrap();
+        store.create(&task_with_history("b", "c", 0)).await.unwrap();
         let listed = store.list(&ListTasksRequest::default()).await.unwrap();
         let mut ids: Vec<&str> = listed.tasks.iter().map(|t| t.id.as_str()).collect();
         ids.sort_unstable();
@@ -5639,24 +5701,24 @@ mod tests {
         // Pin that, so a later edit cannot quietly make them lie.
         let tasks = PagingTaskStore::new(0, true);
         let task = Task::new("t-delegated", "c1", TaskStatus::new(TaskState::Submitted));
-        tasks.create(task.clone()).await.unwrap();
+        tasks.create(&task).await.unwrap();
         assert_eq!(
             tasks
                 .get("t-delegated")
                 .await
                 .unwrap()
-                .map(|t| t.status.state),
+                .map(|t| t.task.status.state),
             Some(TaskState::Submitted)
         );
         let mut done = task.clone();
         done.status.state = TaskState::Completed;
-        tasks.update(done).await.unwrap();
+        tasks.update(&done, TaskVersion::new(1)).await.unwrap();
         assert_eq!(
             tasks
                 .get("t-delegated")
                 .await
                 .unwrap()
-                .map(|t| t.status.state),
+                .map(|t| t.task.status.state),
             Some(TaskState::Completed)
         );
 
@@ -5666,7 +5728,7 @@ mod tests {
         let mut cancelable = task.clone();
         cancelable.id = "t-cancelable".into();
         cancelable.status.state = TaskState::Working;
-        tasks.create(cancelable).await.unwrap();
+        tasks.create(&cancelable).await.unwrap();
         assert_eq!(
             tasks
                 .begin_cancel("t-cancelable")
@@ -6691,15 +6753,19 @@ mod tests {
 
     #[async_trait]
     impl TaskStore for CancelUpdateFailsStore {
-        async fn create(&self, task: Task) -> Result<TaskVersion, A2AError> {
+        async fn create(&self, task: &Task) -> Result<TaskVersion, A2AError> {
             self.0.create(task).await
         }
 
-        async fn update(&self, _task: Task) -> Result<TaskVersion, A2AError> {
+        async fn update(
+            &self,
+            _task: &Task,
+            _expected: TaskVersion,
+        ) -> Result<TaskVersion, A2AError> {
             Err(A2AError::internal("cancel event persistence failed"))
         }
 
-        async fn get(&self, id: &str) -> Result<Option<Task>, A2AError> {
+        async fn get(&self, id: &str) -> Result<Option<StoredTask>, A2AError> {
             self.0.get(id).await
         }
 
@@ -7219,7 +7285,7 @@ mod tests {
         for (task_id, artifact_id) in [("t-first", "a-1"), ("t-second", "a-2")] {
             handler
                 .task_store
-                .create(Task::new(
+                .create(&Task::new(
                     task_id,
                     context_id,
                     TaskStatus::new(TaskState::Working),
@@ -7396,7 +7462,7 @@ mod tests {
         let task_store = InMemoryTaskStore::new();
         // Saving a task id that is already taken fails.
         let task = task_with_history("t-taken", "c-taken", 0);
-        task_store.create(task.clone()).await.unwrap();
+        task_store.create(&task).await.unwrap();
         let push_config_store = Arc::new(InMemoryPushConfigStore::new());
         let runtime = ExecutionRuntime {
             executor: Arc::new(EchoExecutor),
@@ -7623,6 +7689,133 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(config.protocol_version.as_deref(), Some("1.1"));
+    }
+
+    /// Adds an artifact named for it, then asks for input again. Both racers
+    /// wait at `barrier` first, so each read the task before either writes.
+    struct RacingExecutor {
+        name: &'static str,
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    impl crate::AgentExecutor for RacingExecutor {
+        fn execute(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            let artifact = Artifact::new(self.name, vec![Part::text(self.name)]);
+            let added = StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent::new(
+                ctx.task_id.clone(),
+                ctx.context_id.clone(),
+                artifact,
+            ));
+            let asked = status_event(&ctx, TaskState::InputRequired, None);
+            let barrier = Arc::clone(&self.barrier);
+            stream::once(async move {
+                barrier.wait().await;
+                Ok(added)
+            })
+            .chain(stream::iter([Ok(asked)]))
+            .boxed()
+        }
+
+        fn cancel(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            EchoExecutor.cancel(ctx)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_two_handlers_on_one_store_have_one_winner_per_round() {
+        let store: Arc<dyn crate::TaskStore> = Arc::new(InMemoryTaskStore::new());
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let handler = |name| {
+            let executor = RacingExecutor {
+                name,
+                barrier: Arc::clone(&barrier),
+            };
+            let mut handler = DefaultRequestHandler::new(executor, InMemoryTaskStore::new());
+            handler.task_store = Arc::clone(&store);
+            handler
+        };
+        let (a, b) = (handler("a"), handler("b"));
+        let ctx = CallContext::default();
+
+        for round in 0..crate::task_store::contract::RACE_ROUNDS {
+            let id = format!("t-race-{round}");
+            let waiting = Task::new(&id, "c1", TaskStatus::new(TaskState::InputRequired));
+            store.create(&waiting).await.unwrap();
+            let (from_a, from_b) = timeout(
+                Duration::from_secs(5),
+                futures::future::join(
+                    a.send_message(&ctx, follow_up(&id)),
+                    b.send_message(&ctx, follow_up(&id)),
+                ),
+            )
+            .await
+            .expect("both turns end");
+
+            let (winner, loser) = match (from_a, from_b) {
+                (Ok(_), Err(error)) => ("a", error),
+                (Err(error), Ok(_)) => ("b", error),
+                other => panic!("round {round}: {other:?}"),
+            };
+            assert!(is_conflict(&loser), "round {round}: {loser:?}");
+            let stored = store.get(&id).await.unwrap().unwrap().task;
+            assert_eq!(stored.status.state, TaskState::InputRequired);
+            let names: Vec<_> = stored
+                .artifacts
+                .iter()
+                .flatten()
+                .map(|a| a.artifact_id.as_str())
+                .collect();
+            assert_eq!(
+                names,
+                [winner],
+                "round {round}: the loser's artifact is not kept"
+            );
+            assert_eq!(stored.history.map(|history| history.len()), Some(1));
+
+            // The loser's failed write left the task writable.
+            let loser = if winner == "a" { &b } else { &a };
+            let canceled = loser
+                .cancel_task(&ctx, CancelTaskRequest::new(id))
+                .await
+                .unwrap();
+            assert_eq!(canceled.status.state, TaskState::Canceled, "round {round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_stale_write_waits_for_the_terminal_guard_or_fails() {
+        let store = InMemoryTaskStore::new();
+        let task = Task::new("t-stale", "c1", TaskStatus::new(TaskState::Working));
+        let read = store.create(&task).await.unwrap();
+
+        // Another writer moved a running task on: the stale write fails and
+        // changes nothing.
+        let moved = store.update(&task, read).await.unwrap();
+        let error = save_task(&store, task.clone(), Some(read))
+            .await
+            .unwrap_err();
+        assert!(is_conflict(&error), "{error:?}");
+        assert_eq!(store.get("t-stale").await.unwrap().unwrap().version, moved);
+
+        // One that ended it: the store's terminal guard decides.
+        store.begin_cancel("t-stale").await.unwrap();
+        let error = save_task(&store, task.clone(), Some(read))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::INVALID_REQUEST, "{error:?}");
+        let mut canceled = task;
+        canceled.status = TaskStatus::new(TaskState::Canceled)
+            .with_message(Message::new(Role::Agent, vec![Part::text("stopped")]));
+        let saved = save_task(&store, canceled.clone(), Some(read))
+            .await
+            .unwrap();
+        assert_eq!(store.get("t-stale").await.unwrap(), Some(saved));
     }
 }
 

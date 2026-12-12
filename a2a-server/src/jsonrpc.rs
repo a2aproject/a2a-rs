@@ -487,7 +487,7 @@ mod tests {
         use crate::TaskStore;
         let store = InMemoryTaskStore::new();
         let task = Task::new("t1", "c1", TaskStatus::new(TaskState::Working));
-        store.create(task).await.unwrap();
+        store.create(&task).await.unwrap();
         let app = jsonrpc_router(Arc::new(DefaultRequestHandler::new(EchoExecutor, store)));
         let params = serde_json::json!({"id": "t1"});
         let resp = post_jsonrpc(app, methods::CANCEL_TASK, params).await;
