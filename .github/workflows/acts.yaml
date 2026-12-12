@@ -14,6 +14,8 @@ on:
       - 'a2a-server/**'
       - 'itk/**'
       - 'acts/**'
+      - 'scripts/acts_known_gaps.py'
+      - 'scripts/test_acts_known_gaps.py'
       - 'Cargo.toml'
       - 'Cargo.lock'
       # Self-callout: re-run when this workflow changes so YAML edits are
@@ -32,6 +34,14 @@ jobs:
   acts:
     name: ACTS Conformance
     runs-on: ubuntu-latest
+    # About 15 minutes observed; a hung test must not hold the runner for hours.
+    timeout-minutes: 45
+    env:
+      # One value for the checkout and the driver, bumped together with the
+      # corpus (the head of a2aproject/a2a-itk#126, see below).
+      A2A_ITK_REVISION: 15574694c7e132c9fe5a8216af18826eb0cf398f
+      ITK_ACTS_TRANSPORTS: jsonrpc,grpc,rest
+      ITK_ACTS_SPEC_VERSIONS: "1.0,1.1"
 
     steps:
       - name: Checkout code
@@ -41,7 +51,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: a2aproject/a2a-itk
-          ref: main
+          # The head of the open A2A 1.1 stack, a2aproject/a2a-itk#126: a
+          # runner that runs at 1.1, and its byte-identical mirror of the ACTS
+          # corpus at a2aproject/A2A@cb936a75 (tests/acts, A2A#2468). A commit,
+          # so a corpus change arrives as a deliberate bump. Back to a commit
+          # of main once the stack is merged.
+          ref: ${{ env.A2A_ITK_REVISION }}
           path: itk/a2a-itk
 
       - name: Set up Docker Buildx
@@ -56,18 +71,32 @@ jobs:
           cache-from: type=gha,scope=itk_service
           cache-to: type=gha,mode=max,scope=itk_service
 
+      - name: Test the known-gaps check
+        run: python3 -m unittest discover -s scripts -p test_acts_known_gaps.py
+
       - name: Run ACTS Conformance Suite
-        # Temporarily advisory: the driver gates on `must` conformance here,
-        # which no SDK passes yet. Delete this line to make it a merge
-        # requirement.
+        # Advisory: the driver fails unless every `must` test passes at every
+        # A2A version, and the 1.1 run has known gaps (acts/known-gaps.md).
+        # The next step is the regression check.
         continue-on-error: true
         run: bash run_itk.sh
         working-directory: itk
         env:
-          A2A_ITK_REVISION: main
           ITK_ACTS_RUN: "1"
-          ITK_ACTS_TRANSPORTS: jsonrpc,grpc,rest
           ITK_SKIP_BUILD: "1"
+
+      - name: Compare with the known ACTS gaps
+        # Fails on a test that does not pass and acts/known-gaps.md does not
+        # list, on a report with no tests, and on a missing report.
+        # Advisory for now. To gate pull requests, delete this line and the
+        # one on the run step above, drop the `paths` filter and add a
+        # `merge_group` trigger as itk.yaml has, so the check exists on every
+        # pull request and merge-queue entry, then require it.
+        continue-on-error: true
+        run: >-
+          python3 scripts/acts_known_gaps.py
+          --versions "$ITK_ACTS_SPEC_VERSIONS" --transports "$ITK_ACTS_TRANSPORTS"
+          acts/known-gaps.md itk/acts_results*_*.json
 
       - name: Upload ACTS reports
         if: always()

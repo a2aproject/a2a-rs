@@ -8,7 +8,12 @@
 # A prefix listed here but not implemented makes the test FAIL, not skip:
 # deliberately, so lagging support stays visible in the conformance report
 # instead of quietly shrinking it. Adding a behaviour means adding a branch in
-# `run` and an entry here.
+# `run` and an entry here. Tests that still fail, and why, are listed in
+# `known-gaps.md`.
+#
+# `acts_version` is the version of the ACTS format (ACTS §17), not of A2A: the
+# corpus for A2A 1.1 is written in ACTS 1.0 as well. The A2A versions a run
+# covers are set by ITK_ACTS_SPEC_VERSIONS in .github/workflows/acts.yaml.
 
 acts_version: "1.0"
 
@@ -105,7 +110,23 @@ behaviors:
     artifacts:
       - text: "chunk one chunk two chunk three"
 
-  # A2A 1.1 only: these run once the agent serves 1.1 (#661).
+  # A2A 1.1 only: a run at 1.0 uses none of these.
+  - prefix: "tck-progress-update"
+    description: "Report progress twice while WORKING, each with a new status message, then complete"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+
+  - prefix: "tck-hold-working"
+    description: "Stay in WORKING for the argument in ms (2000 without one) with no update, then complete"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+
+  - prefix: "tck-stream-input-required"
+    description: "Stream working -> input-required; on the next client message, working -> completed"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+    streaming: true
+
   - prefix: "tck-user-artifact-echo"
     description: "Take client-written artifacts, write none, and name the last one received; complete on 'done'"
     response_type: task

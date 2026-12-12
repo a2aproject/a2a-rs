@@ -44,6 +44,7 @@ pub const BEHAVIOR: &str = "tck-client-parse";
 /// What the fixture answers with, for every request it receives.
 #[derive(Clone)]
 struct Fixture {
+    /// One payload, or for a `wire_stream` an array of events.
     payload: Value,
     /// `application/json` for unary payloads. The JSON-RPC transport treats a
     /// response as SSE unless the content type says otherwise — a *missing*
@@ -58,26 +59,35 @@ fn is_enveloped(payload: &Value) -> bool {
         .any(|key| payload.get(key).is_some())
 }
 
-async fn respond(State(fixture): State<Fixture>, body: String) -> impl IntoResponse {
-    let mut payload = fixture.payload.clone();
+/// `payload` with the request's JSON-RPC id, if it is an envelope.
+fn with_id(mut payload: Value, id: Option<&Value>) -> Value {
+    if !is_enveloped(&payload) {
+        return payload;
+    }
+    if let (Some(id), Some(object)) = (id, payload.as_object_mut()) {
+        object.insert("id".to_string(), id.clone());
+    }
+    payload
+}
 
+async fn respond(State(fixture): State<Fixture>, body: String) -> impl IntoResponse {
     // Echo the request's JSON-RPC id, which is what a real server does. The
     // corpus's canned payloads carry a fixed id that cannot match one the
     // client invented at call time, so a client validating the correlation
     // would reject the payload before parsing any of it — leaving the test
     // measuring correlation rather than parsing.
-    if is_enveloped(&payload)
-        && let Ok(request) = serde_json::from_str::<Value>(&body)
-        && let Some(id) = request.get("id")
-        && let Some(object) = payload.as_object_mut()
-    {
-        object.insert("id".to_string(), id.clone());
-    }
+    let request = serde_json::from_str::<Value>(&body).ok();
+    let id = request.as_ref().and_then(|request| request.get("id"));
 
-    (
-        [(header::CONTENT_TYPE, fixture.content_type)],
-        payload.to_string(),
-    )
+    let body = match fixture.payload {
+        // One SSE event per entry, in order.
+        Value::Array(events) => events
+            .into_iter()
+            .map(|event| format!("data: {}\n\n", with_id(event, id)))
+            .collect(),
+        payload => with_id(payload, id).to_string(),
+    };
+    ([(header::CONTENT_TYPE, fixture.content_type)], body)
 }
 
 /// Serve `payload` on a loopback port until the returned guard is dropped.
@@ -89,9 +99,14 @@ async fn spawn_fixture(payload: Value) -> Result<(String, tokio::task::JoinHandl
         .local_addr()
         .map_err(|e| format!("fixture listener has no address: {e}"))?;
 
+    let content_type = if payload.is_array() {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
     let app = Router::new().fallback(respond).with_state(Fixture {
         payload,
-        content_type: "application/json",
+        content_type,
     });
 
     let handle = tokio::spawn(async move {
@@ -167,6 +182,26 @@ async fn run(operation: &str, endpoint: &str) -> Result<Value, A2AError> {
             rendered(serde_json::to_value(&task))
         }
 
+        // A `wire_stream`: the events the client surfaced, read to the end.
+        // A stream error is one of them; a failed call is the error alone.
+        "send_streaming_message" | "subscribe_to_task" => {
+            use futures::TryStreamExt;
+            let client = client_for(endpoint.to_string()).map_err(A2AError::internal)?;
+            let stream = if operation == "subscribe_to_task" {
+                client
+                    .subscribe_to_task(&SubscribeToTaskRequest::new("acts"))
+                    .await?
+            } else {
+                let message = Message::new(Role::User, vec![Part::text("acts")]);
+                client
+                    .send_streaming_message(&SendMessageRequest::new(message))
+                    .await?
+            };
+            let events: Vec<StreamResponse> = stream.try_collect().await?;
+            let events: Result<Vec<Value>, _> = events.iter().map(serde_json::to_value).collect();
+            rendered(events.map(|events| json!({ "events": events })))
+        }
+
         other => Err(A2AError::unsupported_operation(format!(
             "unsupported client operation {other:?}"
         ))),
@@ -177,7 +212,8 @@ fn rendered(result: Result<Value, serde_json::Error>) -> Result<Value, A2AError>
     result.map_err(|e| A2AError::internal(format!("could not render the parse result: {e}")))
 }
 
-/// Read `{operation, wire_payload}` out of the step's data part.
+/// Read `{operation, wire_payload}`, or `{operation, wire_stream}`, out of
+/// the step's data part.
 pub fn request_from(message: &Message) -> Option<(String, Value)> {
     for part in &message.parts {
         let PartContent::Data(data) = &part.content else {
@@ -186,7 +222,11 @@ pub fn request_from(message: &Message) -> Option<(String, Value)> {
         let Some(operation) = data.get("operation").and_then(Value::as_str) else {
             continue;
         };
-        let payload = data.get("wire_payload").cloned().unwrap_or(Value::Null);
+        let payload = data
+            .get("wire_payload")
+            .or_else(|| data.get("wire_stream"))
+            .cloned()
+            .unwrap_or(Value::Null);
         return Some((operation.to_string(), payload));
     }
     None
@@ -356,5 +396,60 @@ mod tests {
                 .unwrap()
                 .contains("teleport")
         );
+    }
+
+    #[test]
+    fn a_wire_stream_is_the_payload_when_there_is_no_wire_payload() {
+        let message = data_message(json!({
+            "operation": "subscribe_to_task",
+            "wire_stream": [{"jsonrpc": "2.0", "result": {}}],
+        }));
+        let (operation, payload) = request_from(&message).expect("a request");
+        assert_eq!(operation, "subscribe_to_task");
+        assert!(payload.is_array());
+    }
+
+    #[tokio::test]
+    async fn a_wire_stream_parses_into_the_events_the_client_surfaced() {
+        // CLIENT-PARSE-008: an event of an unknown kind is skipped.
+        let parsed = parse(
+            "send_streaming_message",
+            json!([
+                {"jsonrpc": "2.0", "id": "req-008", "result": {"task": {
+                    "id": "t1", "contextId": "c1",
+                    "status": {"state": "TASK_STATE_WORKING"}, "generation": "2"}}},
+                {"jsonrpc": "2.0", "id": "req-008", "result": {"futureEvent": {"taskId": "t1"}}},
+                {"jsonrpc": "2.0", "id": "req-008", "result": {"statusUpdate": {
+                    "taskId": "t1", "contextId": "c1",
+                    "status": {"state": "TASK_STATE_COMPLETED"}, "generation": "3"}}},
+            ]),
+        )
+        .await;
+        let events = parsed["events"].as_array();
+        let events = events.unwrap_or_else(|| panic!("{parsed}"));
+        assert_eq!(events.len(), 2, "{parsed}");
+        assert_eq!(events[0]["task"]["id"], json!("t1"));
+        let completed = &events[1]["statusUpdate"]["status"]["state"];
+        assert_eq!(completed, &json!("TASK_STATE_COMPLETED"), "{parsed}");
+    }
+
+    #[tokio::test]
+    async fn a_subscription_surfaces_a_message_update() {
+        // CLIENT-PARSE-009.
+        let parsed = parse(
+            "subscribe_to_task",
+            json!([
+                {"jsonrpc": "2.0", "id": "req-009", "result": {"task": {
+                    "id": "t1", "contextId": "c1",
+                    "status": {"state": "TASK_STATE_INPUT_REQUIRED"}}}},
+                {"jsonrpc": "2.0", "id": "req-009", "result": {"messageUpdate": {
+                    "taskId": "t1", "contextId": "c1", "generation": "3",
+                    "message": {"messageId": "m1", "role": "ROLE_USER",
+                                "parts": [{"text": "more"}]}}}},
+            ]),
+        )
+        .await;
+        let update = &parsed["events"][1]["messageUpdate"];
+        assert_eq!(update["message"]["messageId"], json!("m1"), "{parsed}");
     }
 }

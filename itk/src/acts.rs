@@ -45,6 +45,14 @@ const CANCEL_HEARTBEATS: usize = 120;
 /// The artifact `tck-artifact-owned` writes when its argument names none.
 const OWNED_ARTIFACT: &str = "agent-artifact";
 
+/// How long `tck-hold-working` holds without an argument, and the longest
+/// argument it takes; a longer one gets the default (ACTS §11.3).
+const HOLD_DEFAULT: Duration = Duration::from_secs(2);
+const HOLD_MAX: Duration = Duration::from_secs(60);
+
+/// How many progress updates `tck-progress-update` sends before completing.
+const PROGRESS_UPDATES: usize = 2;
+
 /// The environment variable that asks for a diminished agent card.
 ///
 /// Four ACTS tests assert that an agent *without* a capability answers
@@ -60,14 +68,14 @@ pub fn capabilities() -> AgentCapabilities {
         return AgentCapabilities::default()
             .with_streaming(false)
             .with_push_notifications(false)
-            .with_extended_agent_card(false);
+            .with_extended_agent_card(false)
+            .with_user_artifacts(false);
     }
-    // `userArtifacts` is a 1.1 field, declared once the agent serves 1.1
-    // (#661): a 1.0 card does not carry it.
     AgentCapabilities::default()
         .with_streaming(true)
         .with_push_notifications(true)
         .with_extended_agent_card(true)
+        .with_user_artifacts(true)
 }
 
 /// The behaviour named by `text`, if any.
@@ -123,6 +131,16 @@ fn opening(ctx: &ExecutorContext) -> Option<&str> {
 fn argument<'a>(ctx: &'a ExecutorContext, behavior: &str) -> Option<&'a str> {
     let rest = opening(ctx)?.trim_start().strip_prefix(behavior)?;
     rest.split_whitespace().next()
+}
+
+/// How long `tck-hold-working` holds: its argument in milliseconds, or the
+/// default when that is missing or not a duration it takes.
+fn hold(ctx: &ExecutorContext) -> Duration {
+    argument(ctx, "tck-hold-working")
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis)
+        .filter(|hold| *hold <= HOLD_MAX)
+        .unwrap_or(HOLD_DEFAULT)
 }
 
 /// Whether the client said `done`, which ends a multi-turn behaviour.
@@ -275,6 +293,37 @@ pub fn run(
                 yield status(&ctx, TaskState::Completed, Some("tck-stream-chunked ok"));
             }
 
+            // A2A 1.1: a status update that keeps the state still changes the
+            // task, so each one advances the generation.
+            "tck-progress-update" => {
+                for step in 1..=PROGRESS_UPDATES {
+                    let progress = format!("progress {step} of {PROGRESS_UPDATES}");
+                    yield status(&ctx, TaskState::Working, Some(&progress));
+                }
+                yield status(&ctx, TaskState::Completed, Some("tck-progress-update ok"));
+            }
+
+            // A2A 1.1: holds still, so a long-poll at its generation waits.
+            "tck-hold-working" => {
+                let cancel = ctx.cancel.clone();
+                let canceled = tokio::select! {
+                    _ = sleep(hold(&ctx)) => false,
+                    _ = cancel.cancelled() => true,
+                };
+                if !canceled {
+                    yield status(&ctx, TaskState::Completed, Some("tck-hold-working ok"));
+                }
+            }
+
+            // A2A 1.1: asks once; a 1.1 stream stays open across the answer.
+            "tck-stream-input-required" => {
+                if ctx.stored_task.is_none() {
+                    yield status(&ctx, TaskState::InputRequired, Some("input please"));
+                } else {
+                    yield status(&ctx, TaskState::Completed, Some("tck-stream-input-required ok"));
+                }
+            }
+
             // A2A 1.1: the client writes artifacts; the agent writes none.
             "tck-user-artifact-echo" => {
                 if said_done(&ctx) {
@@ -397,7 +446,8 @@ mod tests {
         let full = AgentCapabilities::default()
             .with_streaming(true)
             .with_push_notifications(true)
-            .with_extended_agent_card(true);
+            .with_extended_agent_card(true)
+            .with_user_artifacts(true);
         assert_eq!(capabilities(), full);
     }
 
@@ -483,6 +533,72 @@ mod tests {
         assert!(written.is_empty());
 
         let ctx = continuing(opening, None, Some("done"));
+        assert_eq!(outcome(ctx).await.0, TaskState::Completed);
+    }
+
+    /// The states a run reports, with their status messages, in order.
+    async fn states(ctx: ExecutorContext) -> Vec<(TaskState, Option<String>)> {
+        use futures::StreamExt;
+        let behavior = behavior_for(&ctx).expect("a behaviour");
+        let events: Vec<_> = run(behavior, ctx).map(Result::unwrap).collect().await;
+        let states = events.into_iter().filter_map(|event| match event {
+            StreamResponse::StatusUpdate(update) => {
+                let text = update.status.message.as_ref().and_then(Message::text);
+                Some((update.status.state.clone(), text.map(str::to_owned)))
+            }
+            _ => None,
+        });
+        states.collect()
+    }
+
+    #[tokio::test]
+    async fn progress_update_reports_progress_while_working_then_completes() {
+        let states = states(context(Some("tck-progress-update generation"))).await;
+        let progress: Vec<_> = states
+            .iter()
+            .filter(|(state, text)| *state == TaskState::Working && text.is_some())
+            .collect();
+        assert_eq!(progress.len(), PROGRESS_UPDATES, "{states:?}");
+        assert_ne!(progress[0].1, progress[1].1, "each carries a new message");
+        assert_eq!(states.last().unwrap().0, TaskState::Completed);
+    }
+
+    #[test]
+    fn hold_working_reads_its_duration_from_the_argument() {
+        let hold_of = |text| hold(&context(Some(text)));
+        assert_eq!(
+            hold_of("tck-hold-working 4000 long-poll"),
+            Duration::from_millis(4000)
+        );
+        assert_eq!(hold_of("tck-hold-working"), HOLD_DEFAULT);
+        assert_eq!(hold_of("tck-hold-working soon"), HOLD_DEFAULT);
+        assert_eq!(hold_of("tck-hold-working 3600000"), HOLD_DEFAULT);
+    }
+
+    #[tokio::test]
+    async fn hold_working_holds_still_then_completes() {
+        let states = states(context(Some("tck-hold-working 10"))).await;
+        let states: Vec<_> = states.into_iter().map(|(state, _)| state).collect();
+        assert_eq!(states, [TaskState::Working, TaskState::Completed]);
+    }
+
+    #[tokio::test]
+    async fn hold_working_stops_when_canceled() {
+        let ctx = context(Some("tck-hold-working 60000"));
+        ctx.cancel.cancel();
+        let states = states(ctx).await;
+        let states: Vec<_> = states.into_iter().map(|(state, _)| state).collect();
+        assert_eq!(states, [TaskState::Working]);
+    }
+
+    #[tokio::test]
+    async fn stream_input_required_asks_once_then_completes() {
+        let opening = "tck-stream-input-required stays open";
+        assert_eq!(
+            outcome(context(Some(opening))).await.0,
+            TaskState::InputRequired
+        );
+        let ctx = continuing(opening, Some("input please"), Some("the answer"));
         assert_eq!(outcome(ctx).await.0, TaskState::Completed);
     }
 }
