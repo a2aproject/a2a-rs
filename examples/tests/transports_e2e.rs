@@ -81,7 +81,10 @@ impl RequestHandler for TestHandler {
         _ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError> {
-        let task_id = req.message.task_id.unwrap_or_else(|| "task-1".to_string());
+        let task_id = req
+            .message
+            .and_then(|m| m.task_id)
+            .unwrap_or_else(|| "task-1".to_string());
         Ok(SendMessageResponse::Task(sample_task(
             &task_id,
             TaskState::Completed,
@@ -674,8 +677,8 @@ async fn rest_transport_push_delivery_end_to_end() {
         .unwrap();
 
     let mut request = send_message_request();
-    request.message.task_id = Some("task-rest-push".to_string());
-    request.message.context_id = Some("ctx-rest-push".to_string());
+    request.message.as_mut().unwrap().task_id = Some("task-rest-push".to_string());
+    request.message.as_mut().unwrap().context_id = Some("ctx-rest-push".to_string());
 
     let response = transport
         .send_message(&versioned_params(), &request)
@@ -722,8 +725,8 @@ async fn jsonrpc_transport_push_delivery_end_to_end() {
     let transport = JsonRpcTransport::new(Client::new(), format!("{base_url}/rpc"));
 
     let mut request = send_message_request();
-    request.message.task_id = Some("task-rpc-push".to_string());
-    request.message.context_id = Some("ctx-rpc-push".to_string());
+    request.message.as_mut().unwrap().task_id = Some("task-rpc-push".to_string());
+    request.message.as_mut().unwrap().context_id = Some("ctx-rpc-push".to_string());
     request.configuration = Some(
         SendMessageConfiguration::default().with_task_push_notification_config(
             TaskPushNotificationConfig::new(String::new(), webhook_url.clone())

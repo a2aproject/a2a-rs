@@ -42,6 +42,9 @@ const LONG_RUNNING_DELAY: Duration = Duration::from_secs(1);
 const CANCEL_HEARTBEAT: Duration = Duration::from_secs(1);
 const CANCEL_HEARTBEATS: usize = 120;
 
+/// The artifact `tck-artifact-owned` writes when its argument names none.
+const OWNED_ARTIFACT: &str = "agent-artifact";
+
 /// The environment variable that asks for a diminished agent card.
 ///
 /// Four ACTS tests assert that an agent *without* a capability answers
@@ -59,6 +62,8 @@ pub fn capabilities() -> AgentCapabilities {
             .with_push_notifications(false)
             .with_extended_agent_card(false);
     }
+    // `userArtifacts` is a 1.1 field, declared once the agent serves 1.1
+    // (#661): a 1.0 card does not carry it.
     AgentCapabilities::default()
         .with_streaming(true)
         .with_push_notifications(true)
@@ -97,20 +102,47 @@ pub fn behavior_in(text: &str) -> Option<String> {
 /// where it was declared. The server writes `history` once, at task creation,
 /// so `history[0]` is that opening message.
 pub fn behavior_for(ctx: &ExecutorContext) -> Option<String> {
-    if let Some(named) = ctx
-        .message
-        .as_ref()
-        .and_then(Message::text)
-        .and_then(behavior_in)
-    {
-        return Some(named);
+    opening(ctx).and_then(behavior_in)
+}
+
+/// The text that names the behaviour: the incoming message's, or that of the
+/// message that opened the task. A request with only artifacts has none.
+fn opening(ctx: &ExecutorContext) -> Option<&str> {
+    let incoming = ctx.message.as_ref().and_then(Message::text);
+    if incoming.and_then(behavior_in).is_some() {
+        return incoming;
     }
     ctx.stored_task
         .as_ref()
         .and_then(|task| task.history.as_ref())
         .and_then(|history| history.first())
         .and_then(Message::text)
-        .and_then(behavior_in)
+}
+
+/// The first word after the behaviour's name (ACTS §11.3).
+fn argument<'a>(ctx: &'a ExecutorContext, behavior: &str) -> Option<&'a str> {
+    let rest = opening(ctx)?.trim_start().strip_prefix(behavior)?;
+    rest.split_whitespace().next()
+}
+
+/// Whether the client said `done`, which ends a multi-turn behaviour.
+fn said_done(ctx: &ExecutorContext) -> bool {
+    let said = ctx.message.as_ref().and_then(Message::text);
+    said.is_some_and(|text| text.trim().eq_ignore_ascii_case(MULTI_TURN_DONE))
+}
+
+/// `artifact-received:<text>` for the last artifact the request carried,
+/// the status message as it was for a request without one.
+fn artifact_received(ctx: &ExecutorContext) -> Option<String> {
+    let received = ctx.artifact_updates.last().map(|update| {
+        let text = update.artifact.parts.first().and_then(Part::as_text);
+        format!("artifact-received:{}", text.unwrap_or_default())
+    });
+    let kept = || {
+        let status = &ctx.stored_task.as_ref()?.status;
+        status.message.as_ref()?.text().map(str::to_owned)
+    };
+    received.or_else(kept)
 }
 
 fn status(ctx: &ExecutorContext, state: TaskState, text: Option<&str>) -> StreamResponse {
@@ -243,6 +275,42 @@ pub fn run(
                 yield status(&ctx, TaskState::Completed, Some("tck-stream-chunked ok"));
             }
 
+            // A2A 1.1: the client writes artifacts; the agent writes none.
+            "tck-user-artifact-echo" => {
+                if said_done(&ctx) {
+                    yield status(&ctx, TaskState::Completed, Some("user artifacts complete"));
+                } else {
+                    let received = artifact_received(&ctx);
+                    yield status(&ctx, TaskState::InputRequired, received.as_deref());
+                }
+            }
+
+            // A2A 1.1: the agent writes an artifact the client may not update;
+            // the server refuses that update before this runs (UA-3).
+            "tck-artifact-owned" => {
+                let artifact_id = argument(&ctx, "tck-artifact-owned").unwrap_or(OWNED_ARTIFACT);
+                let written = ctx
+                    .stored_task
+                    .iter()
+                    .flat_map(|task| task.artifacts.iter().flatten())
+                    .any(|artifact| artifact.artifact_id == artifact_id);
+                if said_done(&ctx) {
+                    yield status(&ctx, TaskState::Completed, Some("owned artifact complete"));
+                } else {
+                    if !written {
+                        yield StreamResponse::ArtifactUpdate(
+                            TaskArtifactUpdateEvent::new(
+                                ctx.task_id.clone(),
+                                ctx.context_id.clone(),
+                                Artifact::new(artifact_id, vec![Part::text("agent text")]),
+                            )
+                            .with_last_chunk(true),
+                        );
+                    }
+                    yield status(&ctx, TaskState::InputRequired, Some("waiting for done"));
+                }
+            }
+
             "tck-complete-task" => yield status(&ctx, TaskState::Completed, Some("tck-complete-task ok")),
             "tck-task-failure" => yield status(&ctx, TaskState::Failed, Some("tck-task-failure ok")),
             "tck-reject-task" => yield status(&ctx, TaskState::Rejected, Some("tck-reject-task ok")),
@@ -331,5 +399,90 @@ mod tests {
             .with_push_notifications(true)
             .with_extended_agent_card(true);
         assert_eq!(capabilities(), full);
+    }
+
+    fn context(text: Option<&str>) -> ExecutorContext {
+        let mut ctx = ExecutorContext::new("t", "c");
+        ctx.message = text.map(|text| Message::new(Role::User, vec![Part::text(text)]));
+        ctx
+    }
+
+    /// A continuation of a task that `opening` opened, its status `asked`.
+    fn continuing(opening: &str, asked: Option<&str>, text: Option<&str>) -> ExecutorContext {
+        let mut ctx = context(text);
+        let mut status = TaskStatus::new(TaskState::InputRequired);
+        status.message = asked.map(|asked| Message::new(Role::Agent, vec![Part::text(asked)]));
+        let task = Task::new("t", "c", status)
+            .with_history(vec![Message::new(Role::User, vec![Part::text(opening)])]);
+        ctx.stored_task = Some(task);
+        ctx
+    }
+
+    fn client_artifact(id: &str, text: &str) -> TaskArtifactUpdateEvent {
+        TaskArtifactUpdateEvent::new("t", "c", Artifact::new(id, vec![Part::text(text)]))
+    }
+
+    /// What a run ends on, and the ids of the artifacts it writes.
+    async fn outcome(ctx: ExecutorContext) -> (TaskState, Option<String>, Vec<String>) {
+        use futures::StreamExt;
+        let behavior = behavior_for(&ctx).expect("a behaviour");
+        let events: Vec<_> = run(behavior, ctx).map(Result::unwrap).collect().await;
+        let written = events.iter().filter_map(|event| match event {
+            StreamResponse::ArtifactUpdate(update) => Some(update.artifact.artifact_id.clone()),
+            _ => None,
+        });
+        let written = written.collect();
+        let Some(StreamResponse::StatusUpdate(last)) = events.last() else {
+            panic!("{events:?}")
+        };
+        let text = last.status.message.as_ref().and_then(Message::text);
+        (last.status.state.clone(), text.map(str::to_owned), written)
+    }
+
+    #[tokio::test]
+    async fn user_artifact_echo_names_the_last_artifact_and_ends_on_done() {
+        let opening = "tck-user-artifact-echo create";
+        let mut ctx = context(Some(opening));
+        ctx.artifact_updates = vec![client_artifact("x", "first"), client_artifact("y", "last")];
+        let (state, text, written) = outcome(ctx).await;
+        assert_eq!(state, TaskState::InputRequired);
+        assert_eq!(text.as_deref(), Some("artifact-received:last"));
+        assert!(written.is_empty(), "the agent writes none");
+
+        // Artifacts alone route by the opening message.
+        let mut ctx = continuing(opening, Some("artifact-received:last"), None);
+        ctx.artifact_updates = vec![client_artifact("z", "second")];
+        let (_, text, _) = outcome(ctx).await;
+        assert_eq!(text.as_deref(), Some("artifact-received:second"));
+
+        // A message alone keeps the status message.
+        let ctx = continuing(opening, Some("artifact-received:second"), Some("hello"));
+        let (state, text, _) = outcome(ctx).await;
+        assert_eq!(state, TaskState::InputRequired);
+        assert_eq!(text.as_deref(), Some("artifact-received:second"));
+
+        let ctx = continuing(opening, None, Some("done"));
+        assert_eq!(outcome(ctx).await.0, TaskState::Completed);
+    }
+
+    #[tokio::test]
+    async fn artifact_owned_writes_its_artifact_once_and_ends_on_done() {
+        let opening = "tck-artifact-owned core-userart-010-agent";
+        let (state, _, written) = outcome(context(Some(opening))).await;
+        assert_eq!(state, TaskState::InputRequired);
+        assert_eq!(written, ["core-userart-010-agent"]);
+
+        let (_, _, written) = outcome(context(Some("tck-artifact-owned"))).await;
+        assert_eq!(written, [OWNED_ARTIFACT]);
+
+        let mut ctx = continuing(opening, None, Some("more"));
+        let written = Artifact::new("core-userart-010-agent", vec![Part::text("agent text")]);
+        ctx.stored_task.as_mut().unwrap().artifacts = Some(vec![written]);
+        let (state, _, written) = outcome(ctx).await;
+        assert_eq!(state, TaskState::InputRequired);
+        assert!(written.is_empty());
+
+        let ctx = continuing(opening, None, Some("done"));
+        assert_eq!(outcome(ctx).await.0, TaskState::Completed);
     }
 }

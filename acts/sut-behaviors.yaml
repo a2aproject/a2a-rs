@@ -104,3 +104,14 @@ behaviors:
     streaming: true
     artifacts:
       - text: "chunk one chunk two chunk three"
+
+  # A2A 1.1 only: these run once the agent serves 1.1 (#661).
+  - prefix: "tck-user-artifact-echo"
+    description: "Take client-written artifacts, write none, and name the last one received; complete on 'done'"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+
+  - prefix: "tck-artifact-owned"
+    description: "Write one artifact the client may not update (the argument is its artifactId); complete on 'done'"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED

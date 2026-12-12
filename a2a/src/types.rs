@@ -1071,7 +1071,10 @@ impl SendMessageConfiguration {
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageRequest {
-    pub message: Message,
+    /// The message to send. Absent only from a request that sends
+    /// [`artifact_updates`](Self::artifact_updates) to an existing task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Message>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configuration: Option<SendMessageConfiguration>,
@@ -1083,9 +1086,9 @@ pub struct SendMessageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
 
-    /// Artifacts the client writes, for an agent whose card sets
-    /// `userArtifacts`. The SDK's default request handler does not accept
-    /// them yet.
+    /// Artifacts the client writes (A2A 1.1), for an agent whose card sets
+    /// `userArtifacts`. They apply after the message, in order. The server
+    /// assigns their `generation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_updates: Option<Vec<TaskArtifactUpdateEvent>>,
 }
@@ -1094,11 +1097,23 @@ impl SendMessageRequest {
     /// A request to send `message`, with the server's default configuration.
     pub fn new(message: Message) -> Self {
         SendMessageRequest {
-            message,
+            message: Some(message),
             configuration: None,
             metadata: None,
             tenant: None,
             artifact_updates: None,
+        }
+    }
+
+    /// A request that sends only `artifact_updates`, with no message, to the
+    /// existing task each update names.
+    pub fn from_artifact_updates(artifact_updates: Vec<TaskArtifactUpdateEvent>) -> Self {
+        SendMessageRequest {
+            message: None,
+            configuration: None,
+            metadata: None,
+            tenant: None,
+            artifact_updates: Some(artifact_updates),
         }
     }
 
@@ -1919,7 +1934,7 @@ mod tests {
     #[test]
     fn test_send_message_request_serde() {
         let req = SendMessageRequest {
-            message: Message::new(Role::User, vec![Part::text("hello")]),
+            message: Some(Message::new(Role::User, vec![Part::text("hello")])),
             configuration: Some(SendMessageConfiguration {
                 accepted_output_modes: Some(vec!["text/plain".to_string()]),
                 task_push_notification_config: None,
@@ -1939,6 +1954,19 @@ mod tests {
             req.configuration.as_ref().unwrap().history_length,
             back.configuration.as_ref().unwrap().history_length
         );
+    }
+
+    // A request with only artifact updates has no `message` on the wire.
+    #[test]
+    fn test_send_message_request_without_a_message_serde() {
+        let update =
+            TaskArtifactUpdateEvent::new("t1", "c1", Artifact::new("a1", vec![Part::text("x")]));
+        let req = SendMessageRequest::from_artifact_updates(vec![update]);
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(json.get("message").is_none(), "{json}");
+        assert_eq!(json["artifactUpdates"][0]["taskId"], "t1");
+        let back: SendMessageRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, req);
     }
 
     #[test]

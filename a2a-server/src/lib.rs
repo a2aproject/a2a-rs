@@ -68,6 +68,7 @@ pub mod push;
 pub mod rest;
 pub mod sse;
 pub mod task_store;
+mod user_artifacts;
 mod writer;
 
 // Push-URL validation internals reached by the fuzz target in fuzz/ — see
