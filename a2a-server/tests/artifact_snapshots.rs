@@ -7,7 +7,7 @@ use a2a::{
     SendMessageRequest, SendMessageResponse, StreamResponse, Task, TaskArtifactUpdateEvent,
     TaskState, TaskStatus, TaskStatusUpdateEvent, error_code,
 };
-use a2a_server::task_store::{StoredTask, TaskVersion};
+use a2a_server::task_store::{StoredTask, TaskOrder, TaskVersion};
 use a2a_server::{
     AgentExecutor, DefaultRequestHandler, ExecutorContext, InMemoryTaskStore, RequestHandler,
     TaskStore,
@@ -300,8 +300,12 @@ impl TaskStore for CountingTaskStore {
         self.inner.begin_cancel(task_id).await
     }
 
-    async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
-        self.inner.list(req).await
+    async fn list(
+        &self,
+        req: &ListTasksRequest,
+        order: TaskOrder,
+    ) -> Result<ListTasksResponse, A2AError> {
+        self.inner.list(req, order).await
     }
 }
 

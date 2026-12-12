@@ -1049,8 +1049,12 @@ mod tests {
             self.inner.get(id).await
         }
 
-        async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
-            self.inner.list(req).await
+        async fn list(
+            &self,
+            req: &ListTasksRequest,
+            order: crate::compat::TaskOrder,
+        ) -> Result<ListTasksResponse, A2AError> {
+            self.inner.list(req, order).await
         }
 
         async fn begin_cancel(&self, id: &str) -> Result<Task, A2AError> {

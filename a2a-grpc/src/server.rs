@@ -431,6 +431,93 @@ mod tests {
         assert_eq!(state, proto::TaskState::Canceled as i32);
     }
 
+    /// Sends a message for a WORKING task with history and a timeline, and
+    /// returns it as the send's `task_view` shapes it.
+    async fn send_with_view(
+        handler: &GrpcHandler<DefaultRequestHandler>,
+        version: &str,
+        view: proto::TaskView,
+    ) -> proto::Task {
+        let mut send = pbconv::to_proto_send_message_request(&a2a::SendMessageRequest::new(
+            a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("hi")]),
+        ));
+        send.configuration = Some(proto::SendMessageConfiguration {
+            task_view: view as i32,
+            ..Default::default()
+        });
+        let response = handler.send_message(req(send, Some(version))).await;
+        match response.unwrap().into_inner().payload {
+            Some(proto::send_message_response::Payload::Task(task)) => task,
+            other => panic!("expected a task, got {other:?}"),
+        }
+    }
+
+    /// Whether `task` has history and a timeline.
+    #[allow(deprecated)]
+    fn has_history_and_timeline(task: &proto::Task) -> (bool, bool) {
+        (!task.history.is_empty(), !task.timeline.is_empty())
+    }
+
+    /// A 1.0 caller has no views: a summary still has the history.
+    #[tokio::test]
+    async fn test_a_view_from_a_1_0_caller_is_ignored() {
+        let handler = grpc_handler(&[A2AVersion::V1_0]);
+        let task = send_with_view(&handler, "1.0", proto::TaskView::Summary).await;
+        assert_eq!(has_history_and_timeline(&task), (true, false));
+        let get = proto::GetTaskRequest {
+            id: task.id,
+            view: proto::TaskView::Summary as i32,
+            ..Default::default()
+        };
+        let task = handler.get_task(req(get, Some("1.0"))).await.unwrap();
+        assert_eq!(has_history_and_timeline(task.get_ref()), (true, false));
+    }
+
+    /// The views of SendMessage, GetTask and ListTasks reach the handler.
+    #[cfg(feature = "unstable-1-1")]
+    #[tokio::test]
+    async fn test_the_views_shape_what_a_1_1_caller_gets() {
+        let handler = grpc_handler(&[A2AVersion::V1_0, A2AVersion::V1_1]);
+        let summary = send_with_view(&handler, "1.1", proto::TaskView::Summary).await;
+        assert_eq!(has_history_and_timeline(&summary), (false, false));
+        let full = send_with_view(&handler, "1.1", proto::TaskView::Unspecified).await;
+        assert_eq!(has_history_and_timeline(&full), (true, true));
+
+        for (view, expected) in [
+            (proto::TaskView::Unspecified, (true, true)),
+            (proto::TaskView::Summary, (false, false)),
+        ] {
+            let get = proto::GetTaskRequest {
+                id: full.id.clone(),
+                view: view as i32,
+                ..Default::default()
+            };
+            let task = handler.get_task(req(get, Some("1.1"))).await.unwrap();
+            assert_eq!(
+                has_history_and_timeline(task.get_ref()),
+                expected,
+                "{view:?}"
+            );
+        }
+
+        // No view lists no timeline; a full view does.
+        for (view, expected) in [
+            (proto::TaskView::Unspecified, (true, false)),
+            (proto::TaskView::Full, (true, true)),
+        ] {
+            let list = proto::ListTasksRequest {
+                view: view as i32,
+                ..Default::default()
+            };
+            let page = handler.list_tasks(req(list, Some("1.1"))).await.unwrap();
+            let tasks = &page.get_ref().tasks;
+            assert_eq!(tasks.len(), 2);
+            for task in tasks {
+                assert_eq!(has_history_and_timeline(task), expected, "{view:?}");
+            }
+        }
+    }
+
     /// Every RPC negotiates before it reads the request.
     #[tokio::test]
     async fn test_every_rpc_rejects_an_unsupported_or_missing_version() {
