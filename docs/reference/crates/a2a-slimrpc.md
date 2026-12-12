@@ -15,3 +15,4 @@ The SLIM RPC binding for A2A v1, for clients and servers. Imported as
 | Feature | Default | What it does |
 |---|---|---|
 | `fuzzing` | no | For the fuzz targets. Not meant for applications. |
+| `unstable-1-1` | no | Turns on `unstable-1-1` in `a2a-server-lf`, so the server can serve A2A 1.1. Unstable until 1.1 is declared. |

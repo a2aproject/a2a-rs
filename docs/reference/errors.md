@@ -19,6 +19,7 @@ Each column names the function and file it is read from.
 | `EXTENDED_CARD_NOT_CONFIGURED` | -32007 | 400 | `FAILED_PRECONDITION` | `FailedPrecondition` |
 | `EXTENSION_SUPPORT_REQUIRED` | -32008 | 400 | `FAILED_PRECONDITION` | `FailedPrecondition` |
 | `VERSION_NOT_SUPPORTED` | -32009 | 400 | `FAILED_PRECONDITION` | `FailedPrecondition` |
+| `TASK_GENERATION_MISMATCH` | -32010 | 409 | `ABORTED` | `Aborted` |
 | `PARSE_ERROR` | -32700 | 400 | `INVALID_ARGUMENT` | `InvalidArgument` |
 | `INVALID_REQUEST` | -32600 | 400 | `INVALID_ARGUMENT` | `InvalidArgument` |
 | `METHOD_NOT_FOUND` | -32601 | 501 | `UNIMPLEMENTED` | `Unimplemented` |
