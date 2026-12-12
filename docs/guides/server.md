@@ -82,6 +82,14 @@ events is narrower, and worth knowing before you write one:
   saves the message, so of two clients that send the same generation one wins,
   on one server or on several sharing a store. A message that creates a task,
   or comes from a 1.0 caller, is not checked.
+- **A stream follows the task, not one turn.** `SendStreamingMessage` and
+  `SubscribeToTask` share one channel per task, open while a turn runs or a
+  stream listens. A 1.1 caller's stream closes only at a terminal state, so it
+  carries the turns after `InputRequired`, each client message as a
+  `TaskMessageUpdateEvent`, and a new task's stream opens with the task at
+  generation 1. A 1.0 caller's stream closes at an interrupted state or when
+  its turn ends, as before. A stream more than 32 events behind ends with an
+  error.
 
 [`InMemoryTaskStore`](https://docs.rs/a2a-server-lf/latest/a2a_server/task_store/struct.InMemoryTaskStore.html)
 keeps every task it is given for the life of the process.

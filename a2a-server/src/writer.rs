@@ -432,13 +432,14 @@ impl TaskWriter {
     }
 
     /// Saves `task`, new, with its first mutation applied. A first snapshot
-    /// names the task, as a 1.0 server lets the executor do.
+    /// names the task, as a 1.0 server lets the executor do. Also returns
+    /// the task as created, at generation 1, before that mutation.
     pub(crate) async fn create(
         &self,
         store: &dyn TaskStore,
         mut task: Task,
         first: Mutation,
-    ) -> Result<Committed, A2AError> {
+    ) -> Result<(Task, Committed), A2AError> {
         if let Mutation::Snapshot(snapshot) = &first {
             task.id = snapshot.id.clone();
             task.context_id = snapshot.context_id.clone();
@@ -446,12 +447,14 @@ impl TaskWriter {
         let _lock = self.locks.lock(&task.id).await;
         let now = (self.clock)();
         create(&mut task, now);
+        let created = task.clone();
         let event = apply(&mut task, first, now)?;
         let version = store.create(&task).await?;
-        Ok(Committed {
+        let committed = Committed {
             stored: StoredTask::new(task, version),
             events: vec![event],
-        })
+        };
+        Ok((created, committed))
     }
 
     /// Applies `mutations` in order and saves the result, if the task meets
