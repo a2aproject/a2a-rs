@@ -36,6 +36,11 @@ pub fn holds_get_task_on_generation(version: A2AVersion) -> bool {
     version >= A2AVersion::V1_1
 }
 
+/// Whether a message's `ifGenerationMatch` is checked: 1.0 has no such field.
+pub fn checks_if_generation_match(version: A2AVersion) -> bool {
+    version >= A2AVersion::V1_1
+}
+
 /// The order of a `ListTasks` page.
 pub fn list_tasks_order(version: A2AVersion) -> TaskOrder {
     if version >= A2AVersion::V1_1 {
@@ -244,6 +249,12 @@ mod tests {
     fn test_only_1_1_holds_get_task_on_a_generation() {
         assert!(!holds_get_task_on_generation(V1_0));
         assert!(holds_get_task_on_generation(V1_1));
+    }
+
+    #[test]
+    fn test_only_1_1_checks_if_generation_match() {
+        assert!(!checks_if_generation_match(V1_0));
+        assert!(checks_if_generation_match(V1_1));
     }
 
     #[test]
