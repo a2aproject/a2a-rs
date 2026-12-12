@@ -99,6 +99,10 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         run: just test
 
+      - name: Run tests with A2A 1.1 on
+        if: steps.changes.outputs.code == 'true'
+        run: just test-1-1
+
       - name: Check copyright headers
         if: steps.changes.outputs.code == 'true' && matrix.os != 'windows-latest'
         shell: bash

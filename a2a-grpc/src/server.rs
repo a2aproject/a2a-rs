@@ -341,8 +341,11 @@ mod tests {
     }
 
     fn grpc_handler(versions: &[A2AVersion]) -> GrpcHandler<DefaultRequestHandler> {
-        let handler = DefaultRequestHandler::new(WorkingExecutor, InMemoryTaskStore::new())
-            .with_protocol_versions(versions.iter().copied());
+        let handler = DefaultRequestHandler::new(WorkingExecutor, InMemoryTaskStore::new());
+        // Serving another version than 1.0 needs the unstable-1-1 feature.
+        #[cfg(feature = "unstable-1-1")]
+        let handler = handler.with_protocol_versions(versions.iter().copied());
+        assert_eq!(handler.supported_versions(), versions);
         GrpcHandler::new(Arc::new(handler))
     }
 
@@ -360,16 +363,28 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
 
-        let both = grpc_handler(&[A2AVersion::V1_0, A2AVersion::V1_1]);
-        let ctx = both.call_context(&v1_1, methods::GET_TASK).unwrap();
-        assert_eq!(ctx.version, A2AVersion::V1_1);
+        let v1_0 = grpc_handler(&[A2AVersion::V1_0]);
+        let ctx = v1_0
+            .call_context(&metadata_with_version("1.0"), methods::GET_TASK)
+            .unwrap();
+        assert_eq!(ctx.version, A2AVersion::V1_0);
         assert_eq!(ctx.method, methods::GET_TASK);
+        let empty = v1_0.call_context(&tonic::metadata::MetadataMap::new(), methods::GET_TASK);
+        assert!(empty.is_err(), "an absent version is 0.3");
+    }
+
+    #[cfg(feature = "unstable-1-1")]
+    #[test]
+    fn test_call_context_negotiates_1_1_when_served() {
+        let both = grpc_handler(&[A2AVersion::V1_0, A2AVersion::V1_1]);
+        let ctx = both
+            .call_context(&metadata_with_version("1.1"), methods::GET_TASK)
+            .unwrap();
+        assert_eq!(ctx.version, A2AVersion::V1_1);
         let ctx = both
             .call_context(&metadata_with_version("1.0"), methods::GET_TASK)
             .unwrap();
         assert_eq!(ctx.version, A2AVersion::V1_0);
-        let empty = both.call_context(&tonic::metadata::MetadataMap::new(), methods::GET_TASK);
-        assert!(empty.is_err(), "an absent version is 0.3");
     }
 
     #[tokio::test]

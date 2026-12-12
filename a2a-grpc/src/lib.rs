@@ -23,7 +23,8 @@
 //!
 //! `rustls-tls` (default), `rustls-no-provider` and `native-tls` select the
 //! TLS stack, as in `a2a-client` and `a2a-server`, and turn on the same flag
-//! in both.
+//! in both. `unstable-1-1` turns on the `a2a-server` flag that can serve
+//! A2A 1.1, unstable until 1.1 is declared.
 
 pub mod client;
 pub mod errors;

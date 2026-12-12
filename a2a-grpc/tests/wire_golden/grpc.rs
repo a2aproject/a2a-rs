@@ -4,10 +4,12 @@
 //! The gRPC flows, calling the tonic service implementation directly.
 
 use std::pin::Pin;
+use std::sync::Arc;
 
 use a2a_grpc::GrpcHandler;
 use a2a_pb::proto::a2a_service_server::A2aService;
 use a2a_pb::{pbconv, proto, protojson};
+use a2a_server::DefaultRequestHandler;
 use futures::{Stream, StreamExt};
 use prost::Message;
 use serde_json::{Value, json};
@@ -161,7 +163,17 @@ fn subscribe(id: &str) -> proto::SubscribeToTaskRequest {
 
 #[tokio::test]
 async fn grpc_wire_matches_the_golden_corpus() {
-    let svc = GrpcHandler::new(handler());
+    grpc_flows(handler()).await;
+}
+
+#[cfg(feature = "unstable-1-1")]
+#[tokio::test]
+async fn grpc_wire_is_unchanged_for_a_1_0_caller_when_1_1_is_served() {
+    grpc_flows(crate::handler_1_1()).await;
+}
+
+async fn grpc_flows(handler: Arc<DefaultRequestHandler>) {
+    let svc = GrpcHandler::new(handler);
     let g = Golden::new("grpc");
 
     let sent = call!(g, "send_message" => svc.send_message(send(message("m-1", "hello"))));

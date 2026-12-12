@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
-use a2a_server::StaticAgentCard;
 use a2a_server::agent_card::agent_card_router;
 use a2a_server::jsonrpc::jsonrpc_router;
 use a2a_server::rest::rest_router;
+use a2a_server::{DefaultRequestHandler, StaticAgentCard};
 use axum::body::Body;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -117,7 +117,17 @@ fn request(method: &str, params: Value) -> String {
 
 #[tokio::test]
 async fn jsonrpc_wire_matches_the_golden_corpus() {
-    let http = Http(jsonrpc_router(handler()));
+    jsonrpc_flows(handler()).await;
+}
+
+#[cfg(feature = "unstable-1-1")]
+#[tokio::test]
+async fn jsonrpc_wire_is_unchanged_for_a_1_0_caller_when_1_1_is_served() {
+    jsonrpc_flows(crate::handler_1_1()).await;
+}
+
+async fn jsonrpc_flows(handler: Arc<DefaultRequestHandler>) {
+    let http = Http(jsonrpc_router(handler));
     let g = Golden::new("jsonrpc");
     let check = async |name: &str, headers, body: &str| {
         let [text, body] = http.send("POST", "/", headers, body).await;
@@ -176,7 +186,17 @@ const REST: Headers = &[
 
 #[tokio::test]
 async fn rest_wire_matches_the_golden_corpus() {
-    let http = Http(rest_router(handler()));
+    rest_flows(handler()).await;
+}
+
+#[cfg(feature = "unstable-1-1")]
+#[tokio::test]
+async fn rest_wire_is_unchanged_for_a_1_0_caller_when_1_1_is_served() {
+    rest_flows(crate::handler_1_1()).await;
+}
+
+async fn rest_flows(handler: Arc<DefaultRequestHandler>) {
+    let http = Http(rest_router(handler));
     let g = Golden::new("rest");
     let check = async |name: &str, method, uri: &str, body: Option<&str>| {
         let headers = if body.is_some() { REST } else { &REST[1..] };

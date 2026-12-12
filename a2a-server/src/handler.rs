@@ -14,6 +14,7 @@ use std::{
 use tokio::sync::{RwLock, broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::compat;
 use crate::middleware::{CallContext, ServiceParams};
 use crate::pagination::resolve_page_size;
 use crate::task_store::apply_history_length;
@@ -734,6 +735,21 @@ fn open_with_task(
         .boxed()
 }
 
+/// A caller's stream, each event shaped for its version (`compat::event`).
+fn for_version(
+    events: BoxStream<'static, Result<StreamResponse, A2AError>>,
+    version: A2AVersion,
+) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+    events
+        .filter_map(move |item| {
+            future::ready(match item {
+                Ok(event) => compat::event(event, version).map(Ok),
+                Err(error) => Some(Err(error)),
+            })
+        })
+        .boxed()
+}
+
 async fn drive_execution(
     runtime: ExecutionRuntime,
     task_id: TaskId,
@@ -977,7 +993,9 @@ impl DefaultRequestHandler {
     }
 
     /// The protocol versions to serve, 1.0 alone by default. A request for
-    /// any other version gets `VersionNotSupportedError`.
+    /// any other version gets `VersionNotSupportedError`. Serving 1.1 is
+    /// unstable until 1.1 is declared.
+    #[cfg(feature = "unstable-1-1")]
     pub fn with_protocol_versions(
         mut self,
         versions: impl IntoIterator<Item = A2AVersion>,
@@ -1157,6 +1175,24 @@ impl DefaultRequestHandler {
             .ok_or_else(A2AError::push_notification_not_supported)
     }
 
+    /// A new push config's version: the one it names, which must be served,
+    /// else the creating request's (PUSH-1).
+    fn push_config_version(
+        &self,
+        config: &mut TaskPushNotificationConfig,
+        version: A2AVersion,
+    ) -> Result<(), A2AError> {
+        match config.protocol_version.as_deref() {
+            None | Some("") => config.protocol_version = Some(version.as_str().to_owned()),
+            Some(named) => {
+                if !A2AVersion::parse(named).is_some_and(|v| self.versions.contains(&v)) {
+                    return Err(A2AError::version_not_supported(named));
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn queue_push(&self, task_id: &str, event: &StreamResponse) {
         queue_push(
             task_id,
@@ -1267,6 +1303,7 @@ impl DefaultRequestHandler {
         &self,
         task_id: &str,
         req: &SendMessageRequest,
+        version: A2AVersion,
     ) -> Result<Option<TaskPushNotificationConfig>, A2AError> {
         let Some(mut config) = req
             .configuration
@@ -1280,12 +1317,13 @@ impl DefaultRequestHandler {
         if config.tenant.is_none() {
             config.tenant = req.tenant.clone();
         }
+        self.push_config_version(&mut config, version)?;
         Ok(Some(config))
     }
 
     async fn start_execution(
         &self,
-        params: &ServiceParams,
+        ctx: &CallContext,
         req: SendMessageRequest,
         include_task_snapshot_in_context: bool,
     ) -> Result<StartedExecution, A2AError> {
@@ -1309,7 +1347,7 @@ impl DefaultRequestHandler {
         self.validate_content_types(&req.message)?;
         let (task, stored_task, context_id) = self.prepare_task_for_execution(&req).await?;
         let task_id = task.id.clone();
-        let push_config = self.request_push_config(&task_id, &req)?;
+        let push_config = self.request_push_config(&task_id, &req, ctx.version)?;
         // A continuation's task exists; a new one waits for its first event.
         let (snapshot, pending) = if stored_task.is_some() {
             if let Some(config) = push_config {
@@ -1341,7 +1379,7 @@ impl DefaultRequestHandler {
             context_id,
             metadata: req.metadata,
             user: None,
-            service_params: params.clone(),
+            service_params: ctx.service_params.clone(),
             tenant: req.tenant,
             cancel: active.cancel.clone(),
         };
@@ -1369,6 +1407,58 @@ impl DefaultRequestHandler {
 
         Ok((task_id, task, subscription_stream(receiver, None, 0)))
     }
+
+    /// The events of `task_id` from now on, as the store and its running
+    /// execution give them.
+    async fn subscription(
+        &self,
+        task_id: &str,
+    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
+        // Registered before the store is read: an execution that starts from
+        // here on attaches this subscription itself, so nothing is missed.
+        let mut waiter = self.execution_manager.subscribe(task_id).await;
+        if let Some((receiver, snapshot_task, sequence)) = waiter.attached() {
+            if snapshot_task.is_none() {
+                // Released by a cancel between turns before this stream began:
+                // the Task first (§3.1.6), then the cancellation's events. The
+                // store is read after the cancel, so this Task is CANCELED and
+                // ends the stream (`task_then_events`). An execution whose task
+                // is not created yet has no snapshot either: TaskNotFound.
+                let task = self.load_task(task_id).await?;
+                return Ok(task_then_events(task, receiver, sequence));
+            }
+            return Ok(subscription_stream(receiver, snapshot_task, sequence));
+        }
+
+        // A registry miss also happens once a task finishes and its
+        // execution is cleaned up, so it doesn't by itself mean the task
+        // never existed -- check the store to tell the two apart before
+        // reporting TaskNotFoundError.
+        let task = self.load_task(task_id).await?;
+        // An execution that started while the store was read may have moved
+        // the task on already; the waiter has everything it published.
+        if let Some((receiver, snapshot_task, sequence)) = waiter.attached() {
+            if snapshot_task.is_none() {
+                // Released by a cancel between turns while the store was read:
+                // the Task first (§3.1.6), then the cancellation's events.
+                return Ok(task_then_events(task, receiver, sequence));
+            }
+            return Ok(subscription_stream(receiver, snapshot_task, sequence));
+        }
+        if task.status.state.is_terminal() {
+            return Err(A2AError::unsupported_operation(format!(
+                "task {task_id} has already reached a terminal state"
+            )));
+        }
+
+        // The task is between turns, in an interrupted state; §3.1.6 allows
+        // subscribing to any non-terminal task. The stream opens with the
+        // task as stored, then follows the execution the next message starts
+        // to its end, as a resubscription would (TCK STREAM-SUB-002).
+        Ok(stream::once(async move { Ok(StreamResponse::Task(task)) })
+            .chain(waiter.into_stream())
+            .boxed())
+    }
 }
 
 #[async_trait]
@@ -1390,18 +1480,18 @@ impl RequestHandler for DefaultRequestHandler {
             .configuration
             .as_ref()
             .and_then(|configuration| configuration.history_length);
-        let (task_id, _, mut stream) = self
-            .start_execution(&ctx.service_params, req.clone(), true)
-            .await?;
+        let answer = |mut task: Task| {
+            apply_history_length(&mut task, history_length);
+            SendMessageResponse::Task(compat::task(task, ctx.version))
+        };
+        let (task_id, _, mut stream) = self.start_execution(ctx, req.clone(), true).await?;
         let mut last_event = None;
 
         while let Some(item) = stream.next().await {
             let event = item?;
 
             if let Some(interrupt_task_id) = should_interrupt_non_streaming(&req, &event) {
-                let mut task = self.load_task(&interrupt_task_id).await?;
-                apply_history_length(&mut task, history_length);
-                return Ok(SendMessageResponse::Task(task));
+                return Ok(answer(self.load_task(&interrupt_task_id).await?));
             }
 
             match event {
@@ -1413,27 +1503,16 @@ impl RequestHandler for DefaultRequestHandler {
         }
 
         match last_event {
-            Some(StreamResponse::Task(mut task)) => {
-                apply_history_length(&mut task, history_length);
-                Ok(SendMessageResponse::Task(task))
-            }
+            Some(StreamResponse::Task(task)) => Ok(answer(task)),
             Some(StreamResponse::StatusUpdate(update)) => {
-                let mut task = self.load_task(&update.task_id).await?;
-                apply_history_length(&mut task, history_length);
-                Ok(SendMessageResponse::Task(task))
+                Ok(answer(self.load_task(&update.task_id).await?))
             }
             Some(StreamResponse::ArtifactUpdate(update)) => {
-                let mut task = self.load_task(&update.task_id).await?;
-                apply_history_length(&mut task, history_length);
-                Ok(SendMessageResponse::Task(task))
+                Ok(answer(self.load_task(&update.task_id).await?))
             }
             Some(StreamResponse::Message(message)) => Ok(SendMessageResponse::Message(message)),
             // No event, or one the handler does not know: answer with the stored task.
-            _ => {
-                let mut task = self.load_task(&task_id).await?;
-                apply_history_length(&mut task, history_length);
-                Ok(SendMessageResponse::Task(task))
-            }
+            _ => Ok(answer(self.load_task(&task_id).await?)),
         }
     }
 
@@ -1449,18 +1528,17 @@ impl RequestHandler for DefaultRequestHandler {
             .configuration
             .as_ref()
             .and_then(|configuration| configuration.history_length);
-        let (_, initial_task, stream) = self
-            .start_execution(&ctx.service_params, req, false)
-            .await?;
+        let (_, initial_task, stream) = self.start_execution(ctx, req, false).await?;
         let stream = open_with_task(stream, initial_task);
-        Ok(Box::pin(stream.map(move |item| {
+        let stream = stream.map(move |item| {
             item.map(|mut event| {
                 if let StreamResponse::Task(task) = &mut event {
                     apply_history_length(task, history_length);
                 }
                 event
             })
-        })))
+        });
+        Ok(for_version(stream.boxed(), ctx.version))
     }
 
     async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
@@ -1471,7 +1549,7 @@ impl RequestHandler for DefaultRequestHandler {
             .await?
             .ok_or_else(|| A2AError::task_not_found(&req.id))?;
         apply_history_length(&mut task, req.history_length);
-        Ok(task)
+        Ok(compat::task(task, ctx.version))
     }
 
     /// Bounds the page twice, and neither is redundant: `TaskStore` is a
@@ -1507,7 +1585,7 @@ impl RequestHandler for DefaultRequestHandler {
                 task.artifacts = None;
             }
         }
-        Ok(response)
+        Ok(compat::list_tasks_response(response, ctx.version))
     }
 
     async fn cancel_task(
@@ -1522,7 +1600,7 @@ impl RequestHandler for DefaultRequestHandler {
         // returns the current task (matching a2a-go). Other terminal states
         // are still not cancelable, per A2A and a2a-cli SPEC.md §10.4.
         if task.status.state == TaskState::Canceled {
-            return Ok(task);
+            return Ok(compat::task(task, ctx.version));
         }
         if task.status.state.is_terminal() {
             return Err(A2AError::task_not_cancelable(&req.id));
@@ -1539,7 +1617,7 @@ impl RequestHandler for DefaultRequestHandler {
                 // other terminal state is still not cancelable.
                 let raced = self.load_task(&req.id).await?;
                 if raced.status.state == TaskState::Canceled {
-                    return Ok(raced);
+                    return Ok(compat::task(raced, ctx.version));
                 }
                 return Err(error);
             }
@@ -1654,7 +1732,7 @@ impl RequestHandler for DefaultRequestHandler {
         }
         drop(parked);
         self.execution_manager.release(&task);
-        Ok(task)
+        Ok(compat::task(task, ctx.version))
     }
 
     async fn subscribe_to_task(
@@ -1664,62 +1742,21 @@ impl RequestHandler for DefaultRequestHandler {
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         self.authorize(&ctx.service_params, Some(&req.id))?;
         self.require_streaming()?;
-        // Registered before the store is read: an execution that starts from
-        // here on attaches this subscription itself, so nothing is missed.
-        let mut waiter = self.execution_manager.subscribe(&req.id).await;
-        if let Some((receiver, snapshot_task, sequence)) = waiter.attached() {
-            if snapshot_task.is_none() {
-                // Released by a cancel between turns before this stream began:
-                // the Task first (§3.1.6), then the cancellation's events. The
-                // store is read after the cancel, so this Task is CANCELED and
-                // ends the stream (`task_then_events`). An execution whose task
-                // is not created yet has no snapshot either: TaskNotFound.
-                let task = self.load_task(&req.id).await?;
-                return Ok(task_then_events(task, receiver, sequence));
-            }
-            return Ok(subscription_stream(receiver, snapshot_task, sequence));
-        }
-
-        // A registry miss also happens once a task finishes and its
-        // execution is cleaned up, so it doesn't by itself mean the task
-        // never existed -- check the store to tell the two apart before
-        // reporting TaskNotFoundError.
-        let task = self.load_task(&req.id).await?;
-        // An execution that started while the store was read may have moved
-        // the task on already; the waiter has everything it published.
-        if let Some((receiver, snapshot_task, sequence)) = waiter.attached() {
-            if snapshot_task.is_none() {
-                // Released by a cancel between turns while the store was read:
-                // the Task first (§3.1.6), then the cancellation's events.
-                return Ok(task_then_events(task, receiver, sequence));
-            }
-            return Ok(subscription_stream(receiver, snapshot_task, sequence));
-        }
-        if task.status.state.is_terminal() {
-            return Err(A2AError::unsupported_operation(format!(
-                "task {} has already reached a terminal state",
-                req.id
-            )));
-        }
-
-        // The task is between turns, in an interrupted state; §3.1.6 allows
-        // subscribing to any non-terminal task. The stream opens with the
-        // task as stored, then follows the execution the next message starts
-        // to its end, as a resubscription would (TCK STREAM-SUB-002).
-        Ok(stream::once(async move { Ok(StreamResponse::Task(task)) })
-            .chain(waiter.into_stream())
-            .boxed())
+        let events = self.subscription(&req.id).await?;
+        Ok(for_version(events, ctx.version))
     }
 
     async fn create_push_config(
         &self,
         ctx: &CallContext,
-        req: TaskPushNotificationConfig,
+        mut req: TaskPushNotificationConfig,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         self.authorize(&ctx.service_params, Some(&req.task_id))?;
-        let saved = self.push_config_store_checked()?.save(req).await?;
+        let store = self.push_config_store_checked()?;
+        self.push_config_version(&mut req, ctx.version)?;
+        let saved = store.save(req).await?;
         self.reset_push_failures(&saved.task_id, saved.id.as_deref());
-        Ok(saved)
+        Ok(compat::push_config(saved, ctx.version))
     }
 
     async fn get_push_config(
@@ -1728,9 +1765,11 @@ impl RequestHandler for DefaultRequestHandler {
         req: GetTaskPushNotificationConfigRequest,
     ) -> Result<TaskPushNotificationConfig, A2AError> {
         self.authorize(&ctx.service_params, Some(&req.task_id))?;
-        self.push_config_store_checked()?
+        let config = self
+            .push_config_store_checked()?
             .get(&req.task_id, &req.id)
-            .await
+            .await?;
+        Ok(compat::push_config(config, ctx.version))
     }
 
     async fn list_push_configs(
@@ -1758,12 +1797,10 @@ impl RequestHandler for DefaultRequestHandler {
         let end = (start + page_size).min(configs.len());
         let next_page_token = (end < configs.len()).then(|| end.to_string());
 
-        Ok({
-            let mut response =
-                ListTaskPushNotificationConfigsResponse::new(configs[start..end].to_vec());
-            response.next_page_token = next_page_token;
-            response
-        })
+        let mut response =
+            ListTaskPushNotificationConfigsResponse::new(configs[start..end].to_vec());
+        response.next_page_token = next_page_token;
+        Ok(compat::push_configs_response(response, ctx.version))
     }
 
     async fn delete_push_config(
@@ -7394,7 +7431,7 @@ mod tests {
         let mut request = with_push_config(config);
         request.tenant = Some("request".into());
         let config = handler
-            .request_push_config("t-tenant", &request)
+            .request_push_config("t-tenant", &request, A2AVersion::V1_0)
             .unwrap()
             .unwrap();
         assert_eq!(config.task_id, "t-tenant");
@@ -7432,6 +7469,160 @@ mod tests {
             .err()
             .expect("a second start fails");
         assert!(error.to_string().contains("already in progress"), "{error}");
+    }
+
+    /// A task, an artifact update and a status update with every 1.1 field
+    /// set, as a 1.1 server keeps them.
+    fn generation_steps(ctx: &ExecutorContext) -> Vec<Step> {
+        let now = chrono::Utc::now();
+        let mut artifact = Artifact::new("a1", vec![Part::text("draft")]);
+        artifact.role = Some(Role::Agent);
+        (artifact.start_generation, artifact.end_generation) = (Some(2), Some(2));
+        artifact.updated_at = Some(now);
+        let mut task = Task::new(
+            ctx.task_id.clone(),
+            ctx.context_id.clone(),
+            TaskStatus::new(TaskState::Working),
+        );
+        task.generation = Some(1);
+        (task.created_at, task.updated_at) = (Some(now), Some(now));
+        task.timeline = Some(vec![TimelineEntry::status(TaskStatus::new(
+            TaskState::Working,
+        ))]);
+        let mut update =
+            TaskArtifactUpdateEvent::new(ctx.task_id.clone(), ctx.context_id.clone(), artifact);
+        update.generation = Some(2);
+        let mut done = TaskStatusUpdateEvent::new(
+            ctx.task_id.clone(),
+            ctx.context_id.clone(),
+            TaskStatus::new(TaskState::Completed),
+        );
+        (done.generation, done.timestamp) = (Some(3), Some(now));
+        [
+            StreamResponse::Task(task),
+            StreamResponse::ArtifactUpdate(update),
+            StreamResponse::StatusUpdate(done),
+        ]
+        .into_iter()
+        .map(|event| (None, Ok(event)))
+        .collect()
+    }
+
+    fn generation_handler() -> DefaultRequestHandler {
+        DefaultRequestHandler::new(ScriptedExecutor(generation_steps), InMemoryTaskStore::new())
+    }
+
+    fn context(version: A2AVersion) -> CallContext {
+        CallContext {
+            version,
+            ..Default::default()
+        }
+    }
+
+    /// Whether `task` has none of the 1.1 fields.
+    fn is_1_0(task: &Task) -> bool {
+        *task == compat::task(task.clone(), A2AVersion::V1_0)
+    }
+
+    #[tokio::test]
+    async fn test_a_1_0_caller_gets_no_1_1_fields() {
+        let handler = generation_handler();
+        let v1_0 = context(A2AVersion::V1_0);
+        let response = handler.send_message(&v1_0, send_request()).await.unwrap();
+        assert!(
+            matches!(&response, SendMessageResponse::Task(task) if is_1_0(task)),
+            "{response:?}"
+        );
+        let mut list = ListTasksRequest::default();
+        list.include_artifacts = Some(true);
+        let page = handler.list_tasks(&v1_0, list.clone()).await.unwrap();
+        assert!(page.tasks.iter().all(is_1_0));
+        let get = GetTaskRequest::new(page.tasks[0].id.clone());
+        assert!(is_1_0(&handler.get_task(&v1_0, get.clone()).await.unwrap()));
+
+        let events: Vec<_> = handler
+            .send_streaming_message(&v1_0, send_request())
+            .await
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert_eq!(events.len(), 3);
+        for event in events {
+            assert_eq!(compat::event(event.clone(), A2AVersion::V1_0), Some(event));
+        }
+
+        // The store keeps them, and a 1.1 caller sees them.
+        let v1_1 = context(A2AVersion::V1_1);
+        let task = handler.get_task(&v1_1, get).await.unwrap();
+        assert_eq!(task.generation, Some(1));
+        assert!(task.artifacts.unwrap()[0].role.is_some());
+        let page = handler.list_tasks(&v1_1, list).await.unwrap();
+        assert!(page.tasks.iter().all(|task| task.created_at.is_some()));
+    }
+
+    #[tokio::test]
+    async fn test_a_1_1_caller_gets_the_1_1_fields_as_streamed() {
+        let events: Vec<_> = generation_handler()
+            .send_streaming_message(&context(A2AVersion::V1_1), send_request())
+            .await
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert!(
+            matches!(&events[..], [
+                StreamResponse::Task(task),
+                StreamResponse::ArtifactUpdate(update),
+                StreamResponse::StatusUpdate(done),
+            ] if (task.generation, update.generation, done.generation)
+                == (Some(1), Some(2), Some(3))),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_new_push_config_takes_the_creating_request_version() {
+        let mut handler = make_handler_with_push_configs();
+        let (v1_0, v1_1) = (context(A2AVersion::V1_0), context(A2AVersion::V1_1));
+        let get = |id: &str| GetTaskPushNotificationConfigRequest::new("t1", id);
+
+        // A 1.0 caller never sees the field, but its config is a 1.0 one.
+        let created = handler.create_push_config(&v1_0, push_config("t1")).await;
+        assert_eq!(created.unwrap().protocol_version, None);
+        let stored = handler.get_push_config(&v1_1, get("cfg-1")).await.unwrap();
+        assert_eq!(stored.protocol_version.as_deref(), Some("1.0"));
+        let shown = handler.get_push_config(&v1_0, get("cfg-1")).await.unwrap();
+        assert_eq!(shown.protocol_version, None);
+        let list = ListTaskPushNotificationConfigsRequest::new("t1");
+        let page = handler
+            .list_push_configs(&v1_0, list.clone())
+            .await
+            .unwrap();
+        assert!(page.configs.iter().all(|c| c.protocol_version.is_none()));
+        let page = handler.list_push_configs(&v1_1, list).await.unwrap();
+        assert!(page.configs.iter().all(|c| c.protocol_version.is_some()));
+
+        // A version the handler does not serve is refused.
+        for named in ["1.1", "2.0", "x"] {
+            let mut config = push_config("t1").with_id("cfg-2");
+            config.protocol_version = Some(named.into());
+            let error = handler.create_push_config(&v1_1, config).await.unwrap_err();
+            assert_eq!(error.code, error_code::VERSION_NOT_SUPPORTED, "{named}");
+        }
+        handler.versions = vec![A2AVersion::V1_0, A2AVersion::V1_1];
+        let mut config = push_config("t1").with_id("cfg-2");
+        config.protocol_version = Some("1.1".into());
+        let created = handler.create_push_config(&v1_1, config).await.unwrap();
+        assert_eq!(created.protocol_version.as_deref(), Some("1.1"));
+
+        // A config sent with the message takes its version too.
+        let request = with_push_config(push_config("").with_id("cfg-3"));
+        let config = handler
+            .request_push_config("t2", &request, A2AVersion::V1_1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.protocol_version.as_deref(), Some("1.1"));
     }
 }
 

@@ -54,7 +54,13 @@ rustls-no-provider = [
 
 fuzzing = []
 
+# Serving A2A 1.1, unstable until 1.1 is declared.
+unstable-1-1 = []
+
 [dev-dependencies]
 http-body-util = "0.1"
+prost = { workspace = true }
+prost-types = { workspace = true }
+protoc-bin-vendored = { workspace = true }
 rustls = { workspace = true }
 tracing-subscriber = { workspace = true }

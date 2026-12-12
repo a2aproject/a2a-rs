@@ -29,6 +29,8 @@
 //!
 //! # Also in this crate
 //!
+//! - [`compat`]: what a caller's protocol version changes in the answers,
+//!   such as the 1.1 fields a 1.0 caller never sees.
 //! - [`sse`]: streaming responses as server-sent events.
 //! - [`push`]: push notification configs ([`PushConfigStore`]) and their
 //!   delivery ([`HttpPushSender`]).
@@ -48,9 +50,14 @@
 //! - `native-tls`: the platform's native TLS stack for push notification
 //!   delivery. The `tls` module is not available with this flag alone.
 //!
+//! - `unstable-1-1`: adds `DefaultRequestHandler::with_protocol_versions`,
+//!   which can serve A2A 1.1. The 1.1 support is unstable until it is
+//!   declared; without the flag the default handler serves 1.0 alone.
+//!
 //! `fuzzing` is for the fuzz targets in this repository, not for dependents.
 
 pub mod agent_card;
+pub mod compat;
 pub mod executor;
 pub mod handler;
 pub mod jsonrpc;

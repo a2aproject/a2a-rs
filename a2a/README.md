@@ -39,6 +39,15 @@ let task = Task::new("task-1", "context-1", TaskStatus::new(TaskState::Working))
 assert!(task.history.is_none());
 ```
 
+## A2A 1.1
+
+The types also carry A2A 1.1, from the draft of the spec pinned in
+`spec/PIN`: the task generation, timeline and timestamps, `TaskView`,
+`StreamRequest`, `TaskMessageUpdateEvent` and `StreamError`, among others.
+They are unstable until 1.1 is declared, and may change before then.
+`a2a-server` serves 1.1 only with its `unstable-1-1` feature, and strips the
+1.1 fields from what a 1.0 caller receives.
+
 ## Workspace
 
 This crate is part of the `a2a-rs` workspace.
