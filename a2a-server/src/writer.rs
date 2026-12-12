@@ -35,7 +35,7 @@ pub(crate) fn system_clock() -> Clock {
 pub(crate) enum Mutation {
     /// The executor's task. Its status, artifacts, history and metadata
     /// replace the task's, as a 1.0 server stores them; the counters stay
-    /// the server's.
+    /// the server's, and the client's artifacts stay.
     Snapshot(Task),
     /// An agent status.
     Status(TaskStatusUpdateEvent),
@@ -43,6 +43,8 @@ pub(crate) enum Mutation {
     Artifact(TaskArtifactUpdateEvent),
     /// A client message that continues the task.
     ClientMessage(Message),
+    /// A new, replaced or appended artifact the client writes (A2A 1.1).
+    ClientArtifact(TaskArtifactUpdateEvent),
     /// CANCELED, keeping the current status message.
     Cancel,
 }
@@ -65,7 +67,9 @@ impl Mutation {
             Mutation::Snapshot(task) => task.status.state == *state,
             Mutation::Status(update) => update.status.state == *state,
             Mutation::Cancel => *state == TaskState::Canceled,
-            Mutation::Artifact(_) | Mutation::ClientMessage(_) => false,
+            Mutation::Artifact(_) | Mutation::ClientMessage(_) | Mutation::ClientArtifact(_) => {
+                false
+            }
         }
     }
 }
@@ -97,8 +101,9 @@ pub(crate) fn apply(
     match mutation {
         Mutation::Snapshot(snapshot) => apply_snapshot(task, snapshot, now),
         Mutation::Status(update) => Ok(apply_status(task, update, now)),
-        Mutation::Artifact(update) => apply_artifact(task, update, now),
+        Mutation::Artifact(update) => apply_artifact(task, update, Role::Agent, now),
         Mutation::ClientMessage(message) => Ok(apply_message(task, message, now)),
+        Mutation::ClientArtifact(update) => apply_client_artifact(task, update, now),
         Mutation::Cancel => {
             let mut status = TaskStatus::new(TaskState::Canceled);
             status.message = task.status.message.clone();
@@ -155,10 +160,12 @@ fn stamp(artifact: &mut Artifact, role: Option<Role>, start: i64, end: i64, now:
 }
 
 /// Each update moves the artifact's `end_generation` to its own; the update
-/// with `last_chunk` is the last, so its generation is the final one.
+/// with `last_chunk` is the last, so its generation is the final one. A new
+/// artifact is `creator`'s; one that exists keeps its role (UA-2).
 fn apply_artifact(
     task: &mut Task,
     mut update: TaskArtifactUpdateEvent,
+    creator: Role,
     now: DateTime<Utc>,
 ) -> Result<StreamResponse, A2AError> {
     let id = &update.artifact.artifact_id;
@@ -178,7 +185,7 @@ fn apply_artifact(
             before.role.clone(),
             before.start_generation.unwrap_or(generation),
         ),
-        None => (None, generation),
+        None => (Some(creator), generation),
     };
     stamp(&mut update.artifact, role, start, generation, now);
     match index {
@@ -200,6 +207,53 @@ fn apply_artifact(
     Ok(StreamResponse::ArtifactUpdate(
         update.with_generation(generation),
     ))
+}
+
+/// A client's update goes to this task, whatever ids it named (UA-5). Its
+/// error is the client's: an append needs the artifact to exist.
+fn apply_client_artifact(
+    task: &mut Task,
+    mut update: TaskArtifactUpdateEvent,
+    now: DateTime<Utc>,
+) -> Result<StreamResponse, A2AError> {
+    let id = &update.artifact.artifact_id;
+    if update.append == Some(true)
+        && !task
+            .artifacts
+            .iter()
+            .flatten()
+            .any(|a| a.artifact_id == *id)
+    {
+        return Err(A2AError::invalid_params(format!(
+            "artifact {id} does not exist: nothing to append to"
+        )));
+    }
+    update.task_id = task.id.clone();
+    update.context_id = task.context_id.clone();
+    apply_artifact(task, update, Role::User, now)
+}
+
+/// UA-3: whether the client may update an artifact of the agent's is the
+/// agent's call. Until the executor can make it (#657), it is refused.
+fn admit_client_artifacts(task: &Task, mutations: &[Mutation]) -> Result<(), A2AError> {
+    for mutation in mutations {
+        let Mutation::ClientArtifact(update) = mutation else {
+            continue;
+        };
+        let id = &update.artifact.artifact_id;
+        let existing = task
+            .artifacts
+            .iter()
+            .flatten()
+            .find(|a| a.artifact_id == *id);
+        // An artifact with no role predates 1.1: the agent's.
+        if existing.is_some_and(|artifact| artifact.role != Some(Role::User)) {
+            return Err(A2AError::invalid_params(format!(
+                "artifact {id} was written by the agent, which does not let the client update it"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Whether two artifacts are the same but for their stamps.
@@ -249,6 +303,18 @@ fn apply_snapshot(
         });
         stamped.collect()
     });
+    // The client's artifacts are not the executor's to drop.
+    let theirs: Vec<_> = before
+        .into_iter()
+        .filter(|kept| kept.role == Some(Role::User))
+        .filter(|kept| {
+            let mut artifacts = task.artifacts.iter().flatten();
+            artifacts.all(|a| a.artifact_id != kept.artifact_id)
+        })
+        .collect();
+    if !theirs.is_empty() {
+        task.artifacts.get_or_insert_with(Vec::new).extend(theirs);
+    }
     task.history = snapshot.history;
     task.metadata = snapshot.metadata;
     Ok(StreamResponse::Task(task.clone()))
@@ -410,9 +476,10 @@ pub(crate) struct Committed {
 }
 
 impl Committed {
-    /// The event of a write with a single mutation.
+    /// The event of the last mutation: a write's own, after any client
+    /// artifacts a new task is created with.
     pub(crate) fn event(&self) -> &StreamResponse {
-        &self.events[0]
+        &self.events[self.events.len() - 1]
     }
 }
 
@@ -431,16 +498,17 @@ impl TaskWriter {
         }
     }
 
-    /// Saves `task`, new, with its first mutation applied. A first snapshot
-    /// names the task, as a 1.0 server lets the executor do. Also returns
-    /// the task as created, at generation 1, before that mutation.
+    /// Saves `task`, new, with `mutations` applied in order: the client's
+    /// artifacts, if any, then the executor's first event. A snapshot names
+    /// the task, as a 1.0 server lets the executor do. Also returns the task
+    /// as created, at generation 1, before the mutations.
     pub(crate) async fn create(
         &self,
         store: &dyn TaskStore,
         mut task: Task,
-        first: Mutation,
+        mutations: Vec<Mutation>,
     ) -> Result<(Task, Committed), A2AError> {
-        if let Mutation::Snapshot(snapshot) = &first {
+        if let Some(Mutation::Snapshot(snapshot)) = mutations.last() {
             task.id = snapshot.id.clone();
             task.context_id = snapshot.context_id.clone();
         }
@@ -448,11 +516,14 @@ impl TaskWriter {
         let now = (self.clock)();
         create(&mut task, now);
         let created = task.clone();
-        let event = apply(&mut task, first, now)?;
+        let events = mutations
+            .into_iter()
+            .map(|mutation| apply(&mut task, mutation, now))
+            .collect::<Result<Vec<_>, _>>()?;
         let version = store.create(&task).await?;
         let committed = Committed {
             stored: StoredTask::new(task, version),
-            events: vec![event],
+            events,
         };
         Ok((created, committed))
     }
@@ -483,6 +554,7 @@ impl TaskWriter {
                     .ok_or_else(|| A2AError::task_not_found(task_id))?,
             };
             precondition.check(&stored, &mutations)?;
+            admit_client_artifacts(&stored.task, &mutations)?;
             let mut task = stored.task;
             let now = (self.clock)();
             let events = mutations
@@ -534,6 +606,11 @@ mod tests {
     fn artifact(id: &str, text: &str, append: bool) -> Mutation {
         let artifact = Artifact::new(id, vec![Part::text(text)]);
         Mutation::Artifact(TaskArtifactUpdateEvent::new("t", "c", artifact).with_append(append))
+    }
+
+    fn client_artifact(id: &str, text: &str, append: bool) -> Mutation {
+        let artifact = Artifact::new(id, vec![Part::text(text)]);
+        Mutation::ClientArtifact(TaskArtifactUpdateEvent::new("", "", artifact).with_append(append))
     }
 
     fn generation(event: &StreamResponse) -> Option<i64> {
@@ -703,6 +780,71 @@ mod tests {
         assert_eq!(update.status.message, Some(user("busy")));
     }
 
+    // UA-2, UA-5, UA-6, UA-8: a client's artifact is the client's, goes to
+    // this task, and takes the server's generation and time.
+    #[test]
+    fn a_client_artifact_is_the_clients_at_the_servers_generation() {
+        let mut task = created();
+        let Mutation::ClientArtifact(mut sent) = client_artifact("u", "one", false) else {
+            unreachable!()
+        };
+        sent.generation = Some(9_000_000_000_000_000_000);
+        sent.artifact.role = Some(Role::Agent);
+        sent.artifact.end_generation = Some(77);
+        let event = apply(&mut task, Mutation::ClientArtifact(sent), at(1)).unwrap();
+        let StreamResponse::ArtifactUpdate(update) = event else {
+            panic!("{event:?}")
+        };
+        assert_eq!(
+            (update.task_id.as_str(), update.context_id.as_str()),
+            ("t", "c")
+        );
+        assert_eq!(update.generation, Some(2));
+        assert_eq!(update.artifact.role, Some(Role::User));
+        assert_eq!(update.artifact.updated_at, Some(at(1)));
+        let stored = |task: &Task| task.artifacts.as_ref().unwrap()[0].clone();
+        assert_eq!(stored(&task), update.artifact);
+        assert_eq!(
+            (stored(&task).start_generation, stored(&task).end_generation),
+            (Some(2), Some(2))
+        );
+
+        // An append adds to it, a replace swaps its parts: it stays the client's.
+        apply(&mut task, client_artifact("u", "two", true), at(2)).unwrap();
+        assert_eq!(stored(&task).parts.len(), 2);
+        apply(&mut task, client_artifact("u", "new", false), at(3)).unwrap();
+        assert_eq!(stored(&task).parts, [Part::text("new")]);
+        assert_eq!(stored(&task).role, Some(Role::User));
+        assert_eq!(
+            (stored(&task).start_generation, stored(&task).end_generation),
+            (Some(2), Some(4))
+        );
+
+        // An append to nothing is the client's error, and changes nothing.
+        let before = task.clone();
+        let error = apply(&mut task, client_artifact("v", "x", true), at(4)).unwrap_err();
+        assert_eq!(error.code, error_code::INVALID_PARAMS);
+        assert_eq!(task, before);
+    }
+
+    // The executor's snapshot replaces the agent's artifacts, not the client's.
+    #[test]
+    fn a_snapshot_keeps_the_clients_artifacts() {
+        let mut task = created();
+        apply(&mut task, artifact("a", "agent", false), at(1)).unwrap();
+        apply(&mut task, client_artifact("u", "client", false), at(1)).unwrap();
+        let snapshot = Task::new("t", "c", TaskStatus::new(TaskState::Completed));
+        apply(&mut task, Mutation::Snapshot(snapshot), at(2)).unwrap();
+        let ids: Vec<_> = task
+            .artifacts
+            .iter()
+            .flatten()
+            .map(|a| a.artifact_id.as_str())
+            .collect();
+        assert_eq!(ids, ["u"]);
+        assert_eq!(task.artifacts.as_ref().unwrap()[0].role, Some(Role::User));
+    }
+
     /// A small deterministic generator, so a failing seed can be replayed.
     struct Rng(u64);
 
@@ -717,7 +859,7 @@ mod tests {
 
     fn random_mutation(rng: &mut Rng, task: &Task) -> Mutation {
         let id = ["a", "b", "c"][rng.below(3) as usize];
-        match rng.below(6) {
+        match rng.below(7) {
             0 => {
                 let state = [
                     TaskState::Working,
@@ -738,6 +880,10 @@ mod tests {
             }
             3 => Mutation::ClientMessage(user("more")),
             4 => {
+                let id = ["a", "u"][rng.below(2) as usize];
+                client_artifact(id, "y", rng.below(2) == 0)
+            }
+            5 => {
                 let mut snapshot = task.clone();
                 snapshot.status = TaskStatus::new(TaskState::Working);
                 if let Some(artifacts) = snapshot.artifacts.as_mut().filter(|a| !a.is_empty()) {
@@ -823,6 +969,11 @@ mod tests {
                             .flatten()
                             .find(|a| a.artifact_id == *id);
                         let stored = stored.unwrap();
+                        // UA-2: the creator's role, on the event and the artifact.
+                        assert_eq!(update.artifact.role, stored.role, "seed {seed}");
+                        if let Some(was) = was {
+                            assert_eq!(stored.role, was.role, "seed {seed}");
+                        }
                         // TL-8.
                         assert_eq!(stored.end_generation, Some(generation), "seed {seed}");
                         let start = was.map_or(Some(generation), |was| was.start_generation);
@@ -839,6 +990,17 @@ mod tests {
                         assert_eq!(last.generation, Some(generation), "seed {seed}");
                     }
                     other => panic!("seed {seed}: {other:?}"),
+                }
+                // The client's artifacts stay, whatever the agent does.
+                for theirs in before.artifacts.iter().flatten() {
+                    if theirs.role == Some(Role::User) {
+                        let kept = task.artifacts.iter().flatten();
+                        assert!(
+                            kept.filter(|a| a.role == Some(Role::User))
+                                .any(|a| a.artifact_id == theirs.artifact_id),
+                            "seed {seed}"
+                        );
+                    }
                 }
                 // TL-3, TL-8: every artifact is stamped within the task's span.
                 for artifact in task.artifacts.iter().flatten() {
@@ -957,6 +1119,107 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::INVALID_REQUEST);
+    }
+
+    // A continuation's arrival: the message first, then the updates in list
+    // order, one generation each, in one write.
+    #[tokio::test]
+    async fn a_message_and_its_artifacts_are_one_write() {
+        let store = InMemoryTaskStore::new();
+        let read = stored(&store, TaskState::InputRequired).await;
+        let committed = writer()
+            .commit(
+                &store,
+                "t",
+                Some(read.clone()),
+                Precondition::Version(read.version),
+                vec![
+                    Mutation::ClientMessage(user("here")),
+                    client_artifact("u", "one", false),
+                    client_artifact("u", "two", true),
+                ],
+            )
+            .await
+            .unwrap();
+        let generations: Vec<_> = committed.events.iter().map(generation).collect();
+        assert_eq!(generations, [Some(2), Some(3), Some(4)]);
+        assert!(matches!(
+            committed.events[0],
+            StreamResponse::MessageUpdate(_)
+        ));
+        assert_eq!(store.get("t").await.unwrap().unwrap(), committed.stored);
+        let artifact = &committed.stored.task.artifacts.as_ref().unwrap()[0];
+        assert_eq!(artifact.parts.len(), 2);
+    }
+
+    // UA-3: an update to the agent's artifact is refused, until the agent can
+    // allow it (#657), and the write saves nothing, the message included.
+    #[tokio::test]
+    async fn the_agents_artifacts_are_not_the_clients_to_update() {
+        let store = InMemoryTaskStore::new();
+        stored(&store, TaskState::InputRequired).await;
+        let writer = writer();
+        writer
+            .commit(
+                &store,
+                "t",
+                None,
+                Precondition::Open,
+                vec![artifact("a", "x", false)],
+            )
+            .await
+            .unwrap();
+        // One from before 1.1, with no role, is the agent's too.
+        let mut legacy = store.get("t").await.unwrap().unwrap();
+        legacy.task.artifacts.as_mut().unwrap()[0].role = None;
+        store.update(&legacy.task, legacy.version).await.unwrap();
+        let read = store.get("t").await.unwrap().unwrap();
+
+        for append in [false, true] {
+            let error = writer
+                .commit(
+                    &store,
+                    "t",
+                    None,
+                    Precondition::Open,
+                    vec![
+                        Mutation::ClientMessage(user("edit")),
+                        client_artifact("a", "edit", append),
+                    ],
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, error_code::INVALID_PARAMS, "{error:?}");
+            assert_eq!(store.get("t").await.unwrap().unwrap(), read);
+        }
+    }
+
+    // A new task's client artifacts apply after its message and before the
+    // executor's first event, which is the write's own.
+    #[tokio::test]
+    async fn a_new_task_takes_its_client_artifacts_first() {
+        let store = InMemoryTaskStore::new();
+        let mut task = Task::new("t", "c", TaskStatus::new(TaskState::Submitted));
+        task.history = Some(vec![user("hi")]);
+        let (created, committed) = writer()
+            .create(
+                &store,
+                task,
+                vec![
+                    client_artifact("u", "one", false),
+                    status(TaskState::Working),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.generation, Some(1));
+        let generations: Vec<_> = committed.events.iter().map(generation).collect();
+        assert_eq!(generations, [Some(2), Some(3)]);
+        assert!(matches!(committed.event(), StreamResponse::StatusUpdate(_)));
+        assert_eq!(
+            committed.stored.task.artifacts.as_ref().unwrap()[0].role,
+            Some(Role::User)
+        );
     }
 
     #[tokio::test]

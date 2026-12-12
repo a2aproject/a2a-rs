@@ -79,6 +79,12 @@ pub fn apply_list_view(task: &mut Task, view: Option<TaskView>, include_artifact
     task.timeline = None;
 }
 
+/// Whether the caller may send `artifactUpdates` (A2A 1.1), where the agent
+/// takes them. A 1.0 caller's stay refused.
+pub fn accepts_artifact_updates(version: A2AVersion) -> bool {
+    version >= A2AVersion::V1_1
+}
+
 /// Whether the 1.1 fields are stripped from what the caller receives.
 pub fn strips_1_1_fields(version: A2AVersion) -> bool {
     version < A2AVersion::V1_1
@@ -272,6 +278,12 @@ mod tests {
     fn test_only_1_1_sends_message_updates() {
         assert!(!sends_message_updates(V1_0));
         assert!(sends_message_updates(V1_1));
+    }
+
+    #[test]
+    fn test_only_1_1_sends_artifact_updates() {
+        assert!(!accepts_artifact_updates(V1_0));
+        assert!(accepts_artifact_updates(V1_1));
     }
 
     #[test]

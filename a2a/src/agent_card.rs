@@ -466,8 +466,8 @@ pub struct AgentCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extended_agent_card: Option<bool>,
 
-    /// Whether the agent accepts artifacts written by the client. The
-    /// SDK's default request handler does not accept them yet.
+    /// Whether the agent accepts artifacts written by the client (A2A 1.1).
+    /// Unset means it does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_artifacts: Option<bool>,
 }
