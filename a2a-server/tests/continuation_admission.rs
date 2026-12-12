@@ -13,7 +13,7 @@
 
 use a2a::{
     A2AError, CancelTaskRequest, GetTaskRequest, ListTasksRequest, ListTasksResponse, Message,
-    Part, Role, SendMessageConfiguration, SendMessageRequest, SendMessageResponse, StreamResponse,
+    Part, Role, SendMessageRequest, SendMessageResponse, StreamResponse,
     Task, TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_server::task_store::TaskVersion;
@@ -459,17 +459,10 @@ struct LingeringTurn {
     reply: tokio::task::JoinHandle<Result<SendMessageResponse, A2AError>>,
 }
 
-/// The first message of a task, answered as soon as the executor's first event is published,
-/// while its stream is still open.
+/// The first message of a task. A blocking `SendMessage` returns when the task
+/// reaches `INPUT_REQUIRED`, while the asking turn's stream is still open.
 fn start() -> SendMessageRequest {
-    let mut start = send("start", None);
-    start.configuration = Some(SendMessageConfiguration {
-        accepted_output_modes: None,
-        task_push_notification_config: None,
-        history_length: None,
-        return_immediately: Some(true),
-    });
-    start
+    send("start", None)
 }
 
 /// Sends `start` and returns the id of the task, which asks for input.
