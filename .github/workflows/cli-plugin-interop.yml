@@ -41,11 +41,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Live interop pins. Renovate manages only cargo and github-actions here, so
-  # nothing bumps these: update them together, by hand.
-  A2A_CLI_VERSION: v0.4.0
-  SLIM_GATEWAY_IMAGE: ghcr.io/agntcy/slim:3.4.6@sha256:54fde7ce0ef8efa6a61fee47996e941e87acb4e62284e5d9c00eb761295619b7
-  SLIM_A2A_GO_REF: 7744bf6f2c78f00f7c87e96894346b0762adeb4f # v0.5.2
+  # Live interop pins. Renovate bumps them together, in one PR, through the
+  # regex managers in renovate.json.
+  A2A_CLI_VERSION: v0.5.0
+  SLIM_GATEWAY_IMAGE: ghcr.io/agntcy/slim:3.5.2@sha256:b21cc204e0ebc41d8c584fdeb16829df2b8aaeed227094ba574f7122f440d3a1
+  SLIM_A2A_GO_REF: 64294efdb99b5b2c800b0aa0c9a4ef03e605a985 # v0.5.3
 
 # Least privilege by default; nothing is published from this job.
 permissions:

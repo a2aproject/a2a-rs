@@ -3,10 +3,12 @@ name: CodeQL
 on:
   # Required checks must report on queue entries too, or every entry stalls.
   merge_group:
+  # dev-1.1 collects the A2A 1.1 work until the spec is published; its
+  # pushes give its pull requests a base analysis.
   push:
-    branches: [main]
+    branches: [main, dev-1.1]
   pull_request:
-    branches: [main]
+    branches: [main, dev-1.1]
   schedule:
     # Offset from the Scorecard run so the two do not contend for runners.
     - cron: '30 3 * * 6'
