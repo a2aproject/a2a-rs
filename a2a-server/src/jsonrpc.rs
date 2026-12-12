@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::handler::RequestHandler;
 use crate::middleware::{
     ServiceParams, add_query_version, check_a2a_version, extract_service_params,
+    is_json_content_type,
 };
 use crate::sse;
 
@@ -65,7 +66,13 @@ async fn handle_jsonrpc<H: RequestHandler>(
     // A `Json<JsonRpcRequest>` extractor would reject a malformed body with
     // axum's own error response before this handler runs at all, which is
     // the wrong shape for JSON-RPC over HTTP: the status stays 200 and the
-    // error belongs inside the envelope regardless of what failed.
+    // error belongs inside the envelope regardless of what failed. Enforce
+    // the JSON media type explicitly before parsing so non-JSON requests
+    // (such as cross-origin `text/plain` or form POSTs) are rejected up front.
+    if !is_json_content_type(&headers) {
+        return error_response(JsonRpcId::Null, A2AError::content_type_not_supported());
+    }
+
     let request: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(error) => return malformed_request_response(&body, error),
@@ -1232,5 +1239,76 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_rejects_non_json_content_type() {
+        for ct in [
+            Some("text/plain"),
+            Some("application/x-www-form-urlencoded"),
+            Some("application/+json"),
+            Some(""),
+            None,
+        ] {
+            let app = make_app();
+            let rpc = JsonRpcRequest::new(
+                JsonRpcId::Number(1),
+                methods::GET_TASK,
+                Some(serde_json::json!({"id": "nonexistent"})),
+            );
+            let mut builder = Request::builder()
+                .uri("/")
+                .method("POST")
+                .header("a2a-version", "1.0");
+            if let Some(ct) = ct {
+                builder = builder.header("content-type", ct);
+            }
+            let req = builder
+                .body(Body::from(serde_json::to_string(&rpc).unwrap()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "content-type={ct:?}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let rpc_resp: JsonRpcResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(rpc_resp.id, JsonRpcId::Null, "content-type={ct:?}");
+            assert_eq!(
+                rpc_resp.error.unwrap().code,
+                error_code::CONTENT_TYPE_NOT_SUPPORTED,
+                "content-type={ct:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_accepts_json_content_type_variants() {
+        for ct in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "application/a2a+json",
+            "APPLICATION/A2A+JSON; charset=utf-8",
+        ] {
+            let app = make_app();
+            let rpc = JsonRpcRequest::new(
+                JsonRpcId::Number(1),
+                methods::GET_TASK,
+                Some(serde_json::json!({"id": "nonexistent"})),
+            );
+            let req = Request::builder()
+                .uri("/")
+                .method("POST")
+                .header("a2a-version", "1.0")
+                .header("content-type", ct)
+                .body(Body::from(serde_json::to_string(&rpc).unwrap()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "content-type={ct}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let rpc_resp: JsonRpcResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                rpc_resp.error.unwrap().code,
+                error_code::TASK_NOT_FOUND,
+                "content-type={ct}"
+            );
+        }
     }
 }
