@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
-use tokio::sync::{RwLock, broadcast, oneshot, watch};
+use tokio::sync::{RwLock, broadcast, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -30,10 +30,6 @@ const EXECUTION_BUFFER_CAPACITY: usize = 32;
 /// end its stream; see [`DefaultRequestHandler::with_input_required_grace`].
 const DEFAULT_INPUT_REQUIRED_GRACE: Duration = Duration::from_secs(5);
 
-/// What a subscription attaches to: the events to come, the task as of the
-/// last event already published, and that event's sequence.
-type Resubscription = (broadcast::Receiver<ExecutionEvent>, Option<Task>, u64);
-
 /// A started execution: the task's id, the task as the execution starts
 /// from it, and the execution's events.
 type StartedExecution = (
@@ -42,15 +38,148 @@ type StartedExecution = (
     BoxStream<'static, Result<StreamResponse, A2AError>>,
 );
 
+/// What a task's channel carries to the task's streams.
 #[derive(Clone)]
-struct ExecutionEvent {
-    sequence: u64,
-    result: Result<StreamResponse, A2AError>,
+enum ChannelEvent {
+    /// An event of the task, as stored, or an error.
+    Item(Result<StreamResponse, A2AError>),
+    /// A turn starts from this task: a 1.0 stream takes it as the task the
+    /// turn found, as it took a snapshot of each turn before.
+    TurnStarted(Task),
+    /// The turn is over and its execution deregistered.
+    TurnEnded,
+}
+
+/// A task's channel (§2.4): one for all the task's turns and streams. It
+/// stays open while an execution runs or a stream follows the task.
+struct TaskChannel {
+    sender: broadcast::Sender<ChannelEvent>,
+}
+
+/// The open task channels.
+#[derive(Default)]
+struct TaskChannels {
+    channels: Mutex<HashMap<TaskId, Arc<TaskChannel>>>,
+}
+
+impl TaskChannels {
+    fn lock(&self) -> MutexGuard<'_, HashMap<TaskId, Arc<TaskChannel>>> {
+        self.channels.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds the task's channel open, opening it if needed.
+    fn hold(self: &Arc<Self>, task_id: &str) -> ChannelHold {
+        let channel = Arc::clone(self.lock().entry(task_id.to_owned()).or_insert_with(|| {
+            let (sender, _) = broadcast::channel(EXECUTION_BUFFER_CAPACITY);
+            Arc::new(TaskChannel { sender })
+        }));
+        ChannelHold {
+            channel,
+            channels: Arc::clone(self),
+            task_id: task_id.to_owned(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+}
+
+/// Keeps a task's channel open; the last hold dropped closes it.
+struct ChannelHold {
+    channels: Arc<TaskChannels>,
+    task_id: TaskId,
+    channel: Arc<TaskChannel>,
+}
+
+impl ChannelHold {
+    fn subscribe(&self) -> broadcast::Receiver<ChannelEvent> {
+        self.channel.sender.subscribe()
+    }
+
+    /// Sends the event to the task's streams; with none, it is not built.
+    fn send(&self, event: impl FnOnce() -> ChannelEvent) {
+        if self.channel.sender.receiver_count() > 0 {
+            let _ = self.channel.sender.send(event());
+        }
+    }
+}
+
+impl Drop for ChannelHold {
+    fn drop(&mut self) {
+        let mut channels = self.channels.lock();
+        // Holds are taken under the map's lock: the map's and this one left
+        // mean nobody else holds the channel.
+        if channels.get(&self.task_id).is_some_and(|channel| {
+            Arc::ptr_eq(channel, &self.channel) && Arc::strong_count(channel) == 2
+        }) {
+            channels.remove(&self.task_id);
+        }
+    }
+}
+
+/// Where a stream starts on its task's channel.
+enum Start {
+    /// With the task as read once the stream subscribed: the stream opens
+    /// with it and drops the events it covers.
+    Snapshot(Box<Task>),
+    /// After this generation, which the caller has already.
+    After(i64),
+}
+
+/// When a stream ends besides at a terminal state, a `Message` answer, an
+/// error or a lag.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosePolicy {
+    /// At the end of its turn too: a blocking `SendMessage`.
+    Turn,
+    /// At an interrupted state or the end of its turn too: a 1.0 stream.
+    Interrupted,
+    /// Nowhere else: a 1.1 stream carries the task's next turns (STR-2).
+    Terminal,
+}
+
+impl ClosePolicy {
+    fn for_version(version: A2AVersion) -> Self {
+        if compat::closes_stream_when_interrupted(version) {
+            ClosePolicy::Interrupted
+        } else {
+            ClosePolicy::Terminal
+        }
+    }
+}
+
+/// A stream's place on its task's channel. Taken before the task is read,
+/// so the stream misses no event published after the read.
+struct Subscription {
+    /// Keeps the channel open while the stream lives.
+    _hold: ChannelHold,
+    receiver: broadcast::Receiver<ChannelEvent>,
+}
+
+impl Subscription {
+    /// Whether anything reached the task's channel since the subscription.
+    fn has_news(&self) -> bool {
+        !self.receiver.is_empty()
+    }
+
+    fn into_stream(
+        self,
+        start: Start,
+        policy: ClosePolicy,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        subscription_stream(self, start, policy)
+    }
 }
 
 #[derive(Default)]
 struct ActiveExecutionState {
-    sequence: u64,
     snapshot_task: Option<Task>,
 }
 
@@ -73,7 +202,8 @@ enum Turn {
 }
 
 struct ActiveExecution {
-    sender: broadcast::Sender<ExecutionEvent>,
+    /// The task's channel, which the turn publishes to.
+    channel: ChannelHold,
     state: RwLock<ActiveExecutionState>,
     /// The running turn's `ExecutorContext::cancel`.
     cancel: CancellationToken,
@@ -82,12 +212,10 @@ struct ActiveExecution {
 
 impl ActiveExecution {
     /// `snapshot` is `None` for a task its first event has yet to create.
-    fn new(snapshot: Option<Task>) -> Arc<Self> {
-        let (sender, _) = broadcast::channel(EXECUTION_BUFFER_CAPACITY);
+    fn new(channel: ChannelHold, snapshot: Option<Task>) -> Arc<Self> {
         Arc::new(Self {
-            sender,
+            channel,
             state: RwLock::new(ActiveExecutionState {
-                sequence: 0,
                 snapshot_task: snapshot,
             }),
             cancel: CancellationToken::new(),
@@ -161,14 +289,9 @@ impl ActiveExecution {
         }
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<ExecutionEvent> {
-        self.sender.subscribe()
-    }
-
-    async fn resubscribe(&self) -> Resubscription {
-        let receiver = self.sender.subscribe();
-        let state = self.state.read().await;
-        (receiver, state.snapshot_task.clone(), state.sequence)
+    #[cfg(test)]
+    fn subscribe(&self) -> broadcast::Receiver<ChannelEvent> {
+        self.channel.subscribe()
     }
 
     async fn publish(
@@ -190,21 +313,17 @@ impl ActiveExecution {
         if let Some(task) = snapshot_task {
             state.snapshot_task = Some(task);
         }
-        state.sequence += 1;
-        let sequence = state.sequence;
+        // Under the lock, so events reach the channel in publishing order.
+        self.channel
+            .send(|| ChannelEvent::Item(result.cloned().map_err(Clone::clone)));
+    }
 
-        // Task state remains available for a later subscription, but transient
-        // events do not need to be allocated when no subscriber is listening.
-        if self.sender.receiver_count() == 0 {
-            return;
+    /// Tells the task's streams that the turn is over, unless the task has
+    /// ended: nothing follows its terminal event.
+    async fn end_turn(&self) {
+        if !self.snapshot_is_terminal().await {
+            self.channel.send(|| ChannelEvent::TurnEnded);
         }
-
-        let event = ExecutionEvent {
-            sequence,
-            result: result.cloned().map_err(Clone::clone),
-        };
-        // Keep sequence assignment and broadcast ordered with the snapshot.
-        let _ = self.sender.send(event);
     }
 
     /// Whether the task exists yet: a new task's first event creates it.
@@ -224,11 +343,8 @@ impl ActiveExecution {
 #[derive(Default)]
 struct ExecutionManager {
     executions: RwLock<HashMap<TaskId, Arc<ActiveExecution>>>,
-    /// Subscriptions to tasks with no registered execution, which `start`
-    /// attaches to the next one. Taken under `executions` by `start` and
-    /// `subscribe`, alone by `Waiter::drop` and `release`, never across an
-    /// await.
-    waiting: Mutex<HashMap<TaskId, Vec<oneshot::Sender<Resubscription>>>>,
+    /// One channel per task with a registered execution or a stream.
+    channels: Arc<TaskChannels>,
     /// One admission lock per task with a message in admission: a message
     /// that continues a task reads the task and registers its execution under
     /// it, so no other turn of that task can run between the read and the
@@ -239,10 +355,6 @@ struct ExecutionManager {
 impl ExecutionManager {
     async fn admit(&self, task_id: &str) -> TaskLock {
         self.admissions.lock(task_id).await
-    }
-
-    fn waiting(&self) -> MutexGuard<'_, HashMap<TaskId, Vec<oneshot::Sender<Resubscription>>>> {
-        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn start(
@@ -257,12 +369,11 @@ impl ExecutionManager {
             )));
         }
 
-        let active = ActiveExecution::new(snapshot.clone());
+        let active = ActiveExecution::new(self.channels.hold(&task_id), snapshot.clone());
         executions.insert(task_id.clone(), active.clone());
-        // Subscribed before the executor runs, so they miss none of its events.
-        let waiting = self.waiting().remove(&task_id).unwrap_or_default();
-        for waiter in waiting {
-            let _ = waiter.send((active.subscribe(), snapshot.clone(), 0));
+        // Before the executor runs, so ahead of all its events.
+        if let Some(task) = snapshot {
+            active.channel.send(|| ChannelEvent::TurnStarted(task));
         }
         Ok(active)
     }
@@ -272,57 +383,14 @@ impl ExecutionManager {
         executions.get(task_id).cloned()
     }
 
-    /// Subscribes to the task's registered execution or, when there is none,
-    /// to the next one `start` registers. Decided under the registry lock, so
-    /// an execution registering meanwhile is either found here or finds the
-    /// waiter.
-    async fn subscribe(self: &Arc<Self>, task_id: &str) -> Waiter {
-        let (sender, receiver) = oneshot::channel();
-        let executions = self.executions.read().await;
-        match executions.get(task_id) {
-            Some(active) => {
-                let _ = sender.send(active.resubscribe().await);
-            }
-            None => {
-                self.waiting()
-                    .entry(task_id.to_owned())
-                    .or_default()
-                    .push(sender);
-            }
-        }
-        drop(executions);
-        Waiter {
-            manager: Arc::clone(self),
-            task_id: task_id.to_owned(),
-            attached: Some(receiver),
-        }
-    }
-
-    /// Ends the subscriptions still waiting for the task's next execution
-    /// with its final snapshot: a canceled task has no execution for them to
-    /// follow, and a terminal snapshot closes their streams. A cancel takes the
-    /// subscriptions waiting when it starts (`get_or_take_waiting`) and gives
-    /// them its events (`ParkedCancel`); this ends those registered later.
-    fn release(&self, task: &Task) {
-        let waiting = self.waiting().remove(&task.id).unwrap_or_default();
-        for waiter in waiting {
-            let (_, events) = broadcast::channel(1);
-            let _ = waiter.send((events, Some(task.clone()), 0));
-        }
-    }
-
-    /// The task's registered execution or, when none is registered, the
-    /// subscriptions waiting for its next one, taken out under the registry
-    /// lock: an execution `start`ing concurrently registers under the write
-    /// lock, so it either is found here or finds no waiters to take over.
-    async fn get_or_take_waiting(
-        &self,
-        task_id: &str,
-    ) -> Result<Arc<ActiveExecution>, Vec<oneshot::Sender<Resubscription>>> {
-        let executions = self.executions.read().await;
-        match executions.get(task_id) {
-            Some(active) => Ok(active.clone()),
-            None => Err(self.waiting().remove(task_id).unwrap_or_default()),
+    /// A place on the task's channel, for a stream of any kind (§2.4). Take
+    /// it before reading the task the stream starts from.
+    fn subscribe(&self, task_id: &str) -> Subscription {
+        let hold = self.channels.hold(task_id);
+        let receiver = hold.subscribe();
+        Subscription {
+            _hold: hold,
+            receiver,
         }
     }
 
@@ -333,6 +401,12 @@ impl ExecutionManager {
             .is_some_and(|current| Arc::ptr_eq(current, active));
         if should_remove {
             executions.remove(task_id);
+        }
+        // Before `Over`: the next turn's streams subscribe after it, so they
+        // never see this turn end.
+        let over = *active.turn.borrow() == Turn::Over;
+        if !over {
+            active.end_turn().await;
         }
         // Under the registry lock: a message that waited for this turn goes
         // on to its own registration only after this one is gone.
@@ -357,58 +431,35 @@ impl Drop for AbandonOnDrop {
     }
 }
 
-/// The subscriptions a cancel took while the task was between turns, and the
-/// cancellation's items for them (§3.5.2: events are broadcast to all active
-/// streams for a task). When dropped, however the cancel ends, each gets the
-/// items in order, as a subscription attached to an execution would. Unless they
-/// end with a terminal event or an error, the committed CANCELED follows as a
-/// status update, as `FinishCancelOnDrop` publishes it to an attached execution
-/// on every exit. Built only when at least one subscription was waiting.
+/// A cancel of a task between turns, which publishes its items to the task's
+/// channel itself (§3.5.2: events are broadcast to all active streams for a
+/// task). Unless they end with a terminal event or an error, the committed
+/// CANCELED follows when it is dropped, however the cancel ends, as
+/// `FinishCancelOnDrop` publishes it to an attached execution on every exit.
 struct ParkedCancel {
-    waiters: Vec<oneshot::Sender<Resubscription>>,
-    items: Vec<Result<StreamResponse, A2AError>>,
+    channel: ChannelHold,
+    /// A terminal event or an error was published.
+    closed: bool,
     /// The committed CANCELED.
     canceled: StreamResponse,
 }
 
-impl Drop for ParkedCancel {
-    fn drop(&mut self) {
-        let waiters = std::mem::take(&mut self.waiters);
-        let mut items = std::mem::take(&mut self.items);
-        let closed = items.last().is_some_and(|item| match item {
+impl ParkedCancel {
+    fn publish(&mut self, item: Result<StreamResponse, A2AError>) {
+        self.closed |= match &item {
             Ok(event) => is_terminal_event(event),
             Err(_) => true,
-        });
-        if !closed {
-            items.push(Ok(self.canceled.clone()));
-        }
-        let (sender, _) = broadcast::channel(items.len());
-        let receivers: Vec<_> = waiters.iter().map(|_| sender.subscribe()).collect();
-        for (i, item) in items.into_iter().enumerate() {
-            let _ = sender.send(ExecutionEvent {
-                sequence: i as u64 + 1,
-                result: item,
-            });
-        }
-        drop(sender);
-        // No snapshot: the stream already began with the task (see
-        // `subscribe_to_task`, which adds it when this release comes first).
-        for (waiter, receiver) in waiters.into_iter().zip(receivers) {
-            let _ = waiter.send((receiver, None, 0));
-        }
+        };
+        self.channel.send(|| ChannelEvent::Item(item));
     }
 }
 
-/// Ends the subscriptions still waiting for a task when dropped, so a cancel
-/// that fails part-way leaves none of them behind.
-struct ReleaseOnDrop<'a> {
-    manager: &'a ExecutionManager,
-    task: Task,
-}
-
-impl Drop for ReleaseOnDrop<'_> {
+impl Drop for ParkedCancel {
     fn drop(&mut self) {
-        self.manager.release(&self.task);
+        if !self.closed {
+            let canceled = self.canceled.clone();
+            self.channel.send(|| ChannelEvent::Item(Ok(canceled)));
+        }
     }
 }
 
@@ -471,46 +522,6 @@ impl Drop for FinishCancelOnDrop {
     }
 }
 
-/// A subscription that `ExecutionManager::start` attaches to the task's next
-/// execution. Dropped first, it leaves nothing behind in the registry.
-struct Waiter {
-    manager: Arc<ExecutionManager>,
-    task_id: TaskId,
-    attached: Option<oneshot::Receiver<Resubscription>>,
-}
-
-impl Waiter {
-    /// The execution attached so far, if any.
-    fn attached(&mut self) -> Option<Resubscription> {
-        self.attached.as_mut()?.try_recv().ok()
-    }
-
-    /// The events of the execution once attached; none if the handler goes
-    /// away first.
-    fn into_stream(mut self) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-        stream::once(async move { self.attached.as_mut()?.await.ok() })
-            .filter_map(future::ready)
-            .flat_map(|(receiver, snapshot_task, sequence)| {
-                subscription_stream(receiver, snapshot_task, sequence)
-            })
-            .boxed()
-    }
-}
-
-impl Drop for Waiter {
-    fn drop(&mut self) {
-        // Closing the receiver is what marks this waiter's own sender closed.
-        self.attached = None;
-        let mut waiting = self.manager.waiting();
-        if let Some(waiters) = waiting.get_mut(&self.task_id) {
-            waiters.retain(|waiter| !waiter.is_closed());
-            if waiters.is_empty() {
-                waiting.remove(&self.task_id);
-            }
-        }
-    }
-}
-
 struct ExecutionRuntime {
     executor: Arc<dyn crate::AgentExecutor>,
     task_store: Arc<dyn crate::TaskStore>,
@@ -522,9 +533,12 @@ struct ExecutionRuntime {
 }
 
 struct SubscriptionState {
-    receiver: broadcast::Receiver<ExecutionEvent>,
+    subscription: Subscription,
     snapshot_task: Option<Task>,
-    min_sequence: u64,
+    /// The generation the stream covers: a live event at or below it is
+    /// already in what the stream has.
+    from: i64,
+    policy: ClosePolicy,
     done: bool,
 }
 
@@ -533,6 +547,26 @@ fn is_terminal_event(event: &StreamResponse) -> bool {
         StreamResponse::Task(task) => task.status.state.is_terminal(),
         StreamResponse::StatusUpdate(update) => update.status.state.is_terminal(),
         _ => false,
+    }
+}
+
+fn is_interrupted_event(event: &StreamResponse) -> bool {
+    let state = match event {
+        StreamResponse::Task(task) => &task.status.state,
+        StreamResponse::StatusUpdate(update) => &update.status.state,
+        _ => return false,
+    };
+    matches!(state, TaskState::InputRequired | TaskState::AuthRequired)
+}
+
+/// The task's generation after the change an event reports, if it has one.
+fn generation_of(event: &StreamResponse) -> Option<i64> {
+    match event {
+        StreamResponse::Task(task) => task.generation,
+        StreamResponse::StatusUpdate(update) => update.generation,
+        StreamResponse::ArtifactUpdate(update) => update.generation,
+        StreamResponse::MessageUpdate(update) => update.generation,
+        _ => None,
     }
 }
 
@@ -612,13 +646,14 @@ struct PendingTask {
     push_config: Option<TaskPushNotificationConfig>,
 }
 
-/// Saves a new task as its first event leaves it. The request's push config
-/// is saved first, so that event's own push reaches it.
+/// Saves a new task as its first event leaves it, and returns it as created
+/// too. The request's push config is saved first, so that event's own push
+/// reaches it.
 async fn create_task(
     runtime: &ExecutionRuntime,
     pending: PendingTask,
     first: Mutation,
-) -> Result<Committed, A2AError> {
+) -> Result<(Task, Committed), A2AError> {
     let store = runtime.task_store.as_ref();
     let Some(config) = pending.push_config else {
         return runtime.writer.create(store, pending.task, first).await;
@@ -630,7 +665,7 @@ async fn create_task(
     let config_task_id = config.task_id.clone();
     push_config_store.save(config).await?;
     match runtime.writer.create(store, pending.task, first).await {
-        Ok(committed) => Ok(committed),
+        Ok(created) => Ok(created),
         Err(error) => {
             let _ = push_config_store.delete_all(&config_task_id).await;
             Err(error)
@@ -667,33 +702,27 @@ async fn fail_task(
         .ok()
 }
 
-/// A subscription released by a cancel between turns before its stream began:
-/// the task as read first (§3.1.6), then the cancellation's events. A task
-/// already terminal ends the stream, as a terminal snapshot does in
-/// [`subscription_stream`] (§3.1.6: the stream terminates at a terminal state).
-fn task_then_events(
-    task: Task,
-    receiver: broadcast::Receiver<ExecutionEvent>,
-    sequence: u64,
-) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-    if task.status.state.is_terminal() {
-        return stream::once(async move { Ok(StreamResponse::Task(task)) }).boxed();
-    }
-    stream::once(async move { Ok(StreamResponse::Task(task)) })
-        .chain(subscription_stream(receiver, None, sequence))
-        .boxed()
-}
-
+/// The events of a task from `start` on, ended as `policy` says. Whether it
+/// ends is decided from the events received, never from the snapshot it
+/// opens with: only a terminal snapshot ends it, as nothing can follow.
 fn subscription_stream(
-    receiver: broadcast::Receiver<ExecutionEvent>,
-    snapshot_task: Option<Task>,
-    min_sequence: u64,
+    subscription: Subscription,
+    start: Start,
+    policy: ClosePolicy,
 ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+    let (snapshot_task, from) = match start {
+        Start::Snapshot(task) => {
+            let from = task.generation.unwrap_or(0);
+            (Some(*task), from)
+        }
+        Start::After(generation) => (None, generation),
+    };
     Box::pin(futures::stream::unfold(
         SubscriptionState {
-            receiver,
+            subscription,
             snapshot_task,
-            min_sequence,
+            from,
+            policy,
             done: false,
         },
         |mut state| async move {
@@ -709,24 +738,42 @@ fn subscription_stream(
             }
 
             loop {
-                match state.receiver.recv().await {
-                    Ok(event) if event.sequence <= state.min_sequence => continue,
-                    Ok(event) => {
-                        state.min_sequence = event.sequence;
-                        match &event.result {
-                            Ok(item) if is_terminal_event(item) => state.done = true,
-                            // §3.1.2: a Message answer is "exactly one Message
-                            // object and then close immediately". Nothing may
-                            // follow an answering Message on that execution, so
-                            // attached and waiting subscriptions (§3.1.6), which
-                            // follow the same execution, end at the Message too,
-                            // and a pending cancellation's later items do not
-                            // follow it.
-                            Ok(StreamResponse::Message(_)) | Err(_) => state.done = true,
-                            _ => {}
+                match state.subscription.receiver.recv().await {
+                    Ok(ChannelEvent::Item(result)) => {
+                        let item = result.as_ref().ok();
+                        if item
+                            .and_then(generation_of)
+                            .is_some_and(|generation| generation <= state.from)
+                        {
+                            continue;
                         }
-                        return Some((event.result.clone(), state));
+                        state.done = match item {
+                            Some(item) => {
+                                is_terminal_event(item)
+                                    // §3.1.2: a Message answer is "exactly one
+                                    // Message object and then close immediately":
+                                    // every stream of the task ends at it, and a
+                                    // pending cancellation's items do not follow.
+                                    || matches!(item, StreamResponse::Message(_))
+                                    || (state.policy == ClosePolicy::Interrupted
+                                        && is_interrupted_event(item))
+                            }
+                            None => true,
+                        };
+                        return Some((result, state));
                     }
+                    Ok(ChannelEvent::TurnStarted(task))
+                        if state.policy == ClosePolicy::Interrupted
+                            && task.generation.unwrap_or(0) > state.from =>
+                    {
+                        // A snapshot too: it covers the turn's message.
+                        state.from = task.generation.unwrap_or(0);
+                        return Some((Ok(StreamResponse::Task(task)), state));
+                    }
+                    Ok(ChannelEvent::TurnEnded) if state.policy != ClosePolicy::Terminal => {
+                        return None;
+                    }
+                    Ok(_) => continue,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         state.done = true;
                         return Some((
@@ -747,7 +794,8 @@ fn subscription_stream(
 /// executor may open its turn with a status or artifact update instead; the
 /// response stream then begins with `task`, the task as the execution
 /// started from it, before that update applies, so the update is not
-/// delivered twice. A first Task or Message, or an error, passes untouched.
+/// delivered twice. A first Task or Message, or an error, passes untouched:
+/// a new task's stream opens with the task as created (`drive_execution`).
 fn open_with_task(
     events: BoxStream<'static, Result<StreamResponse, A2AError>>,
     task: Task,
@@ -822,7 +870,20 @@ async fn drive_execution(
                 {
                     (None, _) => Ok(None),
                     (Some(first), Some(pending)) => {
-                        create_task(&runtime, pending, first).await.map(Some)
+                        // A Task event opens the response stream itself; a
+                        // status or artifact update follows the task as
+                        // created, at generation 1. Never pushed.
+                        let opens = !matches!(first, Mutation::Snapshot(_));
+                        match create_task(&runtime, pending, first).await {
+                            Ok((created, committed)) => {
+                                if opens {
+                                    let created = StreamResponse::Task(created);
+                                    active.publish(Ok(&created), None).await;
+                                }
+                                Ok(Some(committed))
+                            }
+                            Err(error) => Err(error),
+                        }
                     }
                     (Some(mutation), None) => runtime
                         .writer
@@ -1002,6 +1063,10 @@ where
 
 /// Default implementation of [`RequestHandler`] that orchestrates
 /// task lifecycle management, storage, and executor dispatch.
+///
+/// Streams follow a task across its turns. A 1.1 caller's stream closes at a
+/// terminal state only; a 1.0 caller's also at an interrupted state or when
+/// its turn ends. A stream that falls too far behind ends with an error.
 pub struct DefaultRequestHandler {
     executor: Arc<dyn crate::AgentExecutor>,
     task_store: Arc<dyn crate::TaskStore>,
@@ -1401,6 +1466,7 @@ impl DefaultRequestHandler {
         ctx: &CallContext,
         req: SendMessageRequest,
         include_task_snapshot_in_context: bool,
+        policy: ClosePolicy,
     ) -> Result<StartedExecution, A2AError> {
         // Client-written artifacts need the user-artifacts work (#656):
         // refused rather than dropped.
@@ -1461,6 +1527,9 @@ impl DefaultRequestHandler {
             .await?;
         let task_id = task.id.clone();
         let push_config = self.request_push_config(&task_id, &req, ctx.version)?;
+        // Before the message is saved: the response misses nothing after it.
+        let events = self.execution_manager.subscribe(&task_id);
+        let mut accepted = Vec::new();
         // A continuation's task exists; a new one waits for its first event.
         let (task, stored_task, pending, known) = match stored {
             Some(stored) => {
@@ -1470,7 +1539,6 @@ impl DefaultRequestHandler {
                 }
                 // Saved on arrival, over the task as admitted: a message that
                 // another process saved first moved it on, and this one fails.
-                // Its `MessageUpdate` reaches streams once they are task-scoped.
                 // A client's generation is checked in the same write.
                 let precondition = match if_generation_match {
                     Some(generation) => Precondition::Generation {
@@ -1490,6 +1558,7 @@ impl DefaultRequestHandler {
                     )
                     .await?;
                 let task = committed.stored.task.clone();
+                accepted = committed.events;
                 (task, Some(stored.task), None, Some(committed.stored))
             }
             None => {
@@ -1506,7 +1575,11 @@ impl DefaultRequestHandler {
             .start(task_id.clone(), snapshot)
             .await?;
         drop(admission);
-        let receiver = active.subscribe();
+        // The message's `MessageUpdate` reaches the task's streams ahead of
+        // the turn's events (§2.6); `compat` keeps it from 1.0 callers.
+        for event in &accepted {
+            active.publish(Ok(event), None).await;
+        }
 
         let exec_ctx = crate::ExecutorContext {
             message: Some(req.message),
@@ -1548,59 +1621,35 @@ impl DefaultRequestHandler {
             .await;
         });
 
-        Ok((task_id, task, subscription_stream(receiver, None, 0)))
+        // The response opens with `task`, which covers the message.
+        let from = task.generation.unwrap_or(0);
+        Ok((
+            task_id,
+            task,
+            events.into_stream(Start::After(from), policy),
+        ))
     }
 
-    /// The events of `task_id` from now on, as the store and its running
-    /// execution give them.
+    /// The events of `task_id` from now on, opening with the task as stored
+    /// (§3.1.6), between turns as during one.
     async fn subscription(
         &self,
         task_id: &str,
+        policy: ClosePolicy,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-        // Registered before the store is read: an execution that starts from
-        // here on attaches this subscription itself, so nothing is missed.
-        let mut waiter = self.execution_manager.subscribe(task_id).await;
-        if let Some((receiver, snapshot_task, sequence)) = waiter.attached() {
-            if snapshot_task.is_none() {
-                // Released by a cancel between turns before this stream began:
-                // the Task first (§3.1.6), then the cancellation's events. The
-                // store is read after the cancel, so this Task is CANCELED and
-                // ends the stream (`task_then_events`). An execution whose task
-                // is not created yet has no snapshot either: TaskNotFound.
-                let task = self.load_task(task_id).await?;
-                return Ok(task_then_events(task, receiver, sequence));
-            }
-            return Ok(subscription_stream(receiver, snapshot_task, sequence));
-        }
-
-        // A registry miss also happens once a task finishes and its
-        // execution is cleaned up, so it doesn't by itself mean the task
-        // never existed -- check the store to tell the two apart before
-        // reporting TaskNotFoundError.
+        // Before the store is read: the stream gets every event published
+        // after the read, and drops those the read covers.
+        let subscription = self.execution_manager.subscribe(task_id);
+        // A task its first event has yet to create is not found either.
         let task = self.load_task(task_id).await?;
-        // An execution that started while the store was read may have moved
-        // the task on already; the waiter has everything it published.
-        if let Some((receiver, snapshot_task, sequence)) = waiter.attached() {
-            if snapshot_task.is_none() {
-                // Released by a cancel between turns while the store was read:
-                // the Task first (§3.1.6), then the cancellation's events.
-                return Ok(task_then_events(task, receiver, sequence));
-            }
-            return Ok(subscription_stream(receiver, snapshot_task, sequence));
-        }
-        if task.status.state.is_terminal() {
+        // A task that ended while this subscribed opens the stream and ends
+        // it; one that had ended before is refused.
+        if task.status.state.is_terminal() && !subscription.has_news() {
             return Err(A2AError::unsupported_operation(format!(
                 "task {task_id} has already reached a terminal state"
             )));
         }
-
-        // The task is between turns, in an interrupted state; §3.1.6 allows
-        // subscribing to any non-terminal task. The stream opens with the
-        // task as stored, then follows the execution the next message starts
-        // to its end, as a resubscription would (TCK STREAM-SUB-002).
-        Ok(stream::once(async move { Ok(StreamResponse::Task(task)) })
-            .chain(waiter.into_stream())
-            .boxed())
+        Ok(subscription.into_stream(Start::Snapshot(Box::new(task)), policy))
     }
 }
 
@@ -1630,7 +1679,9 @@ impl RequestHandler for DefaultRequestHandler {
             compat::apply_view(&mut task, view);
             SendMessageResponse::Task(compat::task(task, ctx.version))
         };
-        let (task_id, _, mut stream) = self.start_execution(ctx, req.clone(), true).await?;
+        let (task_id, _, mut stream) = self
+            .start_execution(ctx, req.clone(), true, ClosePolicy::Turn)
+            .await?;
         let mut last_event = None;
 
         while let Some(item) = stream.next().await {
@@ -1676,7 +1727,8 @@ impl RequestHandler for DefaultRequestHandler {
             .and_then(|configuration| configuration.history_length);
         let view = req.configuration.as_ref().and_then(|c| c.task_view);
         let view = compat::task_view(view, ctx.version);
-        let (_, initial_task, stream) = self.start_execution(ctx, req, false).await?;
+        let policy = ClosePolicy::for_version(ctx.version);
+        let (_, initial_task, stream) = self.start_execution(ctx, req, false, policy).await?;
         let stream = open_with_task(stream, initial_task);
         let stream = stream.map(move |item| {
             item.map(|mut event| {
@@ -1785,13 +1837,6 @@ impl RequestHandler for DefaultRequestHandler {
         };
         let task = current.task.clone();
 
-        // The task is canceled in the store from here on, however the rest of
-        // this ends, so no subscription may stay waiting for its next turn.
-        let _release = ReleaseOnDrop {
-            manager: &self.execution_manager,
-            task: task.clone(),
-        };
-
         let mut finish_cancel_guard = FinishCancelOnDrop {
             manager: Arc::clone(&self.execution_manager),
             active: None,
@@ -1800,19 +1845,17 @@ impl RequestHandler for DefaultRequestHandler {
             armed: true,
             runtime: tokio::runtime::Handle::try_current().ok(),
         };
-        let (active_execution, mut parked) =
-            match self.execution_manager.get_or_take_waiting(&req.id).await {
-                Ok(active) => (Some(active), None),
-                Err(waiters) if waiters.is_empty() => (None, None),
-                Err(waiters) => (
-                    None,
-                    Some(ParkedCancel {
-                        waiters,
-                        items: Vec::new(),
-                        canceled: canceled.clone(),
-                    }),
-                ),
-            };
+        let (active_execution, mut parked) = match self.execution_manager.get(&req.id).await {
+            Some(active) => (Some(active), None),
+            None => (
+                None,
+                Some(ParkedCancel {
+                    channel: self.execution_manager.channels.hold(&req.id),
+                    closed: false,
+                    canceled: canceled.clone(),
+                }),
+            ),
+        };
         finish_cancel_guard.active = active_execution.clone();
         // CANCELED is committed: tell the running turn to stop.
         if let Some(active) = &active_execution {
@@ -1870,7 +1913,7 @@ impl RequestHandler for DefaultRequestHandler {
                     if let Some(active) = &active_execution {
                         active.publish(Ok(&event), updated_task).await;
                     } else if let Some(parked) = &mut parked {
-                        parked.items.push(Ok(event.clone()));
+                        parked.publish(Ok(event.clone()));
                     }
                     self.queue_push(&req.id, &event).await;
 
@@ -1883,7 +1926,7 @@ impl RequestHandler for DefaultRequestHandler {
                     if let Some(active) = &active_execution {
                         active.publish(Err(&error), None).await;
                     } else if let Some(parked) = &mut parked {
-                        parked.items.push(Err(error.clone()));
+                        parked.publish(Err(error.clone()));
                     }
                     // CANCELED is committed: push it before the error returns.
                     self.queue_push(&req.id, &canceled).await;
@@ -1893,10 +1936,8 @@ impl RequestHandler for DefaultRequestHandler {
         }
 
         finish_cancel_guard.finish(!terminal_pushed).await;
-        // The subscriptions taken above get the cancellation's events when
-        // `parked` is dropped. One that registers later read the store after
-        // `begin_cancel`, so it finds the task terminal; `release` ends any
-        // still waiting with the final snapshot.
+        // Between turns, the task's streams get CANCELED when `parked` is
+        // dropped. One that subscribes later reads the task terminal.
         let task = self.load_task(&req.id).await?;
         // `begin_cancel` committed CANCELED on its own; an executor whose
         // cancel emits no terminal event leaves that update to push here.
@@ -1904,7 +1945,6 @@ impl RequestHandler for DefaultRequestHandler {
             self.queue_push(&req.id, &canceled).await;
         }
         drop(parked);
-        self.execution_manager.release(&task);
         Ok(compat::task(task, ctx.version))
     }
 
@@ -1915,7 +1955,8 @@ impl RequestHandler for DefaultRequestHandler {
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         self.authorize(&ctx.service_params, Some(&req.id))?;
         self.require_streaming()?;
-        let events = self.subscription(&req.id).await?;
+        let policy = ClosePolicy::for_version(ctx.version);
+        let events = self.subscription(&req.id, policy).await?;
         Ok(for_version(events, ctx.version))
     }
 
@@ -2913,6 +2954,28 @@ mod tests {
         assert!(resumed.next().await.is_none());
     }
 
+    impl ChannelEvent {
+        /// The item, which the event must be.
+        fn result(self) -> Result<StreamResponse, A2AError> {
+            match self {
+                ChannelEvent::Item(result) => result,
+                ChannelEvent::TurnStarted(_) => panic!("expected an item, got a turn start"),
+                ChannelEvent::TurnEnded => panic!("expected an item, got a turn end"),
+            }
+        }
+    }
+
+    /// An execution on a channel of its own.
+    fn active_execution(snapshot: Option<Task>) -> Arc<ActiveExecution> {
+        let channels = Arc::new(TaskChannels::default());
+        ActiveExecution::new(channels.hold("t"), snapshot)
+    }
+
+    async fn snapshot_id(active: &ActiveExecution) -> TaskId {
+        let state = active.state.read().await;
+        state.snapshot_task.as_ref().unwrap().id.clone()
+    }
+
     #[tokio::test]
     async fn test_active_execution_keeps_snapshot_without_subscribers() {
         let task = Task::new(
@@ -2920,14 +2983,13 @@ mod tests {
             "c-buffering",
             TaskStatus::new(TaskState::Working),
         );
-        let active = ActiveExecution::new(Some(task.clone()));
+        let active = active_execution(Some(task.clone()));
 
         let event = StreamResponse::Task(task.clone());
         active.publish(Ok(&event), Some(task)).await;
 
-        let (mut receiver, snapshot_task, sequence) = active.resubscribe().await;
-        assert_eq!(snapshot_task.unwrap().id, "t-buffering");
-        assert_eq!(sequence, 1);
+        let mut receiver = active.subscribe();
+        assert_eq!(snapshot_id(&active).await, "t-buffering");
         assert!(receiver.try_recv().is_err());
     }
 
@@ -2938,15 +3000,14 @@ mod tests {
             "c-buffering-error",
             TaskStatus::new(TaskState::Working),
         );
-        let active = ActiveExecution::new(Some(task));
+        let active = active_execution(Some(task));
         let mut receiver = active.subscribe();
         let error = A2AError::internal("execution failed");
 
         active.publish(Err(&error), None).await;
 
         let event = receiver.recv().await.unwrap();
-        assert_eq!(event.sequence, 1);
-        assert_eq!(event.result.unwrap_err().code, error.code);
+        assert_eq!(event.result().unwrap_err().code, error.code);
     }
 
     /// An execution that fails midway leaves its task FAILED with a
@@ -3566,7 +3627,7 @@ mod tests {
         late.notify_one();
         let result = within(async {
             loop {
-                match events.recv().await.unwrap().result {
+                match events.recv().await.unwrap().result() {
                     Ok(StreamResponse::Message(_)) => continue,
                     other => break other,
                 }
@@ -4022,16 +4083,15 @@ mod tests {
             "c-error-no-sub",
             TaskStatus::new(TaskState::Working),
         );
-        let active = ActiveExecution::new(Some(task.clone()));
+        let active = active_execution(Some(task.clone()));
         let error = A2AError::internal("execution failed");
 
         // Publish error without any subscribers
         active.publish(Err(&error), Some(task.clone())).await;
 
-        // Resubscribe to verify snapshot was updated but no event was buffered
-        let (mut receiver, snapshot_task, sequence) = active.resubscribe().await;
-        assert_eq!(snapshot_task.unwrap().id, "t-error-no-sub");
-        assert_eq!(sequence, 1);
+        // Subscribe to verify snapshot was updated but no event was buffered
+        let mut receiver = active.subscribe();
+        assert_eq!(snapshot_id(&active).await, "t-error-no-sub");
         assert!(receiver.try_recv().is_err());
     }
 
@@ -4042,7 +4102,7 @@ mod tests {
             "c-snapshot-update",
             TaskStatus::new(TaskState::Working),
         );
-        let active = ActiveExecution::new(Some(initial_task.clone()));
+        let active = active_execution(Some(initial_task.clone()));
         let mut receiver = active.subscribe();
 
         let updated_task = Task::new(
@@ -4056,8 +4116,7 @@ mod tests {
 
         // Verify event was published to subscriber
         let published = receiver.recv().await.unwrap();
-        assert_eq!(published.sequence, 1);
-        match published.result {
+        match published.result() {
             Ok(StreamResponse::Task(task)) => {
                 assert_eq!(task.id, "t-snapshot-update");
             }
@@ -4065,9 +4124,7 @@ mod tests {
         }
 
         // Verify snapshot was updated
-        let (_, snapshot_task, sequence) = active.resubscribe().await;
-        assert_eq!(snapshot_task.unwrap().id, "t-snapshot-update");
-        assert_eq!(sequence, 1);
+        assert_eq!(snapshot_id(&active).await, "t-snapshot-update");
     }
 
     #[tokio::test]
@@ -4077,7 +4134,7 @@ mod tests {
             "c-multi-sub",
             TaskStatus::new(TaskState::Working),
         );
-        let active = ActiveExecution::new(Some(task.clone()));
+        let active = active_execution(Some(task.clone()));
 
         // Create two subscribers
         let mut sub1 = active.subscribe();
@@ -4090,10 +4147,8 @@ mod tests {
         let evt1 = sub1.recv().await.unwrap();
         let evt2 = sub2.recv().await.unwrap();
 
-        assert_eq!(evt1.sequence, 1);
-        assert_eq!(evt2.sequence, 1);
-        assert!(matches!(evt1.result, Ok(StreamResponse::Task(_))));
-        assert!(matches!(evt2.result, Ok(StreamResponse::Task(_))));
+        assert!(matches!(evt1.result(), Ok(StreamResponse::Task(_))));
+        assert!(matches!(evt2.result(), Ok(StreamResponse::Task(_))));
     }
 
     #[tokio::test]
@@ -4510,10 +4565,10 @@ mod tests {
             assert_eq!(fields(&stored.unwrap()), ALL_FIELDS);
         }
 
-        // A streamed task too, here the task before the artifact, and the
-        // events after it are as they were.
+        // A streamed task too, here the task as created, before the artifact,
+        // and the events after it are as they were.
         for (view, expected) in [
-            (None, (false, true, false)),
+            (None, (false, true, true)),
             (Some(TaskView::Summary), SUMMARY_FIELDS),
         ] {
             let events: Vec<_> = handler
@@ -4865,7 +4920,7 @@ mod tests {
             Ok(_) => panic!("expected subscribe_to_task to fail"),
             Err(error) => assert_eq!(error.code, error_code::TASK_NOT_FOUND),
         }
-        assert!(handler.execution_manager.waiting().is_empty());
+        assert!(handler.execution_manager.channels.is_empty());
     }
 
     #[tokio::test]
@@ -4890,7 +4945,7 @@ mod tests {
             Ok(_) => panic!("expected subscribe_to_task to fail"),
             Err(error) => assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION),
         }
-        assert!(handler.execution_manager.waiting().is_empty());
+        assert!(handler.execution_manager.channels.is_empty());
     }
 
     #[tokio::test]
@@ -4941,7 +4996,7 @@ mod tests {
                 if stored.status.state == TaskState::InputRequired
                     && last.status.state == TaskState::Canceled
         ));
-        assert!(handler.execution_manager.waiting().is_empty());
+        assert!(handler.execution_manager.channels.is_empty());
     }
 
     #[tokio::test]
@@ -4998,7 +5053,7 @@ mod tests {
                     "{events:?}"
                 );
             }
-            assert!(handler.execution_manager.waiting().is_empty());
+            assert!(handler.execution_manager.channels.is_empty());
         }
     }
 
@@ -5079,7 +5134,7 @@ mod tests {
                 "{events:?}"
             );
         }
-        assert!(handler.execution_manager.waiting().is_empty());
+        assert!(handler.execution_manager.channels.is_empty());
     }
 
     /// Holds the next `get` once armed: it reads the store (before or after
@@ -5233,7 +5288,7 @@ mod tests {
                     "{events:?}"
                 );
             }
-            assert!(handler.execution_manager.waiting().is_empty());
+            assert!(handler.execution_manager.channels.is_empty());
         }
     }
 
@@ -5364,7 +5419,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored.status.state, TaskState::Canceled);
-        assert!(handler.execution_manager.waiting().is_empty());
+        assert!(handler.execution_manager.channels.is_empty());
     }
 
     /// How the cancel of a `PrefixCancelExecutor` goes on after its artifact.
@@ -5603,7 +5658,7 @@ mod tests {
             ),
             "{events:?}"
         );
-        assert!(handler.execution_manager.waiting().is_empty());
+        assert!(handler.execution_manager.channels.is_empty());
     }
 
     #[tokio::test]
@@ -5632,7 +5687,7 @@ mod tests {
             ),
             "{events:?}"
         );
-        assert!(handler.execution_manager.waiting().is_empty());
+        assert!(handler.execution_manager.channels.is_empty());
     }
 
     #[tokio::test]
@@ -5668,7 +5723,7 @@ mod tests {
             ),
             "{events:?}"
         );
-        assert!(handler.execution_manager.waiting().is_empty());
+        assert!(handler.execution_manager.channels.is_empty());
     }
 
     #[tokio::test]
@@ -5714,7 +5769,7 @@ mod tests {
             ),
             "{events:?}"
         );
-        assert!(handler.execution_manager.waiting().is_empty());
+        assert!(handler.execution_manager.channels.is_empty());
     }
 
     // A cancel dropped before its executor yields anything still ends the
@@ -5761,7 +5816,7 @@ mod tests {
             ),
             "{events:?}"
         );
-        assert!(handler.execution_manager.waiting().is_empty());
+        assert!(handler.execution_manager.channels.is_empty());
     }
 
     #[tokio::test]
@@ -5816,9 +5871,9 @@ mod tests {
             .subscribe_to_task(&ctx, SubscribeToTaskRequest::new(task.id.clone()))
             .await
             .unwrap();
-        assert_eq!(handler.execution_manager.waiting().len(), 1);
+        assert_eq!(handler.execution_manager.channels.len(), 1);
         drop(subscription);
-        assert!(handler.execution_manager.waiting().is_empty());
+        assert!(handler.execution_manager.channels.is_empty());
     }
 
     #[tokio::test]
@@ -6610,7 +6665,7 @@ mod tests {
                 .is_ok()
         );
         assert!(matches!(
-            subscriber.recv().await.unwrap().result,
+            subscriber.recv().await.unwrap().result(),
             Ok(StreamResponse::StatusUpdate(ref update)) if update.status.state == TaskState::Canceled
         ));
         let get_config = |id: &str| GetTaskPushNotificationConfigRequest::new("t-push-race", id);
@@ -6709,7 +6764,7 @@ mod tests {
             .expect("the active subscriber must not remain blocked")
             .unwrap();
         assert!(matches!(
-            event.result,
+            event.result(),
             Ok(StreamResponse::StatusUpdate(ref update)) if update.status.state == TaskState::Canceled
         ));
         assert!(active.snapshot_is_terminal().await);
@@ -7028,7 +7083,7 @@ mod tests {
             .expect("subscriber did not receive cancellation")
             .unwrap();
         assert!(matches!(
-            delivered.result,
+            delivered.result(),
             Ok(StreamResponse::StatusUpdate(ref update)) if update.status.state == TaskState::Canceled
         ));
         timeout(Duration::from_secs(5), async {
@@ -7114,7 +7169,7 @@ mod tests {
             .expect("subscriber did not receive cancellation")
             .unwrap();
         assert!(matches!(
-            delivered.result,
+            delivered.result(),
             Ok(StreamResponse::StatusUpdate(ref update)) if update.status.state == TaskState::Canceled
         ));
         assert!(
@@ -7173,7 +7228,7 @@ mod tests {
             .expect("subscriber did not receive cancellation")
             .unwrap();
         assert!(matches!(
-            delivered.result,
+            delivered.result(),
             Ok(StreamResponse::StatusUpdate(ref update)) if update.status.state == TaskState::Canceled
         ));
         timeout(Duration::from_secs(5), async {
@@ -7241,7 +7296,7 @@ mod tests {
             .expect("subscriber did not receive cancellation")
             .unwrap();
         assert!(matches!(
-            delivered.result,
+            delivered.result(),
             Ok(StreamResponse::StatusUpdate(ref update)) if update.status.state == TaskState::Canceled
         ));
         timeout(Duration::from_secs(5), async {
@@ -7301,7 +7356,7 @@ mod tests {
             .expect("subscriber did not receive cancellation")
             .unwrap();
         assert!(matches!(
-            delivered.result,
+            delivered.result(),
             Ok(StreamResponse::StatusUpdate(ref update)) if update.status.state == TaskState::Canceled
         ));
         assert!(turn_cancel.is_cancelled());
@@ -8218,21 +8273,18 @@ mod lag_coverage_tests {
 
     #[tokio::test]
     async fn test_subscription_lag_is_reported_as_a_sanitized_internal_error() {
-        // A subscriber that falls behind the active execution gets a generic
+        // A subscriber that falls behind its task's channel gets a generic
         // INTERNAL_ERROR rather than the broadcast internals, and the stream
         // terminates instead of spinning on a lost buffer.
-        let (sender, receiver) = broadcast::channel(1);
-
-        for sequence in 0..4 {
-            let _ = sender.send(ExecutionEvent {
-                sequence,
-                result: Ok(StreamResponse::Message(
-                    a2a::Message::new(a2a::Role::Agent, Vec::new()).with_message_id("lag-probe"),
-                )),
-            });
+        let manager = ExecutionManager::default();
+        let subscription = manager.subscribe("t");
+        let channel = manager.channels.hold("t");
+        for _ in 0..=EXECUTION_BUFFER_CAPACITY {
+            let working = TaskStatusUpdateEvent::new("t", "c", TaskStatus::new(TaskState::Working));
+            channel.send(|| ChannelEvent::Item(Ok(StreamResponse::StatusUpdate(working))));
         }
 
-        let mut stream = subscription_stream(receiver, None, 0);
+        let mut stream = subscription.into_stream(Start::After(0), ClosePolicy::Terminal);
         let item = stream.next().await.expect("lagged item");
 
         let error = item.expect_err("lag must surface as an error");
