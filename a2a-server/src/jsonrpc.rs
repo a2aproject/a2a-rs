@@ -1159,6 +1159,66 @@ mod tests {
         }
     }
 
+    /// The 1.1 view fields reach the handler; `TASK_VIEW_UNSPECIFIED` is no
+    /// view.
+    #[tokio::test]
+    async fn test_view_fields_reach_the_handler() {
+        let message = serde_json::json!({
+            "messageId": "m1",
+            "role": "ROLE_USER",
+            "parts": [{"text": "hi"}]
+        });
+        let send = |view: &str| serde_json::json!({"message": message, "configuration": {"taskView": view}});
+        for (method, captured_as, params, expected) in [
+            (
+                methods::GET_TASK,
+                "get_task",
+                serde_json::json!({"id": "t1", "view": "TASK_VIEW_SUMMARY"}),
+                Some(TaskView::Summary),
+            ),
+            (
+                methods::GET_TASK,
+                "get_task",
+                serde_json::json!({"id": "t1", "view": "TASK_VIEW_UNSPECIFIED"}),
+                None,
+            ),
+            (
+                methods::LIST_TASKS,
+                "list_tasks",
+                serde_json::json!({"view": "TASK_VIEW_FULL", "includeArtifacts": false}),
+                Some(TaskView::Full),
+            ),
+            (
+                methods::SEND_MESSAGE,
+                "send_message",
+                send("TASK_VIEW_SUMMARY"),
+                Some(TaskView::Summary),
+            ),
+            (
+                methods::SEND_STREAMING_MESSAGE,
+                "send_streaming_message",
+                send("TASK_VIEW_FULL"),
+                Some(TaskView::Full),
+            ),
+        ] {
+            let (handler, _) = CapturingHandler::supporting(&[A2AVersion::V1_0, A2AVersion::V1_1]);
+            let rpc = JsonRpcRequest::new(JsonRpcId::Number(1), method, Some(params.clone()));
+            let req = Request::builder()
+                .uri("/")
+                .method("POST")
+                .header("content-type", "application/json")
+                .header("a2a-version", "1.1")
+                .body(Body::from(serde_json::to_string(&rpc).unwrap()))
+                .unwrap();
+            let resp = jsonrpc_router(handler.clone()).oneshot(req).await.unwrap();
+            let _ = resp.into_body().collect().await.unwrap();
+            let view = handler
+                .take_generation_and_view(captured_as)
+                .map(|(_, view)| view);
+            assert_eq!(view, Some(expected), "{method} {params}");
+        }
+    }
+
     #[tokio::test]
     async fn test_streaming_send_message_propagates_headers_as_service_params() {
         let (handler, captured) = CapturingHandler::new();

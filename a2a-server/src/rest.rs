@@ -1725,6 +1725,48 @@ mod tests {
         }
     }
 
+    /// A send's `taskView` reaches the handler, as do the query views above.
+    #[tokio::test]
+    async fn test_task_view_of_a_send_reaches_the_handler() {
+        let message = r#""message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hi"}]}"#;
+        for (uri, called, view, expected) in [
+            (
+                REST_SEND_MESSAGE_PATH,
+                "send_message",
+                "TASK_VIEW_SUMMARY",
+                Some(TaskView::Summary),
+            ),
+            (
+                REST_STREAM_MESSAGE_PATH,
+                "send_streaming_message",
+                "TASK_VIEW_FULL",
+                Some(TaskView::Full),
+            ),
+            (
+                REST_SEND_MESSAGE_PATH,
+                "send_message",
+                "TASK_VIEW_UNSPECIFIED",
+                None,
+            ),
+        ] {
+            let (handler, _) = CapturingHandler::supporting(&[A2AVersion::V1_0, A2AVersion::V1_1]);
+            let body = format!(r#"{{{message},"configuration":{{"taskView":"{view}"}}}}"#);
+            let req = Request::builder()
+                .uri(uri)
+                .method("POST")
+                .header("content-type", "application/json")
+                .header("a2a-version", "1.1")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = rest_router(handler.clone()).oneshot(req).await.unwrap();
+            let _ = resp.into_body().collect().await.unwrap();
+            let captured = handler
+                .take_generation_and_view(called)
+                .map(|(_, view)| view);
+            assert_eq!(captured, Some(expected), "{uri} {view}");
+        }
+    }
+
     /// Following `nextPageToken` visits every task once; a token the server
     /// did not issue is a 400.
     #[tokio::test]

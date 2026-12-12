@@ -50,6 +50,35 @@ pub fn list_tasks_order(version: A2AVersion) -> TaskOrder {
     }
 }
 
+/// The view a request asks for, as the caller's version reads it, or `None`
+/// for none. A 1.0 caller has no views, so its request asks for none.
+pub fn task_view(view: Option<TaskView>, version: A2AVersion) -> Option<TaskView> {
+    view.filter(|view| version >= A2AVersion::V1_1 && *view != TaskView::Unspecified)
+}
+
+/// Keeps the fields of `task` that `view` selects (spec §3.2.9): a summary
+/// has no artifacts, history or timeline. No view, or a full one, keeps all.
+pub fn apply_view(task: &mut Task, view: Option<TaskView>) {
+    if view == Some(TaskView::Summary) {
+        task.artifacts = None;
+        task.history = None;
+        task.timeline = None;
+    }
+}
+
+/// Keeps the fields of a listed task that `view` selects. With no view, a
+/// listed task has artifacts only when `include_artifacts` is true, and no
+/// timeline, as before 1.1. A view overrides `include_artifacts`.
+pub fn apply_list_view(task: &mut Task, view: Option<TaskView>, include_artifacts: Option<bool>) {
+    if view.is_some() {
+        return apply_view(task, view);
+    }
+    if include_artifacts != Some(true) {
+        task.artifacts = None;
+    }
+    task.timeline = None;
+}
+
 /// Whether the 1.1 fields are stripped from what the caller receives.
 pub fn strips_1_1_fields(version: A2AVersion) -> bool {
     version < A2AVersion::V1_1
@@ -261,6 +290,67 @@ mod tests {
     fn test_list_tasks_order_follows_the_version() {
         assert_eq!(list_tasks_order(V1_0), TaskOrder::StatusTimestampDesc);
         assert_eq!(list_tasks_order(V1_1), TaskOrder::CreatedAtDesc);
+    }
+
+    #[test]
+    fn test_a_1_0_caller_asks_for_no_view() {
+        for view in [TaskView::Full, TaskView::Summary, TaskView::Unspecified] {
+            assert_eq!(task_view(Some(view), V1_0), None, "{view:?}");
+        }
+        assert_eq!(
+            task_view(Some(TaskView::Summary), V1_1),
+            Some(TaskView::Summary)
+        );
+        assert_eq!(task_view(Some(TaskView::Full), V1_1), Some(TaskView::Full));
+        assert_eq!(task_view(Some(TaskView::Unspecified), V1_1), None);
+        assert_eq!(task_view(None, V1_1), None);
+    }
+
+    #[test]
+    fn test_a_summary_has_no_artifacts_history_or_timeline() {
+        let mut summary = task_1_1();
+        apply_view(&mut summary, Some(TaskView::Summary));
+        let mut expected = task_1_1();
+        (expected.artifacts, expected.history, expected.timeline) = (None, None, None);
+        assert_eq!(summary, expected);
+
+        for view in [None, Some(TaskView::Full)] {
+            let mut full = task_1_1();
+            apply_view(&mut full, view);
+            assert_eq!(full, task_1_1(), "{view:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_listed_task_without_a_view_has_no_timeline() {
+        for (include_artifacts, artifacts) in
+            [(None, false), (Some(false), false), (Some(true), true)]
+        {
+            let mut listed = task_1_1();
+            apply_list_view(&mut listed, None, include_artifacts);
+            assert_eq!(listed.timeline, None);
+            assert_eq!(
+                listed.artifacts.is_some(),
+                artifacts,
+                "{include_artifacts:?}"
+            );
+            assert_eq!(listed.history, task_1_1().history);
+        }
+    }
+
+    #[test]
+    fn test_a_list_view_overrides_include_artifacts() {
+        for include_artifacts in [None, Some(false), Some(true)] {
+            let mut full = task_1_1();
+            apply_list_view(&mut full, Some(TaskView::Full), include_artifacts);
+            assert_eq!(full, task_1_1(), "{include_artifacts:?}");
+
+            let mut summary = task_1_1();
+            apply_list_view(&mut summary, Some(TaskView::Summary), include_artifacts);
+            let mut expected = task_1_1();
+            apply_view(&mut expected, Some(TaskView::Summary));
+            assert_eq!(summary, expected, "{include_artifacts:?}");
+        }
     }
 
     #[test]

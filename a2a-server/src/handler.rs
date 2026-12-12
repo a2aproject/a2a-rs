@@ -1623,8 +1623,11 @@ impl RequestHandler for DefaultRequestHandler {
             .configuration
             .as_ref()
             .and_then(|configuration| configuration.history_length);
+        let view = req.configuration.as_ref().and_then(|c| c.task_view);
+        let view = compat::task_view(view, ctx.version);
         let answer = |mut task: Task| {
             apply_history_length(&mut task, history_length);
+            compat::apply_view(&mut task, view);
             SendMessageResponse::Task(compat::task(task, ctx.version))
         };
         let (task_id, _, mut stream) = self.start_execution(ctx, req.clone(), true).await?;
@@ -1671,12 +1674,15 @@ impl RequestHandler for DefaultRequestHandler {
             .configuration
             .as_ref()
             .and_then(|configuration| configuration.history_length);
+        let view = req.configuration.as_ref().and_then(|c| c.task_view);
+        let view = compat::task_view(view, ctx.version);
         let (_, initial_task, stream) = self.start_execution(ctx, req, false).await?;
         let stream = open_with_task(stream, initial_task);
         let stream = stream.map(move |item| {
             item.map(|mut event| {
                 if let StreamResponse::Task(task) = &mut event {
                     apply_history_length(task, history_length);
+                    compat::apply_view(task, view);
                 }
                 event
             })
@@ -1687,7 +1693,9 @@ impl RequestHandler for DefaultRequestHandler {
     async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
         self.authorize(&ctx.service_params, Some(&req.id))?;
         let mut task = self.load_task(&req.id).await?;
+        // `historyLength` still caps the history a full view returns.
         apply_history_length(&mut task, req.history_length);
+        compat::apply_view(&mut task, compat::task_view(req.view, ctx.version));
         Ok(compat::task(task, ctx.version))
     }
 
@@ -1715,14 +1723,14 @@ impl RequestHandler for DefaultRequestHandler {
             request.page_size = Some(page_size as i32);
             request
         };
-        let mut response = self.task_store.list(&req).await?;
+        let order = compat::list_tasks_order(ctx.version);
+        let mut response = self.task_store.list(&req, order).await?;
         response.tasks.truncate(page_size);
+        let view = compat::task_view(req.view, ctx.version);
         for task in &mut response.tasks {
             apply_history_length(task, req.history_length);
-            // §3.1.4: artifacts are omitted unless the caller asks for them.
-            if req.include_artifacts != Some(true) {
-                task.artifacts = None;
-            }
+            // §3.1.4: without a view, artifacts only when the caller asks.
+            compat::apply_list_view(task, view, req.include_artifacts);
         }
         Ok(compat::list_tasks_response(response, ctx.version))
     }
@@ -2339,7 +2347,11 @@ mod tests {
             self.inner.begin_cancel(task_id).await
         }
 
-        async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
+        async fn list(
+            &self,
+            req: &ListTasksRequest,
+            _order: compat::TaskOrder,
+        ) -> Result<ListTasksResponse, A2AError> {
             self.seen_page_size
                 .store(req.page_size.unwrap_or(-1), Ordering::SeqCst);
             let served = if self.honour_page_size {
@@ -2708,7 +2720,10 @@ mod tests {
                 assert_eq!(executions.load(Ordering::SeqCst), 0);
                 let tasks = handler
                     .task_store
-                    .list(&ListTasksRequest::default())
+                    .list(
+                        &ListTasksRequest::default(),
+                        compat::TaskOrder::CreatedAtDesc,
+                    )
                     .await
                     .unwrap();
                 assert!(tasks.tasks.is_empty());
@@ -4322,7 +4337,10 @@ mod tests {
         let _ = resp;
         let listed = handler
             .task_store
-            .list(&ListTasksRequest::default().with_context_id("c-new"))
+            .list(
+                &ListTasksRequest::default().with_context_id("c-new"),
+                compat::TaskOrder::CreatedAtDesc,
+            )
             .await
             .unwrap();
         assert_eq!(listed.tasks.len(), 1);
@@ -4388,6 +4406,214 @@ mod tests {
                 expected,
                 "include_artifacts={include_artifacts:?}"
             );
+        }
+    }
+
+    /// An artifact, then COMPLETED: a task with artifacts, history and a
+    /// timeline for a view to leave out.
+    fn artifact_steps(ctx: &ExecutorContext) -> Vec<Step> {
+        let artifact = Artifact::new("a1", vec![Part::text("result")]);
+        let added =
+            TaskArtifactUpdateEvent::new(ctx.task_id.clone(), ctx.context_id.clone(), artifact);
+        let done = status_event(ctx, TaskState::Completed, None);
+        [StreamResponse::ArtifactUpdate(added), done]
+            .into_iter()
+            .map(|event| (None, Ok(event)))
+            .collect()
+    }
+
+    fn artifact_handler() -> DefaultRequestHandler {
+        DefaultRequestHandler::new(ScriptedExecutor(artifact_steps), InMemoryTaskStore::new())
+    }
+
+    /// A message whose configuration asks for `view`.
+    fn send_with_view(view: Option<TaskView>) -> SendMessageRequest {
+        let mut configuration = SendMessageConfiguration::default();
+        configuration.task_view = view;
+        let mut request = send_request();
+        request.configuration = Some(configuration);
+        request
+    }
+
+    fn sent_task(response: SendMessageResponse) -> Task {
+        match response {
+            SendMessageResponse::Task(task) => task,
+            other => panic!("expected a task, got {other:?}"),
+        }
+    }
+
+    /// Whether `task` has artifacts, history and a timeline.
+    fn fields(task: &Task) -> (bool, bool, bool) {
+        let Task {
+            artifacts,
+            history,
+            timeline,
+            ..
+        } = task;
+        (artifacts.is_some(), history.is_some(), timeline.is_some())
+    }
+
+    const ALL_FIELDS: (bool, bool, bool) = (true, true, true);
+    const SUMMARY_FIELDS: (bool, bool, bool) = (false, false, false);
+
+    #[tokio::test]
+    async fn test_get_task_returns_the_fields_of_the_view() {
+        let handler = artifact_handler();
+        let (v1_0, v1_1) = (context(A2AVersion::V1_0), context(A2AVersion::V1_1));
+        let id = sent_task(handler.send_message(&v1_1, send_request()).await.unwrap()).id;
+        for (view, expected) in [
+            (None, ALL_FIELDS),
+            (Some(TaskView::Unspecified), ALL_FIELDS),
+            (Some(TaskView::Full), ALL_FIELDS),
+            (Some(TaskView::Summary), SUMMARY_FIELDS),
+        ] {
+            let mut get = GetTaskRequest::new(id.clone());
+            get.view = view;
+            let task = handler.get_task(&v1_1, get).await.unwrap();
+            assert_eq!(fields(&task), expected, "{view:?}");
+            assert_eq!(task.id, id);
+            assert_eq!(task.status.state, TaskState::Completed);
+            assert_eq!(task.generation, Some(3), "{view:?}");
+        }
+
+        // The deprecated historyLength still caps a full view's history.
+        let capped = GetTaskRequest::new(id.clone())
+            .with_view(TaskView::Full)
+            .with_history_length(0);
+        let task = handler.get_task(&v1_1, capped).await.unwrap();
+        assert_eq!(task.history, Some(Vec::new()));
+        assert!(task.timeline.is_some_and(|timeline| timeline.len() == 2));
+
+        // A 1.0 caller has no views.
+        let plain = GetTaskRequest::new(id.clone());
+        let plain = handler.get_task(&v1_0, plain).await.unwrap();
+        let summary = GetTaskRequest::new(id).with_view(TaskView::Summary);
+        assert_eq!(handler.get_task(&v1_0, summary).await.unwrap(), plain);
+        assert_eq!(fields(&plain), (true, true, false));
+    }
+
+    #[tokio::test]
+    async fn test_send_message_returns_the_fields_of_the_task_view() {
+        let handler = artifact_handler();
+        let (v1_0, v1_1) = (context(A2AVersion::V1_0), context(A2AVersion::V1_1));
+        for (view, expected) in [
+            (None, ALL_FIELDS),
+            (Some(TaskView::Full), ALL_FIELDS),
+            (Some(TaskView::Summary), SUMMARY_FIELDS),
+        ] {
+            let sent = handler.send_message(&v1_1, send_with_view(view)).await;
+            let task = sent_task(sent.unwrap());
+            assert_eq!(fields(&task), expected, "{view:?}");
+            assert_eq!(task.status.state, TaskState::Completed);
+            // The view shapes the answer, not the task.
+            let stored = handler.get_task(&v1_1, GetTaskRequest::new(task.id)).await;
+            assert_eq!(fields(&stored.unwrap()), ALL_FIELDS);
+        }
+
+        // A streamed task too, here the task before the artifact, and the
+        // events after it are as they were.
+        for (view, expected) in [
+            (None, (false, true, false)),
+            (Some(TaskView::Summary), SUMMARY_FIELDS),
+        ] {
+            let events: Vec<_> = handler
+                .send_streaming_message(&v1_1, send_with_view(view))
+                .await
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+                .await;
+            assert!(
+                matches!(&events[..], [
+                    StreamResponse::Task(task),
+                    StreamResponse::ArtifactUpdate(_),
+                    StreamResponse::StatusUpdate(_),
+                ] if fields(task) == expected),
+                "{view:?}: {events:?}"
+            );
+        }
+
+        // A 1.0 caller has no views.
+        let sent = handler
+            .send_message(&v1_0, send_with_view(Some(TaskView::Summary)))
+            .await;
+        assert_eq!(fields(&sent_task(sent.unwrap())), (true, true, false));
+    }
+
+    #[tokio::test]
+    async fn test_list_tasks_returns_the_fields_of_the_view() {
+        let handler = artifact_handler();
+        let (v1_0, v1_1) = (context(A2AVersion::V1_0), context(A2AVersion::V1_1));
+        handler.send_message(&v1_1, send_request()).await.unwrap();
+        let list = |view: Option<TaskView>, include_artifacts: Option<bool>| {
+            let mut request = ListTasksRequest::default();
+            (request.view, request.include_artifacts) = (view, include_artifacts);
+            request
+        };
+        for (view, include_artifacts, expected) in [
+            // No view: artifacts on request, and never a timeline.
+            (None, None, (false, true, false)),
+            (None, Some(true), (true, true, false)),
+            (Some(TaskView::Unspecified), Some(true), (true, true, false)),
+            // A view ignores includeArtifacts.
+            (Some(TaskView::Full), Some(false), ALL_FIELDS),
+            (Some(TaskView::Full), None, ALL_FIELDS),
+            (Some(TaskView::Summary), Some(true), SUMMARY_FIELDS),
+        ] {
+            let page = handler
+                .list_tasks(&v1_1, list(view, include_artifacts))
+                .await;
+            let tasks = page.unwrap().tasks;
+            assert_eq!(tasks.len(), 1);
+            let case = format!("{view:?} {include_artifacts:?}");
+            assert_eq!(fields(&tasks[0]), expected, "{case}");
+        }
+
+        let mut capped = list(Some(TaskView::Full), None);
+        capped.history_length = Some(0);
+        let page = handler.list_tasks(&v1_1, capped).await.unwrap();
+        assert_eq!(page.tasks[0].history, Some(Vec::new()));
+
+        // A 1.0 caller has no views: includeArtifacts decides.
+        let page = handler.list_tasks(&v1_0, list(Some(TaskView::Full), Some(false)));
+        assert_eq!(fields(&page.await.unwrap().tasks[0]), (false, true, false));
+    }
+
+    /// ACTS CORE-LIST-004 and CORE-LIST-005: A is created first and
+    /// updated last.
+    #[tokio::test]
+    async fn test_list_tasks_order_follows_the_caller_version() {
+        let ticks = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+        let handler = make_input_required_handler().with_clock(Arc::new(move || {
+            chrono::DateTime::from_timestamp(ticks.fetch_add(1, Ordering::SeqCst), 0).unwrap()
+        }));
+        let a = task_awaiting_input(&handler).await.id;
+        let b = task_awaiting_input(&handler).await.id;
+        let (v1_0, v1_1) = (context(A2AVersion::V1_0), context(A2AVersion::V1_1));
+        let answer = handler.send_message(&v1_0, follow_up(&a)).await;
+        assert_eq!(
+            sent_task(answer.unwrap()).status.state,
+            TaskState::Completed
+        );
+
+        let ids =
+            |page: ListTasksResponse| page.tasks.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        let by_update = handler.list_tasks(&v1_0, ListTasksRequest::default());
+        assert_eq!(ids(by_update.await.unwrap()), [a.clone(), b.clone()]);
+        let by_creation = handler.list_tasks(&v1_1, ListTasksRequest::default());
+        assert_eq!(ids(by_creation.await.unwrap()), [b.clone(), a.clone()]);
+
+        // Each version pages its own order, and takes no token of the other.
+        for (ctx, other, order) in [(&v1_0, &v1_1, [&a, &b]), (&v1_1, &v1_0, [&b, &a])] {
+            let one = ListTasksRequest::default().with_page_size(1);
+            let first = handler.list_tasks(ctx, one.clone()).await.unwrap();
+            let next = one.with_page_token(first.next_page_token.clone());
+            assert_eq!(ids(first), [order[0].clone()]);
+            let second = handler.list_tasks(ctx, next.clone()).await.unwrap();
+            assert!(second.next_page_token.is_empty());
+            assert_eq!(ids(second), [order[1].clone()]);
+            let error = handler.list_tasks(other, next).await.unwrap_err();
+            assert_eq!(error.code, error_code::INVALID_PARAMS);
         }
     }
 
@@ -4905,8 +5131,12 @@ mod tests {
             self.inner.begin_cancel(task_id).await
         }
 
-        async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
-            self.inner.list(req).await
+        async fn list(
+            &self,
+            req: &ListTasksRequest,
+            order: compat::TaskOrder,
+        ) -> Result<ListTasksResponse, A2AError> {
+            self.inner.list(req, order).await
         }
     }
 
@@ -4920,7 +5150,9 @@ mod tests {
         };
         store.create(&task_with_history("a", "c", 0)).await.unwrap();
         store.create(&task_with_history("b", "c", 0)).await.unwrap();
-        let listed = store.list(&ListTasksRequest::default()).await.unwrap();
+        let all = ListTasksRequest::default();
+        let listed = store.list(&all, compat::TaskOrder::CreatedAtDesc).await;
+        let listed = listed.unwrap();
         let mut ids: Vec<&str> = listed.tasks.iter().map(|t| t.id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["a", "b"]);
@@ -6839,8 +7071,12 @@ mod tests {
             self.0.get(id).await
         }
 
-        async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
-            self.0.list(req).await
+        async fn list(
+            &self,
+            req: &ListTasksRequest,
+            order: compat::TaskOrder,
+        ) -> Result<ListTasksResponse, A2AError> {
+            self.0.list(req, order).await
         }
 
         async fn begin_cancel(&self, id: &str) -> Result<Task, A2AError> {
@@ -7894,8 +8130,12 @@ mod tests {
             read
         }
 
-        async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
-            self.inner.list(req).await
+        async fn list(
+            &self,
+            req: &ListTasksRequest,
+            order: compat::TaskOrder,
+        ) -> Result<ListTasksResponse, A2AError> {
+            self.inner.list(req, order).await
         }
 
         async fn begin_cancel(&self, id: &str) -> Result<Task, A2AError> {

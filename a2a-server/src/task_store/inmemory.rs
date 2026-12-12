@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 use super::apply_history_length;
 use super::cursor::ListKey;
 use super::store::{StoredTask, TaskStore, TaskVersion, conflict};
+use crate::compat::TaskOrder;
 use crate::pagination::resolve_page_size;
 
 struct StoredEntry {
@@ -150,7 +151,11 @@ impl TaskStore for InMemoryTaskStore {
             .map(|e| StoredTask::new(e.task.clone(), e.version)))
     }
 
-    async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
+    async fn list(
+        &self,
+        req: &ListTasksRequest,
+        order: TaskOrder,
+    ) -> Result<ListTasksResponse, A2AError> {
         let store = self.tasks.read().await;
         let mut tasks: Vec<(ListKey, &Task)> = store
             .entries
@@ -185,19 +190,19 @@ impl TaskStore for InMemoryTaskStore {
                 }
                 true
             })
-            .map(|entry| (ListKey::of(&entry.task), &entry.task))
+            .map(|entry| (ListKey::of(&entry.task, order), &entry.task))
             .collect();
 
-        // Newest status timestamp first, then by id; a token resumes after
-        // the key it names, so tasks added between pages cannot shift a page.
-        // A task whose status timestamp changes moves to its new place.
+        // Newest first in `order`, then by id; a token resumes after the key
+        // it names, so tasks added between pages cannot shift a page. By
+        // status timestamp, a task whose status changes moves to its new place.
         tasks.sort_by(|a, b| a.0.cmp(&b.0));
 
         // Defence in depth: DefaultRequestHandler clamps before calling a
         // store, but a store reached by another route must still bound its
         // own page.
         let page_size = resolve_page_size(req.page_size);
-        let start = match ListKey::from_token(req.page_token.as_deref())? {
+        let start = match ListKey::from_token(req.page_token.as_deref(), order)? {
             Some(after) => tasks.partition_point(|(key, _)| *key <= after),
             None => 0,
         };
@@ -207,7 +212,7 @@ impl TaskStore for InMemoryTaskStore {
         let page = &tasks[start..end];
 
         let next_page_token = if end < total_size {
-            page.last().map(|(key, _)| key.to_token())
+            page.last().map(|(key, _)| key.to_token(order))
         } else {
             None
         };
@@ -233,6 +238,9 @@ impl TaskStore for InMemoryTaskStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BY_STATUS: TaskOrder = TaskOrder::StatusTimestampDesc;
+    const BY_CREATION: TaskOrder = TaskOrder::CreatedAtDesc;
 
     impl InMemoryTaskStore {
         /// Updates `task` over whatever version is stored.
@@ -453,7 +461,7 @@ mod tests {
             .unwrap();
 
         let req = ListTasksRequest::default().with_context_id("c1");
-        let resp = store.list(&req).await.unwrap();
+        let resp = store.list(&req, BY_STATUS).await.unwrap();
         assert_eq!(resp.tasks.len(), 2);
         assert_eq!(resp.total_size, 2);
     }
@@ -471,7 +479,7 @@ mod tests {
             .unwrap();
 
         let req = ListTasksRequest::default().with_status(TaskState::Working);
-        let resp = store.list(&req).await.unwrap();
+        let resp = store.list(&req, BY_STATUS).await.unwrap();
         assert_eq!(resp.tasks.len(), 1);
         assert_eq!(resp.tasks[0].id, "t2");
     }
@@ -503,7 +511,10 @@ mod tests {
             .unwrap();
 
         let resp = store
-            .list(&ListTasksRequest::default().with_status_timestamp_after(cutoff))
+            .list(
+                &ListTasksRequest::default().with_status_timestamp_after(cutoff),
+                BY_STATUS,
+            )
             .await
             .unwrap();
 
@@ -528,7 +539,7 @@ mod tests {
         }
 
         let req = ListTasksRequest::default().with_page_size(2);
-        let resp = store.list(&req).await.unwrap();
+        let resp = store.list(&req, BY_STATUS).await.unwrap();
         assert_eq!(resp.tasks.len(), 2);
         assert_eq!(resp.total_size, 5);
         assert!(!resp.next_page_token.is_empty());
@@ -540,7 +551,7 @@ mod tests {
             request.page_size = Some(2);
             request
         };
-        let resp2 = store.list(&req2).await.unwrap();
+        let resp2 = store.list(&req2, BY_STATUS).await.unwrap();
         assert_eq!(resp2.tasks.len(), 2);
     }
 
@@ -555,7 +566,7 @@ mod tests {
         }
 
         let req = ListTasksRequest::default().with_page_size(0);
-        let resp = store.list(&req).await.unwrap();
+        let resp = store.list(&req, BY_STATUS).await.unwrap();
         assert_eq!(resp.tasks.len(), 3);
         assert_eq!(resp.page_size, 50);
     }
@@ -572,15 +583,18 @@ mod tests {
         store.create(&task).await.unwrap();
 
         let req = ListTasksRequest::default().with_history_length(1);
-        let resp = store.list(&req).await.unwrap();
+        let resp = store.list(&req, BY_STATUS).await.unwrap();
         assert_eq!(resp.tasks[0].history.as_ref().unwrap().len(), 1);
 
         let empty = store
-            .list(&{
-                let mut request = req;
-                request.history_length = Some(-1);
-                request
-            })
+            .list(
+                &{
+                    let mut request = req;
+                    request.history_length = Some(-1);
+                    request
+                },
+                BY_STATUS,
+            )
             .await
             .unwrap();
         assert!(empty.tasks[0].history.as_ref().unwrap().is_empty());
@@ -606,7 +620,7 @@ mod tests {
             .unwrap();
 
         let req = ListTasksRequest::default().with_history_length(-1);
-        let resp = store.list(&req).await.unwrap();
+        let resp = store.list(&req, BY_STATUS).await.unwrap();
         assert_eq!(resp.tasks.len(), 1);
         assert_eq!(resp.tasks[0].history.as_ref().unwrap().len(), 0);
     }
@@ -622,7 +636,7 @@ mod tests {
         }
 
         let req = ListTasksRequest::default().with_page_size(1000);
-        let resp = store.list(&req).await.unwrap();
+        let resp = store.list(&req, BY_STATUS).await.unwrap();
         assert_eq!(resp.tasks.len(), 100);
         assert_eq!(resp.page_size, 100);
         assert_eq!(resp.total_size, 150);
@@ -637,17 +651,20 @@ mod tests {
             .unwrap();
 
         let req = ListTasksRequest::default().with_page_token("not-a-number");
-        let result = store.list(&req).await;
+        let result = store.list(&req, BY_STATUS).await;
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().code, error_code::INVALID_PARAMS);
 
         // An offset token from before keyset paging is not a cursor.
         let result = store
-            .list(&{
-                let mut request = req;
-                request.page_token = Some("1".into());
-                request
-            })
+            .list(
+                &{
+                    let mut request = req;
+                    request.page_token = Some("1".into());
+                    request
+                },
+                BY_STATUS,
+            )
             .await;
         assert_eq!(result.unwrap_err().code, error_code::INVALID_PARAMS);
     }
@@ -661,9 +678,12 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let first = store.list(&list_request(Some(2), None)).await.unwrap();
+        let first = store
+            .list(&list_request(Some(2), None), BY_STATUS)
+            .await
+            .unwrap();
         let empty = store
-            .list(&list_request(Some(2), Some(String::new())))
+            .list(&list_request(Some(2), Some(String::new())), BY_STATUS)
             .await
             .unwrap();
 
@@ -683,9 +703,11 @@ mod tests {
         }
 
         // Past every task: no timestamp sorts last, and "zz" after "t2".
-        let req = ListTasksRequest::default()
-            .with_page_token(ListKey::of(&make_task("zz", "c1", TaskState::Submitted)).to_token());
-        let resp = store.list(&req).await.unwrap();
+        let req = ListTasksRequest::default().with_page_token(
+            ListKey::of(&make_task("zz", "c1", TaskState::Submitted), BY_STATUS)
+                .to_token(BY_STATUS),
+        );
+        let resp = store.list(&req, BY_STATUS).await.unwrap();
 
         assert!(resp.tasks.is_empty());
         assert!(
@@ -719,7 +741,10 @@ mod tests {
             store.create(&stamped(id, seconds)).await.unwrap();
         }
 
-        let resp = store.list(&list_request(None, None)).await.unwrap();
+        let resp = store
+            .list(&list_request(None, None), BY_STATUS)
+            .await
+            .unwrap();
 
         assert_eq!(ids(&resp), ["b", "c", "a"]);
     }
@@ -735,7 +760,10 @@ mod tests {
             store.create(&stamped(id, 5)).await.unwrap();
         }
 
-        let resp = store.list(&list_request(None, None)).await.unwrap();
+        let resp = store
+            .list(&list_request(None, None), BY_STATUS)
+            .await
+            .unwrap();
 
         assert_eq!(ids(&resp), ["b", "c", "a-unstamped"]);
     }
@@ -746,7 +774,10 @@ mod tests {
         for (id, seconds) in [("t-b", 4), ("t-c", 3), ("t-d", 2), ("t-e", 1)] {
             store.create(&stamped(id, seconds)).await.unwrap();
         }
-        let first = store.list(&list_request(Some(2), None)).await.unwrap();
+        let first = store
+            .list(&list_request(Some(2), None), BY_STATUS)
+            .await
+            .unwrap();
         assert_eq!(ids(&first), ["t-b", "t-c"]);
 
         // Between pages: a newer task arrives, one sorting first by id, and
@@ -755,7 +786,10 @@ mod tests {
         store.overwrite(stamped("t-b", 11)).await.unwrap();
 
         let second = store
-            .list(&list_request(Some(2), Some(first.next_page_token)))
+            .list(
+                &list_request(Some(2), Some(first.next_page_token)),
+                BY_STATUS,
+            )
             .await
             .unwrap();
         assert_eq!(ids(&second), ["t-d", "t-e"]);
@@ -770,14 +804,83 @@ mod tests {
             store.create(&stamped(id, seconds)).await.unwrap();
         }
 
-        let first = store.list(&list_request(Some(2), None)).await.unwrap();
+        let first = store
+            .list(&list_request(Some(2), None), BY_STATUS)
+            .await
+            .unwrap();
         let empty = store
-            .list(&list_request(Some(2), Some(String::new())))
+            .list(&list_request(Some(2), Some(String::new())), BY_STATUS)
             .await
             .unwrap();
 
         assert_eq!(ids(&empty), ["c", "b"]);
         assert_eq!(ids(&empty), ids(&first));
         assert_eq!(empty.next_page_token, first.next_page_token);
+    }
+
+    /// Created `created` seconds in, its status last changed `status` in.
+    fn created(id: &str, created: i64, status: i64) -> Task {
+        let mut task = stamped(id, status);
+        task.created_at = chrono::DateTime::from_timestamp(1_700_000_000 + created, 0);
+        task
+    }
+
+    #[tokio::test]
+    async fn test_list_by_creation_is_newest_created_first_whatever_the_status() {
+        let store = InMemoryTaskStore::new();
+        for (id, created_at, status) in [("a", 1, 9), ("b", 2, 1), ("c", 3, 5)] {
+            store
+                .create(&created(id, created_at, status))
+                .await
+                .unwrap();
+        }
+        // Saved without `created_at`, as by an older server: last.
+        store.create(&stamped("0-old", 10)).await.unwrap();
+
+        let all = list_request(None, None);
+        let by_creation = store.list(&all, BY_CREATION).await.unwrap();
+        assert_eq!(ids(&by_creation), ["c", "b", "a", "0-old"]);
+        let by_status = store.list(&all, BY_STATUS).await.unwrap();
+        assert_eq!(ids(&by_status), ["0-old", "a", "c", "b"]);
+    }
+
+    #[tokio::test]
+    async fn test_list_by_creation_pages_stay_stable_while_tasks_change() {
+        let store = InMemoryTaskStore::new();
+        for (id, seconds) in [("t-b", 4), ("t-c", 3), ("t-d", 2), ("t-e", 1)] {
+            store.create(&created(id, seconds, seconds)).await.unwrap();
+        }
+        let first = store
+            .list(&list_request(Some(2), None), BY_CREATION)
+            .await
+            .unwrap();
+        assert_eq!(ids(&first), ["t-b", "t-c"]);
+
+        // Between pages: a newer task arrives, and a task of the next page is
+        // updated, which moves it in the status order but not in this one.
+        store.create(&created("a-new", 10, 10)).await.unwrap();
+        store.overwrite(created("t-e", 1, 11)).await.unwrap();
+
+        let next = list_request(Some(2), Some(first.next_page_token));
+        let second = store.list(&next, BY_CREATION).await.unwrap();
+        assert_eq!(ids(&second), ["t-d", "t-e"]);
+        assert!(second.next_page_token.is_empty());
+        assert_eq!(second.total_size, 5);
+    }
+
+    #[tokio::test]
+    async fn test_a_page_token_resumes_only_the_order_that_issued_it() {
+        let store = InMemoryTaskStore::new();
+        for (id, seconds) in [("a", 1), ("b", 2), ("c", 3)] {
+            store.create(&created(id, seconds, seconds)).await.unwrap();
+        }
+        for (issued, other) in [(BY_STATUS, BY_CREATION), (BY_CREATION, BY_STATUS)] {
+            let first = store.list(&list_request(Some(1), None), issued).await;
+            let next = list_request(Some(1), Some(first.unwrap().next_page_token));
+            let second = store.list(&next, issued).await.unwrap();
+            assert_eq!(ids(&second), ["b"], "{issued:?}");
+            let error = store.list(&next, other).await.unwrap_err();
+            assert_eq!(error.code, error_code::INVALID_PARAMS, "{issued:?}");
+        }
     }
 }

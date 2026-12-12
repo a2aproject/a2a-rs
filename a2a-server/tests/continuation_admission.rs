@@ -16,7 +16,7 @@ use a2a::{
     Part, Role, SendMessageConfiguration, SendMessageRequest, SendMessageResponse, StreamResponse,
     SubscribeToTaskRequest, Task, TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
-use a2a_server::task_store::{StoredTask, TaskVersion};
+use a2a_server::task_store::{StoredTask, TaskOrder, TaskVersion};
 use a2a_server::{
     AgentExecutor, CallContext, DefaultRequestHandler, ExecutorContext, InMemoryTaskStore,
     RequestHandler, TaskStore,
@@ -118,8 +118,12 @@ impl TaskStore for SlowReadStore {
         }
         read
     }
-    async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
-        self.inner.list(req).await
+    async fn list(
+        &self,
+        req: &ListTasksRequest,
+        order: TaskOrder,
+    ) -> Result<ListTasksResponse, A2AError> {
+        self.inner.list(req, order).await
     }
     async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
         self.inner.begin_cancel(task_id).await
@@ -237,8 +241,12 @@ impl TaskStore for CountingStore {
         self.gets.fetch_add(1, Ordering::SeqCst);
         self.inner.get(task_id).await
     }
-    async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
-        self.inner.list(req).await
+    async fn list(
+        &self,
+        req: &ListTasksRequest,
+        order: TaskOrder,
+    ) -> Result<ListTasksResponse, A2AError> {
+        self.inner.list(req, order).await
     }
     async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
         self.inner.begin_cancel(task_id).await
@@ -757,8 +765,12 @@ impl TaskStore for SlowQuestionStore {
     async fn get(&self, task_id: &str) -> Result<Option<StoredTask>, A2AError> {
         self.inner.get(task_id).await
     }
-    async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
-        self.inner.list(req).await
+    async fn list(
+        &self,
+        req: &ListTasksRequest,
+        order: TaskOrder,
+    ) -> Result<ListTasksResponse, A2AError> {
+        self.inner.list(req, order).await
     }
     async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
         self.inner.begin_cancel(task_id).await

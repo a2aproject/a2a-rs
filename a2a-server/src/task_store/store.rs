@@ -4,6 +4,8 @@
 use a2a::*;
 use async_trait::async_trait;
 
+use crate::compat::TaskOrder;
+
 /// A store's version of a task, for compare-and-swap.
 ///
 /// Opaque to the handler, which only hands back the version it was given. It
@@ -82,10 +84,13 @@ pub trait TaskStore: Send + Sync + 'static {
     /// Gets a task and its version.
     async fn get(&self, task_id: &str) -> Result<Option<StoredTask>, A2AError>;
 
-    /// List tasks matching the request criteria.
+    /// List tasks matching the request criteria, in `order`.
     ///
-    /// Tasks are sorted by status timestamp, newest first (A2A 1.0.1
-    /// §3.1.4), and paged with a cursor rather than an offset.
+    /// Both orders are newest first and page with a cursor rather than an
+    /// offset. `StatusTimestampDesc`, for a 1.0 caller, sorts by status
+    /// timestamp (A2A 1.0.1 §3.1.4); `CreatedAtDesc`, for a 1.1 caller, by
+    /// `created_at` (A2A 1.1 §3.1.4). A page token resumes only the order
+    /// that issued it.
     ///
     /// An implementation must honour `req.page_size` and set
     /// `next_page_token` when more tasks remain. `DefaultRequestHandler`
@@ -95,7 +100,11 @@ pub trait TaskStore: Send + Sync + 'static {
     /// so a store that ignores `page_size` will have its extra tasks
     /// dropped, and the caller loses them, because the handler cannot
     /// synthesise a continuation token for a paging scheme it does not own.
-    async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError>;
+    async fn list(
+        &self,
+        req: &ListTasksRequest,
+        order: TaskOrder,
+    ) -> Result<ListTasksResponse, A2AError>;
 
     /// Atomically check that a task is not in a terminal state and transition
     /// it to `CANCELED`, returning the updated task. Its version changes, so
