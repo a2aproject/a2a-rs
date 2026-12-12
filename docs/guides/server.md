@@ -133,6 +133,9 @@ The trait changed so that a store without compare-and-swap no longer compiles:
   with `get()`.
 - `begin_cancel` keeps its signature, and must now move the version.
 
+`list` also takes a `TaskOrder`, the order to list in; see
+[Task listing and pagination](#task-listing-and-pagination).
+
 [`InMemoryTaskStore`](https://docs.rs/a2a-server-lf/latest/a2a_server/task_store/struct.InMemoryTaskStore.html)
 is the one to start with: it is correct, and it loses every task when the process
 ends. Reach for a custom store when tasks must outlive a restart, or when more
@@ -153,6 +156,13 @@ A store that ignores `req.page_size` does not merely return a large page: it
 and truncates whatever comes back to that bound, because it cannot synthesise a
 continuation token for a paging scheme it does not own. Honor `page_size`, and
 set `next_page_token` whenever more tasks remain.
+
+The handler also names the order, newest first either way:
+`StatusTimestampDesc` for a 1.0 caller, as A2A 1.0.1 requires, and
+`CreatedAtDesc` for a 1.1 caller, as A2A 1.1 recommends. `created_at` never
+changes, so a task keeps its place while a client pages; a task saved without
+one sorts last. Page with a cursor on the sort key and the task id, not an
+offset, and refuse a token issued for the other order with `INVALID_PARAMS`.
 
 ## API reference
 

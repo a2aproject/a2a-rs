@@ -12,7 +12,7 @@ use a2a::{
     SendMessageConfiguration, SendMessageRequest, SendMessageResponse, StreamResponse, Task,
     TaskState, TaskStatus, TaskStatusUpdateEvent, error_code,
 };
-use a2a_server::task_store::{StoredTask, TaskVersion};
+use a2a_server::task_store::{StoredTask, TaskOrder, TaskVersion};
 use a2a_server::{
     AgentExecutor, CallContext, DefaultRequestHandler, ExecutorContext, InMemoryTaskStore,
     RequestHandler, TaskStore,
@@ -196,8 +196,12 @@ impl TaskStore for SharedStore {
     async fn get(&self, task_id: &str) -> Result<Option<StoredTask>, A2AError> {
         self.inner.get(task_id).await
     }
-    async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
-        self.inner.list(req).await
+    async fn list(
+        &self,
+        req: &ListTasksRequest,
+        order: TaskOrder,
+    ) -> Result<ListTasksResponse, A2AError> {
+        self.inner.list(req, order).await
     }
     async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
         self.inner.begin_cancel(task_id).await

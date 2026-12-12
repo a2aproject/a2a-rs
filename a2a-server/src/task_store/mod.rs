@@ -6,6 +6,7 @@ mod cursor;
 mod inmemory;
 mod store;
 
+pub use crate::compat::TaskOrder;
 pub use inmemory::InMemoryTaskStore;
 pub use store::{StoredTask, TaskStore, TaskVersion, conflict, is_conflict};
 

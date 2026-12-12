@@ -197,7 +197,8 @@ pub(crate) mod test_util {
         }
 
         /// The generation and view of `method`'s last call: the current
-        /// generation of `get_task`, the last seen one of `subscribe_to_task`.
+        /// generation of `get_task`, the last seen one of `subscribe_to_task`,
+        /// the `ifGenerationMatch` and `taskView` of a send.
         pub fn take_generation_and_view(&self, method: &str) -> Option<GenerationAndView> {
             self.generations.lock().unwrap().remove(method)
         }
@@ -210,6 +211,13 @@ pub(crate) mod test_util {
         ) {
             let mut generations = self.generations.lock().unwrap();
             generations.insert(method, (generation, view));
+        }
+
+        fn record_send(&self, method: &'static str, req: &SendMessageRequest) {
+            let configuration = req.configuration.as_ref();
+            let generation = configuration.and_then(|c| c.if_generation_match);
+            let view = configuration.and_then(|c| c.task_view);
+            self.record_generation(method, generation, view);
         }
 
         /// The operation name and version the transport put on `method`'s
@@ -231,6 +239,7 @@ pub(crate) mod test_util {
             req: SendMessageRequest,
         ) -> Result<SendMessageResponse, A2AError> {
             self.record("send_message", ctx, req.tenant.as_deref());
+            self.record_send("send_message", &req);
             Err(A2AError::internal("stub"))
         }
 
@@ -240,6 +249,7 @@ pub(crate) mod test_util {
             req: SendMessageRequest,
         ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
             self.record("send_streaming_message", ctx, req.tenant.as_deref());
+            self.record_send("send_streaming_message", &req);
             Ok(Box::pin(futures::stream::empty()))
         }
 
