@@ -109,6 +109,9 @@ pub trait TaskStore: Send + Sync + 'static {
     /// close, and an implementor who did not notice would inherit it silently.
     /// Serialise the check and the transition -- see `InMemoryTaskStore`, which
     /// holds its write lock across both.
+    ///
+    /// `DefaultRequestHandler` no longer calls it: it cancels with `update`,
+    /// like every other write, so the change is stamped with a generation.
     async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError>;
 }
 // --8<-- [end:task-store]

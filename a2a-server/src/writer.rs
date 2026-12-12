@@ -1,0 +1,941 @@
+// Copyright AGNTCY Contributors (https://github.com/agntcy)
+// Copyright A2A Contributors (https://github.com/a2aproject)
+// SPDX-License-Identifier: Apache-2.0
+//! The one path every change to a task takes.
+//!
+//! [`apply`] is pure. It is the only code that sets a task's `generation`,
+//! `timeline`, `created_at`, `updated_at` and `status.timestamp`, and an
+//! artifact's `role`, `start_generation`, `end_generation` and `updated_at`.
+//! It returns the event that reports the change, stamped with the task's
+//! generation after it (spec §3.2.7, §3.2.8).
+//!
+//! [`TaskWriter`] reads the task, applies changes to it and saves it with the
+//! store's compare-and-swap, one write per task at a time.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use a2a::*;
+use chrono::{DateTime, Utc};
+use tokio::sync::OwnedMutexGuard;
+
+use crate::TaskStore;
+use crate::task_store::{StoredTask, TaskVersion, conflict, is_conflict};
+
+/// Where the writer reads the time.
+pub(crate) type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+/// The system clock.
+pub(crate) fn system_clock() -> Clock {
+    Arc::new(Utc::now)
+}
+
+/// One change to a task.
+#[derive(Debug, Clone)]
+pub(crate) enum Mutation {
+    /// The executor's task. Its status, artifacts, history and metadata
+    /// replace the task's, as a 1.0 server stores them; the counters stay
+    /// the server's.
+    Snapshot(Task),
+    /// An agent status.
+    Status(TaskStatusUpdateEvent),
+    /// A new, replaced or appended agent artifact.
+    Artifact(TaskArtifactUpdateEvent),
+    /// A client message that continues the task.
+    ClientMessage(Message),
+    /// CANCELED, keeping the current status message.
+    Cancel,
+}
+
+impl Mutation {
+    /// The change an executor event makes, or `None` for one that leaves
+    /// the task as it is, such as a `Message`.
+    pub(crate) fn from_event(event: &StreamResponse) -> Option<Self> {
+        match event {
+            StreamResponse::Task(task) => Some(Mutation::Snapshot(task.clone())),
+            StreamResponse::StatusUpdate(update) => Some(Mutation::Status(update.clone())),
+            StreamResponse::ArtifactUpdate(update) => Some(Mutation::Artifact(update.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether this sets `state`, the state of a terminal task, again.
+    fn repeats(&self, state: &TaskState) -> bool {
+        match self {
+            Mutation::Snapshot(task) => task.status.state == *state,
+            Mutation::Status(update) => update.status.state == *state,
+            Mutation::Cancel => *state == TaskState::Canceled,
+            Mutation::Artifact(_) | Mutation::ClientMessage(_) => false,
+        }
+    }
+}
+
+/// Stamps a task that is not saved yet as created at `now`: generation 1
+/// (GEN-1), with its history, the client's first message, as its first
+/// timeline entry.
+pub(crate) fn create(task: &mut Task, now: DateTime<Utc>) {
+    task.generation = Some(1);
+    task.created_at = Some(now);
+    task.updated_at = Some(now);
+    let entries = task.history.iter().flatten().map(|message| {
+        TimelineEntry::message(message.clone())
+            .with_generation(1)
+            .with_timestamp(now)
+    });
+    task.timeline = Some(entries.collect());
+}
+
+/// Applies `mutation` to `task` at `now` and returns the event that reports
+/// it. Every mutation advances the generation by one and its event carries
+/// the generation after it (GEN-2, GEN-3), so no two events share one
+/// (GEN-4).
+pub(crate) fn apply(
+    task: &mut Task,
+    mutation: Mutation,
+    now: DateTime<Utc>,
+) -> Result<StreamResponse, A2AError> {
+    match mutation {
+        Mutation::Snapshot(snapshot) => apply_snapshot(task, snapshot, now),
+        Mutation::Status(update) => Ok(apply_status(task, update, now)),
+        Mutation::Artifact(update) => apply_artifact(task, update, now),
+        Mutation::ClientMessage(message) => Ok(apply_message(task, message, now)),
+        Mutation::Cancel => {
+            let mut status = TaskStatus::new(TaskState::Canceled);
+            status.message = task.status.message.clone();
+            let update =
+                TaskStatusUpdateEvent::new(task.id.clone(), task.context_id.clone(), status);
+            Ok(apply_status(task, update, now))
+        }
+    }
+}
+
+/// Moves the task to its next generation at `now`.
+fn advance(task: &mut Task, now: DateTime<Utc>) -> i64 {
+    let generation = task.generation.unwrap_or(0) + 1;
+    task.generation = Some(generation);
+    // TL-5: never earlier than the last change, whatever the clock says.
+    task.updated_at = Some(task.updated_at.map_or(now, |last| last.max(now)));
+    generation
+}
+
+/// Makes `status` the task's status and its next timeline entry, and returns
+/// the entry's generation and time. A time the agent gave is kept (TL-6).
+fn record_status(
+    task: &mut Task,
+    mut status: TaskStatus,
+    now: DateTime<Utc>,
+) -> (i64, DateTime<Utc>) {
+    let at = *status.timestamp.get_or_insert(now);
+    let generation = advance(task, now);
+    let entry = TimelineEntry::status(status.clone())
+        .with_generation(generation)
+        .with_timestamp(at);
+    task.timeline.get_or_insert_with(Vec::new).push(entry);
+    task.status = status;
+    (generation, at)
+}
+
+fn apply_status(
+    task: &mut Task,
+    mut update: TaskStatusUpdateEvent,
+    now: DateTime<Utc>,
+) -> StreamResponse {
+    let (generation, at) = record_status(task, update.status.clone(), now);
+    update.status = task.status.clone();
+    StreamResponse::StatusUpdate(update.with_generation(generation).with_timestamp(at))
+}
+
+/// Sets an agent artifact's stamps: who created it, the generations it spans
+/// and when it last changed (TL-3, TL-8).
+fn stamp(artifact: &mut Artifact, role: Option<Role>, start: i64, end: i64, now: DateTime<Utc>) {
+    artifact.role = role.or(Some(Role::Agent));
+    artifact.start_generation = Some(start);
+    artifact.end_generation = Some(end);
+    artifact.updated_at = Some(now);
+}
+
+/// Each update moves the artifact's `end_generation` to its own; the update
+/// with `last_chunk` is the last, so its generation is the final one.
+fn apply_artifact(
+    task: &mut Task,
+    mut update: TaskArtifactUpdateEvent,
+    now: DateTime<Utc>,
+) -> Result<StreamResponse, A2AError> {
+    let id = &update.artifact.artifact_id;
+    let index = task
+        .artifacts
+        .iter()
+        .flatten()
+        .position(|artifact| artifact.artifact_id == *id);
+    let append = update.append.unwrap_or(false);
+    if append && index.is_none() {
+        return Err(A2AError::invalid_agent_response());
+    }
+    let generation = advance(task, now);
+    let artifacts = task.artifacts.get_or_insert_with(Vec::new);
+    let (role, start) = match index.map(|index| &artifacts[index]) {
+        Some(before) => (
+            before.role.clone(),
+            before.start_generation.unwrap_or(generation),
+        ),
+        None => (None, generation),
+    };
+    stamp(&mut update.artifact, role, start, generation, now);
+    match index {
+        Some(index) if append => {
+            let artifact = &mut artifacts[index];
+            artifact.parts.extend(update.artifact.parts.iter().cloned());
+            if let Some(metadata) = &update.artifact.metadata {
+                artifact
+                    .metadata
+                    .get_or_insert_with(Default::default)
+                    .extend(metadata.clone());
+            }
+            let role = artifact.role.clone();
+            stamp(artifact, role, start, generation, now);
+        }
+        Some(index) => artifacts[index] = update.artifact.clone(),
+        None => artifacts.push(update.artifact.clone()),
+    }
+    Ok(StreamResponse::ArtifactUpdate(
+        update.with_generation(generation),
+    ))
+}
+
+/// Whether two artifacts are the same but for their stamps.
+fn same_content(a: &Artifact, b: &Artifact) -> bool {
+    let unstamped = |artifact: &Artifact| {
+        let mut artifact = artifact.clone();
+        artifact.role = None;
+        artifact.start_generation = None;
+        artifact.end_generation = None;
+        artifact.updated_at = None;
+        artifact
+    };
+    unstamped(a) == unstamped(b)
+}
+
+/// A snapshot is one status mutation. Its artifacts take that generation
+/// where they are new or changed, and keep their stamps where unchanged.
+fn apply_snapshot(
+    task: &mut Task,
+    snapshot: Task,
+    now: DateTime<Utc>,
+) -> Result<StreamResponse, A2AError> {
+    if snapshot.id != task.id || snapshot.context_id != task.context_id {
+        return Err(A2AError::invalid_agent_response());
+    }
+    let before = task.artifacts.take().unwrap_or_default();
+    let (generation, _) = record_status(task, snapshot.status, now);
+    task.artifacts = snapshot.artifacts.map(|artifacts| {
+        let stamped = artifacts.into_iter().map(|mut artifact| {
+            let kept = before
+                .iter()
+                .find(|kept| kept.artifact_id == artifact.artifact_id);
+            match kept {
+                Some(kept) if same_content(kept, &artifact) && kept.end_generation.is_some() => {
+                    kept.clone()
+                }
+                Some(kept) => {
+                    let start = kept.start_generation.unwrap_or(generation);
+                    stamp(&mut artifact, kept.role.clone(), start, generation, now);
+                    artifact
+                }
+                None => {
+                    stamp(&mut artifact, None, generation, generation, now);
+                    artifact
+                }
+            }
+        });
+        stamped.collect()
+    });
+    task.history = snapshot.history;
+    task.metadata = snapshot.metadata;
+    Ok(StreamResponse::Task(task.clone()))
+}
+
+fn apply_message(task: &mut Task, message: Message, now: DateTime<Utc>) -> StreamResponse {
+    // A 1.0 history: the agent's question lives only in `status.message`,
+    // which the next status replaces, so it goes in before the answer.
+    let asked = task.status.message.clone();
+    let history = task.history.get_or_insert_with(Vec::new);
+    if let Some(asked) = asked.filter(|asked| {
+        history
+            .iter()
+            .all(|seen| seen.message_id != asked.message_id)
+    }) {
+        history.push(asked);
+    }
+    history.push(message.clone());
+    let generation = advance(task, now);
+    let entry = TimelineEntry::message(message.clone())
+        .with_generation(generation)
+        .with_timestamp(now);
+    task.timeline.get_or_insert_with(Vec::new).push(entry);
+    let event = TaskMessageUpdateEvent::new(task.id.clone(), task.context_id.clone(), message);
+    StreamResponse::MessageUpdate(event.with_generation(generation).with_timestamp(now))
+}
+
+/// One async lock per task. An entry is dropped with its last holder or
+/// waiter.
+#[derive(Default)]
+pub(crate) struct TaskLocks {
+    locks: Mutex<HashMap<TaskId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Holds a task's lock in a [`TaskLocks`].
+pub(crate) struct TaskLock {
+    locks: Arc<TaskLocks>,
+    task_id: TaskId,
+    /// `None` while the lock is awaited.
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl TaskLocks {
+    /// Waits for the task's lock, in arrival order.
+    pub(crate) async fn lock(self: &Arc<Self>, task_id: &str) -> TaskLock {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(locks.entry(task_id.to_owned()).or_default())
+        };
+        // Built before the wait, so a waiter dropped at any point, even with
+        // the lock just handed to it, still clears its entry.
+        let mut held = TaskLock {
+            locks: Arc::clone(self),
+            task_id: task_id.to_owned(),
+            guard: None,
+        };
+        held.guard = Some(lock.lock_owned().await);
+        held
+    }
+
+    /// Whether no task's lock is held or awaited.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+}
+
+impl Drop for TaskLock {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut locks = self
+            .locks
+            .locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // This holder's reference is gone, and new ones are only taken under
+        // the map's lock: the map alone means nobody holds or waits.
+        if locks
+            .get(&self.task_id)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            locks.remove(&self.task_id);
+        }
+    }
+}
+
+/// What a write needs to find before it goes ahead.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Precondition {
+    /// A terminal task's own state may be set again: the store's guard
+    /// decides the rest. For a cancel's own events.
+    Any,
+    /// The task is not terminal, unless the write repeats its terminal
+    /// status. For a turn's events.
+    Open,
+    /// The task is not terminal: `TASK_NOT_CANCELABLE` otherwise.
+    Cancelable,
+    /// The task is still at this version: the caller decided on that read.
+    Version(TaskVersion),
+}
+
+impl Precondition {
+    fn check(self, stored: &StoredTask, mutations: &[Mutation]) -> Result<(), A2AError> {
+        let task = &stored.task;
+        let state = &task.status.state;
+        match self {
+            Precondition::Any => Ok(()),
+            Precondition::Open
+                if state.is_terminal() && !mutations.iter().all(|m| m.repeats(state)) =>
+            {
+                Err(A2AError::invalid_request(format!(
+                    "task {} is in terminal state {state:?}",
+                    task.id
+                )))
+            }
+            Precondition::Cancelable if state.is_terminal() => {
+                Err(A2AError::task_not_cancelable(&task.id))
+            }
+            Precondition::Version(version) if stored.version != version => Err(conflict(&task.id)),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A saved write: the task as saved, and one event per mutation, in order.
+#[derive(Debug)]
+pub(crate) struct Committed {
+    pub(crate) stored: StoredTask,
+    pub(crate) events: Vec<StreamResponse>,
+}
+
+impl Committed {
+    /// The event of a write with a single mutation.
+    pub(crate) fn event(&self) -> &StreamResponse {
+        &self.events[0]
+    }
+}
+
+/// Makes every write to a task: one at a time per task, in arrival order,
+/// each over the task as stored just before it.
+pub(crate) struct TaskWriter {
+    locks: Arc<TaskLocks>,
+    clock: Clock,
+}
+
+impl TaskWriter {
+    pub(crate) fn new(clock: Clock) -> Self {
+        TaskWriter {
+            locks: Arc::default(),
+            clock,
+        }
+    }
+
+    /// Saves `task`, new, with its first mutation applied. A first snapshot
+    /// names the task, as a 1.0 server lets the executor do.
+    pub(crate) async fn create(
+        &self,
+        store: &dyn TaskStore,
+        mut task: Task,
+        first: Mutation,
+    ) -> Result<Committed, A2AError> {
+        if let Mutation::Snapshot(snapshot) = &first {
+            task.id = snapshot.id.clone();
+            task.context_id = snapshot.context_id.clone();
+        }
+        let _lock = self.locks.lock(&task.id).await;
+        let now = (self.clock)();
+        create(&mut task, now);
+        let event = apply(&mut task, first, now)?;
+        let version = store.create(&task).await?;
+        Ok(Committed {
+            stored: StoredTask::new(task, version),
+            events: vec![event],
+        })
+    }
+
+    /// Applies `mutations` in order and saves the result, if the task meets
+    /// `precondition`. They apply over `known`, the task as the caller last
+    /// read or wrote it, or over a fresh read when there is none. A conflict,
+    /// another writer's change since, reads the task again and retries once.
+    pub(crate) async fn commit(
+        &self,
+        store: &dyn TaskStore,
+        task_id: &str,
+        known: Option<StoredTask>,
+        precondition: Precondition,
+        mutations: Vec<Mutation>,
+    ) -> Result<Committed, A2AError> {
+        let _lock = self.locks.lock(task_id).await;
+        let mut known = known;
+        let mut retried = false;
+        loop {
+            let stored = match known.take() {
+                Some(stored) => stored,
+                None => store
+                    .get(task_id)
+                    .await?
+                    .ok_or_else(|| A2AError::task_not_found(task_id))?,
+            };
+            precondition.check(&stored, &mutations)?;
+            let mut task = stored.task;
+            let now = (self.clock)();
+            let events = mutations
+                .iter()
+                .map(|mutation| apply(&mut task, mutation.clone(), now))
+                .collect::<Result<Vec<_>, _>>()?;
+            match store.update(&task, stored.version).await {
+                Ok(version) => {
+                    return Ok(Committed {
+                        stored: StoredTask::new(task, version),
+                        events,
+                    });
+                }
+                Err(error) if is_conflict(&error) && !retried => retried = true,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::InMemoryTaskStore;
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
+    }
+
+    /// A client message whose id is its text, so two compare equal.
+    fn user(text: &str) -> Message {
+        let mut message = Message::new(Role::User, vec![Part::text(text)]);
+        message.message_id = text.into();
+        message
+    }
+
+    /// A task as `create` leaves it at `at(0)`.
+    fn created() -> Task {
+        let mut task = Task::new("t", "c", TaskStatus::new(TaskState::Submitted))
+            .with_history(vec![user("hi")]);
+        create(&mut task, at(0));
+        task
+    }
+
+    fn status(state: TaskState) -> Mutation {
+        Mutation::Status(TaskStatusUpdateEvent::new("t", "c", TaskStatus::new(state)))
+    }
+
+    fn artifact(id: &str, text: &str, append: bool) -> Mutation {
+        let artifact = Artifact::new(id, vec![Part::text(text)]);
+        Mutation::Artifact(TaskArtifactUpdateEvent::new("t", "c", artifact).with_append(append))
+    }
+
+    fn generation(event: &StreamResponse) -> Option<i64> {
+        match event {
+            StreamResponse::Task(task) => task.generation,
+            StreamResponse::StatusUpdate(update) => update.generation,
+            StreamResponse::ArtifactUpdate(update) => update.generation,
+            StreamResponse::MessageUpdate(update) => update.generation,
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_new_task_starts_at_generation_1_with_its_message() {
+        let task = created();
+        assert_eq!(task.generation, Some(1));
+        assert_eq!(
+            (task.created_at, task.updated_at),
+            (Some(at(0)), Some(at(0)))
+        );
+        let timeline = task.timeline.unwrap();
+        assert_eq!(timeline.len(), 1);
+        assert!(
+            matches!(&timeline[0].entry, TimelineEntryKind::Message(m) if m.text() == Some("hi"))
+        );
+        assert_eq!(
+            (timeline[0].generation, timeline[0].timestamp),
+            (Some(1), Some(at(0)))
+        );
+    }
+
+    // TL-6: the status, its timeline entry and its event share one time: the
+    // agent's when it gave one, `now` otherwise.
+    #[test]
+    fn a_status_keeps_the_agents_time_or_takes_now() {
+        let mut task = created();
+        let event = apply(&mut task, status(TaskState::Working), at(5)).unwrap();
+        let StreamResponse::StatusUpdate(update) = event else {
+            panic!("{event:?}")
+        };
+        assert_eq!(update.timestamp, Some(at(5)));
+        assert_eq!(update.status.timestamp, Some(at(5)));
+        assert_eq!(task.status.timestamp, Some(at(5)));
+
+        let given = TaskStatus::new(TaskState::InputRequired).with_timestamp(at(-100));
+        let mutation = Mutation::Status(TaskStatusUpdateEvent::new("t", "c", given));
+        let StreamResponse::StatusUpdate(update) = apply(&mut task, mutation, at(6)).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(update.timestamp, Some(at(-100)));
+        let entry = task.timeline.as_ref().unwrap().last().unwrap();
+        assert_eq!(entry.timestamp, Some(at(-100)));
+        // TL-5: the task's own time does not go back with it.
+        assert_eq!(task.updated_at, Some(at(6)));
+    }
+
+    // TL-8: an artifact starts and ends at its creation; each update moves
+    // the end and keeps the start; an append keeps the parts so far.
+    #[test]
+    fn an_artifact_spans_the_generations_of_its_updates() {
+        let mut task = created();
+        apply(&mut task, artifact("a", "one", false), at(1)).unwrap();
+        apply(&mut task, status(TaskState::Working), at(2)).unwrap();
+        let event = apply(&mut task, artifact("a", "two", true), at(3)).unwrap();
+        let StreamResponse::ArtifactUpdate(update) = event else {
+            panic!("{event:?}")
+        };
+        assert_eq!(update.generation, Some(4));
+        assert_eq!(
+            update.artifact.parts.len(),
+            1,
+            "the event carries the chunk"
+        );
+        let stored = &task.artifacts.as_ref().unwrap()[0];
+        assert_eq!(stored.parts.len(), 2);
+        assert_eq!(
+            (stored.start_generation, stored.end_generation),
+            (Some(2), Some(4))
+        );
+        assert_eq!(stored.role, Some(Role::Agent));
+        assert_eq!(stored.updated_at, Some(at(3)));
+        assert_eq!(update.artifact.start_generation, Some(2));
+
+        // An append to an artifact that does not exist changes nothing.
+        let before = task.clone();
+        let error = apply(&mut task, artifact("b", "x", true), at(4)).unwrap_err();
+        assert_eq!(error.code, error_code::INVALID_AGENT_RESPONSE);
+        assert_eq!(task, before);
+    }
+
+    // A snapshot is one status mutation: its content replaces the task's,
+    // and the counters stay the server's.
+    #[test]
+    fn a_snapshot_replaces_the_content_and_keeps_the_counters() {
+        let mut task = created();
+        apply(&mut task, artifact("kept", "same", false), at(1)).unwrap();
+        apply(&mut task, artifact("changed", "old", false), at(1)).unwrap();
+        let mut snapshot = Task::new("t", "c", TaskStatus::new(TaskState::Completed));
+        snapshot.generation = Some(99);
+        snapshot.timeline = Some(Vec::new());
+        snapshot.artifacts = Some(vec![
+            Artifact::new("kept", vec![Part::text("same")]),
+            Artifact::new("changed", vec![Part::text("new")]),
+            Artifact::new("added", vec![Part::text("new")]),
+        ]);
+        snapshot.history = Some(vec![user("replaced")]);
+
+        let event = apply(&mut task, Mutation::Snapshot(snapshot), at(2)).unwrap();
+        assert_eq!(event, StreamResponse::Task(task.clone()));
+        assert_eq!(task.generation, Some(4));
+        assert_eq!(task.timeline.as_ref().unwrap().len(), 2);
+        assert_eq!(task.status.timestamp, Some(at(2)));
+        let spans: Vec<_> = task
+            .artifacts
+            .iter()
+            .flatten()
+            .map(|a| (a.start_generation.unwrap(), a.end_generation.unwrap()))
+            .collect();
+        assert_eq!(spans, [(2, 2), (3, 4), (4, 4)]);
+        assert_eq!(task.history, Some(vec![user("replaced")]));
+
+        let mut other = task.clone();
+        other.id = "elsewhere".into();
+        let error = apply(&mut task, Mutation::Snapshot(other), at(3)).unwrap_err();
+        assert_eq!(error.code, error_code::INVALID_AGENT_RESPONSE);
+    }
+
+    // A follow-up: the question the agent asked goes into the 1.0 history
+    // before the answer, and the answer is a timeline entry of its own.
+    #[test]
+    fn a_client_message_follows_the_question_it_answers() {
+        let mut task = created();
+        let question = Message::new(Role::Agent, vec![Part::text("which?")]);
+        let asked = TaskStatus::new(TaskState::InputRequired).with_message(question.clone());
+        let mutation = Mutation::Status(TaskStatusUpdateEvent::new("t", "c", asked));
+        apply(&mut task, mutation, at(1)).unwrap();
+
+        let event = apply(&mut task, Mutation::ClientMessage(user("that")), at(2)).unwrap();
+        let StreamResponse::MessageUpdate(update) = event else {
+            panic!("{event:?}")
+        };
+        assert_eq!(
+            (update.generation, update.timestamp),
+            (Some(3), Some(at(2)))
+        );
+        assert_eq!(task.history, Some(vec![user("hi"), question, user("that")]));
+        let entry = task.timeline.as_ref().unwrap().last().unwrap();
+        assert!(matches!(&entry.entry, TimelineEntryKind::Message(m) if *m == user("that")));
+    }
+
+    #[test]
+    fn a_cancel_keeps_the_status_message() {
+        let mut task = created();
+        let working = TaskStatus::new(TaskState::Working).with_message(user("busy"));
+        apply(
+            &mut task,
+            Mutation::Status(TaskStatusUpdateEvent::new("t", "c", working)),
+            at(1),
+        )
+        .unwrap();
+        let event = apply(&mut task, Mutation::Cancel, at(2)).unwrap();
+        let StreamResponse::StatusUpdate(update) = event else {
+            panic!("{event:?}")
+        };
+        assert_eq!(update.status.state, TaskState::Canceled);
+        assert_eq!(update.status.message, Some(user("busy")));
+    }
+
+    /// A small deterministic generator, so a failing seed can be replayed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    fn random_mutation(rng: &mut Rng, task: &Task) -> Mutation {
+        let id = ["a", "b", "c"][rng.below(3) as usize];
+        match rng.below(6) {
+            0 => {
+                let state = [
+                    TaskState::Working,
+                    TaskState::InputRequired,
+                    TaskState::Completed,
+                ];
+                let mut status = TaskStatus::new(state[rng.below(3) as usize].clone());
+                if rng.below(2) == 0 {
+                    status.timestamp = Some(at(rng.below(200) as i64 - 100));
+                }
+                Mutation::Status(TaskStatusUpdateEvent::new("t", "c", status))
+            }
+            1 | 2 => {
+                let Mutation::Artifact(update) = artifact(id, "x", rng.below(2) == 0) else {
+                    unreachable!()
+                };
+                Mutation::Artifact(update.with_last_chunk(rng.below(2) == 0))
+            }
+            3 => Mutation::ClientMessage(user("more")),
+            4 => {
+                let mut snapshot = task.clone();
+                snapshot.status = TaskStatus::new(TaskState::Working);
+                if let Some(artifacts) = snapshot.artifacts.as_mut().filter(|a| !a.is_empty()) {
+                    let index = rng.below(artifacts.len() as u64) as usize;
+                    artifacts[index].parts.push(Part::text("edited"));
+                }
+                snapshot
+                    .artifacts
+                    .get_or_insert_with(Vec::new)
+                    .push(Artifact::new(
+                        format!("s{}", rng.below(1000)),
+                        vec![Part::text("new")],
+                    ));
+                Mutation::Snapshot(snapshot)
+            }
+            _ => Mutation::Cancel,
+        }
+    }
+
+    // GEN-1 to GEN-4, TL-1 to TL-6 and TL-8 over random sequences of
+    // mutations, with a clock that also goes back.
+    #[test]
+    fn every_mutation_sequence_keeps_the_generation_and_timeline_rules() {
+        for seed in 1..=500u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut task = created();
+            assert_eq!(task.generation, Some(1), "seed {seed}");
+            for _ in 0..rng.below(30) {
+                let now = at(rng.below(200) as i64 - 100);
+                let before = task.clone();
+                let mutation = random_mutation(&mut rng, &task);
+                let Ok(event) = apply(&mut task, mutation, now) else {
+                    assert_eq!(
+                        task, before,
+                        "seed {seed}: a refused mutation changes nothing"
+                    );
+                    continue;
+                };
+                let generation = task.generation.unwrap();
+                // GEN-2, GEN-3, and so GEN-4.
+                assert_eq!(generation, before.generation.unwrap() + 1, "seed {seed}");
+                assert_eq!(
+                    super::tests::generation(&event),
+                    Some(generation),
+                    "seed {seed}"
+                );
+                // TL-4, TL-5.
+                assert_eq!(task.created_at, Some(at(0)), "seed {seed}");
+                assert!(task.updated_at >= before.updated_at, "seed {seed}");
+                assert!(task.updated_at >= Some(now), "seed {seed}");
+                // TL-1, TL-2: generations rise along the timeline, each entry timed.
+                let timeline = task.timeline.as_ref().unwrap();
+                assert!(
+                    timeline
+                        .windows(2)
+                        .all(|w| w[0].generation < w[1].generation)
+                );
+                assert!(timeline.iter().all(|entry| entry.timestamp.is_some()));
+                let last = timeline.last().unwrap();
+                match &event {
+                    StreamResponse::StatusUpdate(update) => {
+                        assert_eq!(last.generation, Some(generation), "seed {seed}");
+                        // TL-6.
+                        assert_eq!(update.timestamp, last.timestamp, "seed {seed}");
+                        assert_eq!(update.status.timestamp, update.timestamp, "seed {seed}");
+                        assert_eq!(update.status, task.status, "seed {seed}");
+                    }
+                    StreamResponse::MessageUpdate(update) => {
+                        assert_eq!(last.generation, Some(generation), "seed {seed}");
+                        assert_eq!(update.timestamp, last.timestamp, "seed {seed}");
+                    }
+                    StreamResponse::ArtifactUpdate(update) => {
+                        assert_eq!(timeline, before.timeline.as_ref().unwrap(), "seed {seed}");
+                        let id = &update.artifact.artifact_id;
+                        let stored = task
+                            .artifacts
+                            .iter()
+                            .flatten()
+                            .find(|a| a.artifact_id == *id);
+                        let was = before
+                            .artifacts
+                            .iter()
+                            .flatten()
+                            .find(|a| a.artifact_id == *id);
+                        let stored = stored.unwrap();
+                        // TL-8.
+                        assert_eq!(stored.end_generation, Some(generation), "seed {seed}");
+                        let start = was.map_or(Some(generation), |was| was.start_generation);
+                        assert_eq!(stored.start_generation, start, "seed {seed}");
+                        assert_eq!(update.artifact.start_generation, start, "seed {seed}");
+                        assert_eq!(
+                            update.artifact.end_generation,
+                            Some(generation),
+                            "seed {seed}"
+                        );
+                    }
+                    StreamResponse::Task(snapshot) => {
+                        assert_eq!(snapshot, &task, "seed {seed}");
+                        assert_eq!(last.generation, Some(generation), "seed {seed}");
+                    }
+                    other => panic!("seed {seed}: {other:?}"),
+                }
+                // TL-3, TL-8: every artifact is stamped within the task's span.
+                for artifact in task.artifacts.iter().flatten() {
+                    let (start, end) = (
+                        artifact.start_generation.unwrap(),
+                        artifact.end_generation.unwrap(),
+                    );
+                    assert!(
+                        1 <= start && start <= end && end <= generation,
+                        "seed {seed}"
+                    );
+                    assert!(
+                        artifact.updated_at.is_some() && artifact.role.is_some(),
+                        "seed {seed}"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn stored(store: &InMemoryTaskStore, state: TaskState) -> StoredTask {
+        let mut task = created();
+        task.status = TaskStatus::new(state);
+        store.create(&task).await.unwrap();
+        store.get("t").await.unwrap().unwrap()
+    }
+
+    fn writer() -> TaskWriter {
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        TaskWriter::new(Arc::new(move || {
+            at(clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+        }))
+    }
+
+    // A write over a task another writer changed since: it reads the task
+    // again and goes over that, once.
+    #[tokio::test]
+    async fn a_conflict_reads_the_task_again_and_retries_once() {
+        let store = InMemoryTaskStore::new();
+        let read = stored(&store, TaskState::Working).await;
+        let writer = writer();
+        let other = writer
+            .commit(
+                &store,
+                "t",
+                None,
+                Precondition::Open,
+                vec![artifact("a", "x", false)],
+            )
+            .await
+            .unwrap();
+
+        let committed = writer
+            .commit(
+                &store,
+                "t",
+                Some(read.clone()),
+                Precondition::Open,
+                vec![status(TaskState::InputRequired)],
+            )
+            .await
+            .unwrap();
+        let task = committed.stored.task;
+        assert_eq!(task.generation, Some(3), "over the other write");
+        assert_eq!(task.artifacts, other.stored.task.artifacts);
+        assert_eq!(
+            store.get("t").await.unwrap().unwrap(),
+            StoredTask::new(task, committed.stored.version)
+        );
+
+        // A write that must go over the version it read fails instead.
+        let error = writer
+            .commit(
+                &store,
+                "t",
+                Some(read.clone()),
+                Precondition::Version(read.version),
+                vec![status(TaskState::Working)],
+            )
+            .await
+            .unwrap_err();
+        assert!(is_conflict(&error), "{error:?}");
+    }
+
+    // A terminal task takes its own terminal status again and nothing else;
+    // a cancel finds it not cancelable.
+    #[tokio::test]
+    async fn a_terminal_task_takes_only_its_own_state_again() {
+        let store = InMemoryTaskStore::new();
+        stored(&store, TaskState::Canceled).await;
+        let writer = writer();
+        let commit =
+            |precondition, mutation| writer.commit(&store, "t", None, precondition, vec![mutation]);
+
+        let error = commit(Precondition::Open, artifact("a", "x", false))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::INVALID_REQUEST);
+        let error = commit(Precondition::Open, status(TaskState::Failed))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::INVALID_REQUEST);
+        let error = commit(Precondition::Cancelable, Mutation::Cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::TASK_NOT_CANCELABLE);
+        let again = commit(Precondition::Open, status(TaskState::Canceled))
+            .await
+            .unwrap();
+        assert_eq!(again.stored.task.generation, Some(2));
+        // A cancel's own events: the store's guard decides.
+        commit(Precondition::Any, artifact("a", "x", false))
+            .await
+            .unwrap();
+        let error = commit(Precondition::Any, status(TaskState::Completed))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::INVALID_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_lock_dropped_while_waiting_leaves_no_entry() {
+        let locks = Arc::new(TaskLocks::default());
+        let first = locks.lock("t").await;
+        let mut second = Box::pin(locks.lock("t"));
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(first);
+        drop(second);
+        assert!(locks.is_empty());
+    }
+}

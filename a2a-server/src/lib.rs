@@ -68,6 +68,7 @@ pub mod push;
 pub mod rest;
 pub mod sse;
 pub mod task_store;
+mod writer;
 
 // Push-URL validation internals reached by the fuzz target in fuzz/ — see
 // #238. Thin wrappers, not re-exports: the originals stay crate-private.
