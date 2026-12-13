@@ -1254,3 +1254,185 @@ async fn slimrpc_collaborate_drops_a_message_it_cannot_deliver() {
     assert!(logs.contains(r"(message msg\nempty)"), "{logs}");
     assert!(logs.contains("invalid Message payload"), "{logs}");
 }
+
+/// The client at A2A 1.1 over SLIMRPC: what it sends reaches the handler, in
+/// 1.1 only, and a refused guard reads back as a mismatch.
+#[cfg(feature = "unstable-1-1")]
+mod client_1_1 {
+    use std::sync::Mutex;
+
+    use a2a_client::A2AClient;
+    use a2a_server::{AgentExecutor, DefaultRequestHandler, ExecutorContext, InMemoryTaskStore};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// Asks for input on "ask", and completes on anything else.
+    struct Turns;
+
+    impl AgentExecutor for Turns {
+        fn execute(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            let asks = ctx.message.as_ref().and_then(Message::text) == Some("ask");
+            let state = if asks {
+                TaskState::InputRequired
+            } else {
+                TaskState::Completed
+            };
+            let status = TaskStatus::new(state);
+            let update = TaskStatusUpdateEvent::new(ctx.task_id, ctx.context_id, status);
+            stream::iter([Ok(StreamResponse::StatusUpdate(update))]).boxed()
+        }
+
+        fn cancel(
+            &self,
+            _: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            stream::empty().boxed()
+        }
+    }
+
+    /// The default handler, keeping each call with its version and request.
+    struct Recorder {
+        inner: DefaultRequestHandler,
+        calls: Mutex<Vec<(&'static str, A2AVersion, Value)>>,
+    }
+
+    impl Recorder {
+        fn calls(&self, method: &str) -> Vec<(A2AVersion, Value)> {
+            let calls = self.calls.lock().unwrap();
+            let named = calls.iter().filter(|(name, _, _)| *name == method);
+            named
+                .map(|(_, version, json)| (*version, json.clone()))
+                .collect()
+        }
+    }
+
+    macro_rules! record {
+        ($($method:ident($request:ty) -> $response:ty;)*) => {
+            #[async_trait]
+            impl RequestHandler for Recorder {
+                fn supported_versions(&self) -> &[A2AVersion] {
+                    self.inner.supported_versions()
+                }
+
+                $(async fn $method(
+                    &self,
+                    ctx: &CallContext,
+                    req: $request,
+                ) -> Result<$response, A2AError> {
+                    let json = serde_json::to_value(&req).unwrap();
+                    let call = (stringify!($method), ctx.version, json);
+                    self.calls.lock().unwrap().push(call);
+                    self.inner.$method(ctx, req).await
+                })*
+            }
+        };
+    }
+
+    record! {
+        send_message(SendMessageRequest) -> SendMessageResponse;
+        send_streaming_message(SendMessageRequest)
+            -> BoxStream<'static, Result<StreamResponse, A2AError>>;
+        get_task(GetTaskRequest) -> Task;
+        list_tasks(ListTasksRequest) -> ListTasksResponse;
+        cancel_task(CancelTaskRequest) -> Task;
+        subscribe_to_task(SubscribeToTaskRequest)
+            -> BoxStream<'static, Result<StreamResponse, A2AError>>;
+        create_push_config(TaskPushNotificationConfig) -> TaskPushNotificationConfig;
+        get_push_config(GetTaskPushNotificationConfigRequest) -> TaskPushNotificationConfig;
+        list_push_configs(ListTaskPushNotificationConfigsRequest)
+            -> ListTaskPushNotificationConfigsResponse;
+        delete_push_config(DeleteTaskPushNotificationConfigRequest) -> ();
+        get_extended_agent_card(GetExtendedAgentCardRequest) -> AgentCard;
+    }
+
+    fn guarded(task: &Task, generation: i64) -> SendMessageRequest {
+        let mut message = Message::new(Role::User, vec![Part::text("late")]);
+        message.task_id = Some(task.id.clone());
+        let configuration = SendMessageConfiguration::default()
+            .with_if_generation_match(generation)
+            .with_task_view(TaskView::Summary);
+        SendMessageRequest::new(message).with_configuration(configuration)
+    }
+
+    #[tokio::test]
+    async fn slimrpc_client_sends_the_1_1_fields_only_as_1_1() {
+        let env = TestEnv::new("client-1-1").await;
+        let inner = DefaultRequestHandler::new(Turns, InMemoryTaskStore::new())
+            .with_protocol_versions([A2AVersion::V1_0, A2AVersion::V1_1]);
+        let server = Arc::new(Recorder {
+            inner,
+            calls: Mutex::default(),
+        });
+        SlimRpcHandler::new(server.clone()).register(&env.server);
+        env.start().await;
+
+        let transport = env.transport_from_channel("new").await;
+        let client = A2AClient::new(transport).with_version(A2AVersion::V1_1);
+        let ask = Message::new(Role::User, vec![Part::text("ask")]);
+        let Ok(SendMessageResponse::Task(task)) =
+            client.send_message(&SendMessageRequest::new(ask)).await
+        else {
+            panic!("not a task");
+        };
+        let generation = task.generation.unwrap();
+
+        let get = GetTaskRequest::new(&task.id)
+            .with_view(TaskView::Summary)
+            .with_current_generation(generation - 1);
+        client.get_task(&get).await.unwrap();
+        let list = ListTasksRequest::default().with_view(TaskView::Summary);
+        client.list_tasks(&list).await.unwrap();
+        // The call goes out when the stream is first polled, and a generation
+        // the server no longer keeps is answered with the task.
+        let resume =
+            SubscribeToTaskRequest::new(&task.id).with_last_seen_generation(generation - 1);
+        let mut events = client.subscribe_to_task(&resume).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+        assert!(matches!(first, Ok(Some(Ok(StreamResponse::Task(_))))));
+        drop(events);
+        // SLIMRPC carries the code of a mismatch, and no more.
+        let refused = client
+            .send_message(&guarded(&task, generation - 1))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, error_code::TASK_GENERATION_MISMATCH);
+        assert!(refused.generation_mismatch().is_none());
+
+        let view = json!("TASK_VIEW_SUMMARY");
+        let polls = server.calls("get_task");
+        assert_eq!(polls[0].0, A2AVersion::V1_1);
+        assert_eq!(polls[0].1["view"], view);
+        assert_eq!(
+            polls[0].1["currentGeneration"],
+            json!((generation - 1).to_string())
+        );
+        assert_eq!(server.calls("list_tasks")[0].1["view"], view);
+        let subscribed = server.calls("subscribe_to_task");
+        assert_eq!(subscribed[0].0, A2AVersion::V1_1);
+        assert_eq!(
+            subscribed[0].1["lastSeenGeneration"],
+            json!((generation - 1).to_string())
+        );
+        let sends = server.calls("send_message");
+        let guard = json!({"ifGenerationMatch": (generation - 1).to_string(), "taskView": view});
+        assert_eq!(sends[1].0, A2AVersion::V1_1);
+        assert_eq!(sends[1].1["configuration"], guard);
+
+        // The same call from a client that speaks 1.0 carries none of it.
+        let old = A2AClient::new(env.transport_from_channel("old").await);
+        let get = GetTaskRequest::new(&task.id)
+            .with_view(TaskView::Summary)
+            .with_current_generation(generation - 1);
+        old.get_task(&get).await.unwrap();
+        let polls = server.calls("get_task");
+        assert_eq!(polls[1].0, A2AVersion::V1_0);
+        assert!(polls[1].1.get("view").is_none());
+        assert!(polls[1].1.get("currentGeneration").is_none());
+
+        env.shutdown().await;
+    }
+}

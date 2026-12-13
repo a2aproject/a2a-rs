@@ -22,7 +22,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
+tokio-util = { workspace = true, optional = true }
 futures = { workspace = true }
+async-stream = { workspace = true, optional = true }
 async-trait = { workspace = true }
 auto_impl = { workspace = true }
 reqwest = { workspace = true }
@@ -37,6 +39,7 @@ rustls = { workspace = true, optional = true }
 futures = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
 
 [features]
@@ -45,6 +48,9 @@ default = ["rustls-tls"]
 
 # Exposes framing internals to fuzz/. Never enable in a dependent.
 fuzzing = []
+
+# Speaking A2A 1.1, unstable until 1.1 is declared.
+unstable-1-1 = ["dep:tokio-util", "dep:async-stream"]
 
 rustls-tls = [
     "reqwest/rustls",

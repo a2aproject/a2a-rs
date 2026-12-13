@@ -30,8 +30,8 @@
 //!
 //! # Feature flags
 //!
-//! `unstable-1-1` turns on the `a2a-server` flag that can serve A2A 1.1,
-//! unstable until 1.1 is declared.
+//! `unstable-1-1` turns on the `a2a-server` flag that can serve A2A 1.1 and
+//! the `a2a-client` flag that can speak it, unstable until 1.1 is declared.
 
 pub mod client;
 mod common;

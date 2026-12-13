@@ -14,7 +14,10 @@
 //!   connects. JSON-RPC and REST are registered unless
 //!   [`no_defaults`](factory::A2AClientFactoryBuilder::no_defaults) is called.
 //! - [`A2AClient`] sends messages, streams responses, and manages tasks and
-//!   push notification configs over any [`Transport`].
+//!   push notification configs over any [`Transport`]. With `unstable-1-1` it
+//!   also speaks A2A 1.1: it waits for a task to change (`wait_for_change`)
+//!   and keeps a subscription going across dropped connections
+//!   (`subscribe_resuming`).
 //! - [`agent_card::AgentCardResolver`] fetches a card from a base URL's
 //!   `/.well-known/agent-card.json`.
 //!
@@ -34,6 +37,13 @@
 //! - `rustls-no-provider`: TLS through rustls; the application installs the
 //!   crypto provider.
 //! - `native-tls`: TLS through the platform's native stack.
+//!
+//! - `unstable-1-1`: the client speaks A2A 1.1 to an interface that declares
+//!   it, and gains `A2AClient::with_version`, `version`, `wait_for_change`,
+//!   `subscribe_resuming` and `with_retry_policy`, `RetryPolicy`,
+//!   `CancellationToken`, and the factory's `minimum_version` and
+//!   `maximum_version`. Unstable until 1.1 is declared; without it the client
+//!   speaks 1.0, as before.
 //!
 //! `fuzzing` is for the fuzz targets in this repository, not for dependents.
 
@@ -59,17 +69,27 @@ pub mod fuzz_support {
 pub mod agent_card;
 pub mod auth;
 pub mod client;
+#[cfg(feature = "unstable-1-1")]
+mod compat;
 pub mod factory;
+#[cfg(feature = "unstable-1-1")]
+mod generation;
 pub mod jsonrpc;
 pub mod middleware;
 mod push_config_compat;
 pub mod rest;
+#[cfg(all(test, feature = "unstable-1-1"))]
+mod script;
 pub mod transport;
 mod wire;
 
 pub use client::A2AClient;
 pub use factory::A2AClientFactory;
 pub use futures::stream::BoxStream;
+#[cfg(feature = "unstable-1-1")]
+pub use generation::RetryPolicy;
+#[cfg(feature = "unstable-1-1")]
+pub use tokio_util::sync::CancellationToken;
 pub use transport::{ServiceParams, Transport, TransportFactory};
 
 #[cfg(any(feature = "rustls-tls", feature = "rustls-no-provider"))]

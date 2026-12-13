@@ -3388,6 +3388,172 @@ async fn a2a_version_is_signaled_once_on_every_request() {
     }
 }
 
+/// Runs `task get` with `flags` against a card file listing `interfaces`.
+fn task_get_with_card(
+    name: &str,
+    interfaces: Vec<AgentInterface>,
+    flags: &[&str],
+) -> std::process::Output {
+    let card =
+        make_agent_card("http://unused.invalid", "Versions").with_supported_interfaces(interfaces);
+    let dir = scratch_dir(name);
+    let path = write_card_file(&dir, "card.json", &serde_json::to_string(&card).unwrap());
+
+    let output = StdCommand::cargo_bin("a2acli")
+        .unwrap()
+        .args(["--agent-card", path.to_str().unwrap(), "--output", "json"])
+        .args(flags)
+        .args(["task", "get", "task-1"])
+        .assert()
+        .get_output()
+        .clone();
+    let _ = std::fs::remove_dir_all(&dir);
+    output
+}
+
+/// Runs `task get` against a card file listing `interfaces`, and gives the
+/// `A2A-Version` the agent saw.
+fn task_get_through_card(
+    server: &TestServer,
+    name: &str,
+    interfaces: Vec<AgentInterface>,
+) -> Vec<String> {
+    let output = task_get_with_card(name, interfaces, &[]);
+    assert!(output.status.success(), "{output:?}");
+    let headers = std::mem::take(&mut *server.state.agent_headers.lock().unwrap());
+    headers.into_iter().filter_map(|h| h.3).collect()
+}
+
+/// The `A2A-Version` of each call the agent received.
+fn versions_seen(server: &TestServer) -> Vec<String> {
+    let headers = server.state.agent_headers.lock().unwrap().clone();
+    headers.into_iter().filter_map(|h| h.3).collect()
+}
+
+/// A card that lists the binding at 1.0 and at a later version, the later one
+/// at a URL nothing serves: a2acli speaks 1.0, so it must use the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_listing_a_later_version_of_the_binding_is_read_at_1_0() {
+    let dead = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let server = TestServer::spawn().await;
+    let ours = format!("{}/jsonrpc", server.base_url);
+    let interface = |url: &str, version: &str| {
+        AgentInterface::new(url, TRANSPORT_PROTOCOL_JSONRPC).with_protocol_version(version)
+    };
+    for (n, interfaces) in [
+        vec![interface(&ours, "1.0"), interface(&dead, "1.1")],
+        vec![interface(&dead, "1.1"), interface(&ours, "1.0")],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let versions = task_get_through_card(&server, &format!("mixed-{n}"), interfaces);
+        assert!(!versions.is_empty());
+        assert!(versions.iter().all(|v| v == "1.0"), "{versions:?}");
+    }
+}
+
+/// An explicit `--a2a-version` is not capped to what a2acli speaks: the
+/// interface that declares it is used, and the version is sent to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_a2a_version_is_not_capped_to_the_version_of_the_build() {
+    let (newer, older) = (TestServer::spawn().await, TestServer::spawn().await);
+    let interface = |server: &TestServer, version: &str| {
+        AgentInterface::new(
+            format!("{}/jsonrpc", server.base_url),
+            TRANSPORT_PROTOCOL_JSONRPC,
+        )
+        .with_protocol_version(version)
+    };
+    // The server refuses a version it does not serve, which does not matter:
+    // what it was sent, and where, does.
+    task_get_with_card(
+        "explicit-version",
+        vec![interface(&newer, "1.1"), interface(&older, "1.0")],
+        &["--a2a-version", "1.1"],
+    );
+    assert_eq!(versions_seen(&newer), ["1.1"]);
+    assert!(versions_seen(&older).is_empty());
+}
+
+/// `--transport` overrides the card's preference order, also over an
+/// interface of a later version than a2acli speaks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_transport_is_not_capped_to_the_version_of_the_build() {
+    let (rest, json_rpc) = (TestServer::spawn().await, TestServer::spawn().await);
+    let interfaces = vec![
+        AgentInterface::new(
+            format!("{}/rest", rest.base_url),
+            TRANSPORT_PROTOCOL_HTTP_JSON,
+        )
+        .with_protocol_version("1.1"),
+        AgentInterface::new(
+            format!("{}/jsonrpc", json_rpc.base_url),
+            TRANSPORT_PROTOCOL_JSONRPC,
+        )
+        .with_protocol_version("1.0"),
+    ];
+    task_get_with_card("explicit-transport", interfaces, &["--transport", "rest"]);
+    assert!(!versions_seen(&rest).is_empty());
+    assert!(versions_seen(&json_rpc).is_empty());
+}
+
+/// With `--transport`, an interface of the build's own version on that binding
+/// is used before a later one: the version signaled is the one it declares.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_transport_is_read_at_the_version_of_the_build_when_it_lists_one() {
+    let (older, newer) = (TestServer::spawn().await, TestServer::spawn().await);
+    let rest = |server: &TestServer, version: &str| {
+        AgentInterface::new(
+            format!("{}/rest", server.base_url),
+            TRANSPORT_PROTOCOL_HTTP_JSON,
+        )
+        .with_protocol_version(version)
+    };
+    let interfaces = vec![rest(&older, "1.0"), rest(&newer, "1.1")];
+    task_get_with_card("named-binding", interfaces, &["--transport", "rest"]);
+    assert_eq!(versions_seen(&older), ["1.0"]);
+    assert!(versions_seen(&newer).is_empty());
+}
+
+/// An explicit `--a2a-version` below the newest on the card picks the
+/// interface that declares it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_older_a2a_version_picks_the_interface_that_declares_it() {
+    let (newer, older) = (TestServer::spawn().await, TestServer::spawn().await);
+    let interface = |server: &TestServer, version: &str| {
+        AgentInterface::new(
+            format!("{}/jsonrpc", server.base_url),
+            TRANSPORT_PROTOCOL_JSONRPC,
+        )
+        .with_protocol_version(version)
+    };
+    task_get_with_card(
+        "explicit-older",
+        vec![interface(&newer, "1.1"), interface(&older, "1.0")],
+        &["--a2a-version", "1.0"],
+    );
+    assert_eq!(versions_seen(&older), ["1.0"]);
+    assert!(versions_seen(&newer).is_empty());
+}
+
+/// A card whose only interface is a later version is used as it was before:
+/// a2acli holds at its own version (§13.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_listing_only_a_later_version_is_read_at_1_0() {
+    let server = TestServer::spawn().await;
+    let interface = AgentInterface::new(
+        format!("{}/jsonrpc", server.base_url),
+        TRANSPORT_PROTOCOL_JSONRPC,
+    )
+    .with_protocol_version("1.1");
+    let versions = task_get_through_card(&server, "later-only", vec![interface]);
+    assert!(versions.iter().all(|v| v == "1.0"), "{versions:?}");
+}
+
 /// An explicit `--a2a-version` is what goes on the wire, replacing the
 /// client library's default rather than being appended to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

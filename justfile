@@ -5,8 +5,8 @@
 default: fmt-check lint build test
 
 # The crates with tests that A2A 1.1 changes, and the features that turn it on
-unstable_1_1_crates := "-p a2a-grpc -p a2a-slimrpc"
-unstable_1_1 := "a2a-grpc/unstable-1-1,a2a-slimrpc/unstable-1-1"
+unstable_1_1_crates := "-p a2a-client-lf -p a2a-grpc -p a2a-slimrpc"
+unstable_1_1 := "a2a-client-lf/unstable-1-1,a2a-grpc/unstable-1-1,a2a-slimrpc/unstable-1-1"
 
 # Install cargo hack for workspace-aware builds
 cargo-hack:
@@ -26,6 +26,9 @@ build-release:
 # Run all tests
 test:
     cargo test --workspace --exclude itk-rust-current-agent
+    # The client as a dependent that does not ask for 1.1 builds it: the run
+    # above has the flag on, which a2acli sets.
+    cargo test -p a2a-client-lf
 
 # Run the tests that A2A 1.1 changes, with 1.1 turned on
 test-1-1:
