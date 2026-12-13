@@ -46,6 +46,9 @@ pub(crate) enum Mutation {
     ClientMessage(Message),
     /// A new, replaced or appended artifact the client writes (A2A 1.1).
     ClientArtifact(TaskArtifactUpdateEvent),
+    /// A client's update to an artifact of the agent's, which the agent
+    /// allowed (UA-3): it keeps the artifact's role.
+    SharedArtifact(TaskArtifactUpdateEvent),
     /// CANCELED, keeping the current status message.
     Cancel,
 }
@@ -68,9 +71,10 @@ impl Mutation {
             Mutation::Snapshot(task) => task.status.state == *state,
             Mutation::Status(update) => update.status.state == *state,
             Mutation::Cancel => *state == TaskState::Canceled,
-            Mutation::Artifact(_) | Mutation::ClientMessage(_) | Mutation::ClientArtifact(_) => {
-                false
-            }
+            Mutation::Artifact(_)
+            | Mutation::ClientMessage(_)
+            | Mutation::ClientArtifact(_)
+            | Mutation::SharedArtifact(_) => false,
         }
     }
 }
@@ -104,7 +108,9 @@ pub(crate) fn apply(
         Mutation::Status(update) => Ok(apply_status(task, update, now)),
         Mutation::Artifact(update) => apply_artifact(task, update, Role::Agent, now),
         Mutation::ClientMessage(message) => Ok(apply_message(task, message, now)),
-        Mutation::ClientArtifact(update) => apply_client_artifact(task, update, now),
+        Mutation::ClientArtifact(update) | Mutation::SharedArtifact(update) => {
+            apply_client_artifact(task, update, now)
+        }
         Mutation::Cancel => {
             let mut status = TaskStatus::new(TaskState::Canceled);
             status.message = task.status.message.clone();
@@ -235,7 +241,9 @@ fn apply_client_artifact(
 }
 
 /// UA-3: whether the client may update an artifact of the agent's is the
-/// agent's call. Until the executor can make it (#657), it is refused.
+/// agent's call, made before the write (`AgentExecutor::admit`). An update
+/// the agent did not allow, to an artifact that is the agent's by the time of
+/// the write, is refused.
 fn admit_client_artifacts(task: &Task, mutations: &[Mutation]) -> Result<(), A2AError> {
     for mutation in mutations {
         let Mutation::ClientArtifact(update) = mutation else {
@@ -502,6 +510,10 @@ pub(crate) enum Precondition {
     Open,
     /// The task is not terminal: `TASK_NOT_CANCELABLE` otherwise.
     Cancelable,
+    /// A client's `ifGenerationMatch` (§3.2.2) for a message to a task whose
+    /// turn runs: the task is at `generation` and not terminal, over a fresh
+    /// read. No version: the turn writes meanwhile.
+    OpenAt(i64),
     /// The task is still at this version: the caller decided on that read.
     Version(TaskVersion),
     /// A client's `ifGenerationMatch` (§3.2.2): the task is at `generation`,
@@ -541,6 +553,10 @@ impl Precondition {
             }
             Precondition::Cancelable if state.is_terminal() => {
                 Err(A2AError::task_not_cancelable(&task.id))
+            }
+            Precondition::OpenAt(generation) => {
+                check_generation(task, generation)?;
+                Precondition::Open.check(stored, mutations)
             }
             Precondition::Version(version) if stored.version != version => Err(conflict(&task.id)),
             Precondition::Generation {
@@ -598,6 +614,17 @@ impl TaskWriter {
         self.watches.watchers(task_id)
     }
 
+    /// The task as stored now, read under its lock: a write that was in
+    /// progress has finished, and one that follows is yet to start.
+    pub(crate) async fn read(
+        &self,
+        store: &dyn TaskStore,
+        task_id: &str,
+    ) -> Result<Option<StoredTask>, A2AError> {
+        let _lock = self.locks.lock(task_id).await;
+        store.get(task_id).await
+    }
+
     /// Saves `task`, new, with `mutations` applied in order: the client's
     /// artifacts, if any, then the executor's first event. A snapshot names
     /// the task, as a 1.0 server lets the executor do. Also returns the task
@@ -633,7 +660,8 @@ impl TaskWriter {
     /// `precondition`. They apply over `known`, the task as the caller last
     /// read or wrote it, or over a fresh read when there is none. A conflict,
     /// another writer's change since, reads the task again and retries once.
-    /// A [`Precondition::Generation`] ignores `known` and reads the task.
+    /// A [`Precondition::Generation`] or [`Precondition::OpenAt`] ignores
+    /// `known` and reads the task.
     pub(crate) async fn commit(
         &self,
         store: &dyn TaskStore,
@@ -644,7 +672,12 @@ impl TaskWriter {
     ) -> Result<Committed, A2AError> {
         let _lock = self.locks.lock(task_id).await;
         // A client's generation is compared with the task as stored now.
-        let mut known = known.filter(|_| !matches!(precondition, Precondition::Generation { .. }));
+        let mut known = known.filter(|_| {
+            !matches!(
+                precondition,
+                Precondition::Generation { .. } | Precondition::OpenAt(_)
+            )
+        });
         let mut retried = false;
         loop {
             let stored = match known.take() {
@@ -1294,6 +1327,81 @@ mod tests {
             assert_eq!(error.code, error_code::INVALID_PARAMS, "{error:?}");
             assert_eq!(store.get("t").await.unwrap().unwrap(), read);
         }
+    }
+
+    // UA-3: an update the agent allowed is applied to the agent's artifact,
+    // which stays the agent's.
+    #[tokio::test]
+    async fn an_update_the_agent_allowed_keeps_the_agents_role() {
+        let store = InMemoryTaskStore::new();
+        stored(&store, TaskState::InputRequired).await;
+        let writer = writer();
+        let added = vec![artifact("a", "x", false)];
+        let added = writer
+            .commit(&store, "t", None, Precondition::Open, added)
+            .await
+            .unwrap();
+        let Mutation::ClientArtifact(update) = client_artifact("a", "edit", false) else {
+            unreachable!()
+        };
+        let allowed = vec![Mutation::SharedArtifact(update)];
+        let committed = writer
+            .commit(&store, "t", Some(added.stored), Precondition::Open, allowed)
+            .await
+            .unwrap();
+        let edited = &committed.stored.task.artifacts.as_ref().unwrap()[0];
+        assert_eq!(edited.parts, [Part::text("edit")]);
+        assert_eq!(edited.role, Some(Role::Agent));
+    }
+
+    // A message to a turn that runs names a generation, not a version: the
+    // turn writes meanwhile. It is checked over a fresh read, and the task
+    // must be open.
+    #[tokio::test]
+    async fn a_generation_holds_while_the_turn_writes() {
+        let store = InMemoryTaskStore::new();
+        let read = stored(&store, TaskState::Working).await;
+        let writer = writer();
+        let first = writer
+            .commit(
+                &store,
+                "t",
+                None,
+                Precondition::Open,
+                vec![status(TaskState::Working)],
+            )
+            .await
+            .unwrap();
+        // `read` is stale and the generation is the current one: it commits.
+        let current = first.stored.task.generation.unwrap();
+        let answer = || vec![Mutation::ClientMessage(user("that"))];
+        let taken = writer
+            .commit(
+                &store,
+                "t",
+                Some(read),
+                Precondition::OpenAt(current),
+                answer(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(taken.stored.task.generation, Some(current + 1));
+
+        let stale = Precondition::OpenAt(current);
+        let error = writer
+            .commit(&store, "t", None, stale, answer())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::TASK_GENERATION_MISMATCH);
+
+        let done = vec![status(TaskState::Completed)];
+        writer
+            .commit(&store, "t", None, Precondition::Open, done)
+            .await
+            .unwrap();
+        let ended = Precondition::OpenAt(current + 2);
+        let error = writer.commit(&store, "t", None, ended, answer()).await;
+        assert_eq!(error.unwrap_err().code, error_code::INVALID_REQUEST);
     }
 
     // A new task's client artifacts apply after its message and before the

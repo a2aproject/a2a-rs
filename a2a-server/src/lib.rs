@@ -91,7 +91,10 @@ pub mod fuzz_support {
 pub mod tls;
 
 pub use agent_card::{AgentCardProducer, StaticAgentCard, WELL_KNOWN_AGENT_CARD_PATH};
-pub use executor::{AgentExecutor, ExecutorContext};
+pub use executor::{
+    Admission, AgentExecutor, Delivery, ExecutorContext, Input, InputReceiver, InputSender,
+    InputView,
+};
 pub use handler::{
     DefaultRequestHandler, ExtendedAgentCardResolver, RequestAuthorizer, RequestHandler,
 };

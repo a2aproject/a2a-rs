@@ -9,11 +9,13 @@ lifecycle they implement.
 
 The executor is the agent's logic: an
 [`AgentExecutor`](https://docs.rs/a2a-server-lf/latest/a2a_server/executor/trait.AgentExecutor.html)
-has two methods, `execute` and `cancel`, and both return a stream of events over
+has two methods, `execute` and `cancel`, that return a stream of events over
 an
 [`ExecutorContext`](https://docs.rs/a2a-server-lf/latest/a2a_server/executor/struct.ExecutorContext.html)
 describing the message, the task and context ids, the stored task, and the
-caller. The [quickstart](../quickstart/agent/executor.md) writes one.
+caller. A third, `admit`, is optional: it decides which input to take
+while a turn runs ([below](#input-the-executor-decides-on)). The
+[quickstart](../quickstart/agent/executor.md) writes one.
 
 [`DefaultRequestHandler`](https://docs.rs/a2a-server-lf/latest/a2a_server/handler/struct.DefaultRequestHandler.html)
 runs the executor and applies what it emits to the store. Construct it once with
@@ -87,20 +89,24 @@ events is narrower, and worth knowing before you write one:
   stream listens. A 1.1 caller's stream closes only at a terminal state, so it
   carries the turns after `InputRequired`, each client message as a
   `TaskMessageUpdateEvent`, and a new task's stream opens with the task as
-  saved, generation included. A `Message` answer ends the stream of the
-  request it answers and no other 1.1 stream. A 1.0 caller's stream closes at
-  an interrupted state, as the 1.0 specification says, or when its turn ends.
-  A stream more than 32 events behind ends with an error.
+  saved, generation included. A `Message` answer ends the streams of the
+  requests whose input its run took, a blocking call's as well as a stream's,
+  and no other 1.1 stream. A 1.0 caller's stream closes at an interrupted
+  state, as the 1.0 specification says, or when the run that took its request
+  ends. A stream more than 32 events behind ends with an error.
 - **A 1.1 caller can wait for a change, and resume a stream.** `GetTask` with
   `currentGeneration` holds the request until the task's generation passes it
   or the task ends, then returns the task. It waits 30 seconds at most by
   default (`with_long_poll_timeout`), and returns a second before a gRPC
-  caller's deadline when that comes first. Only this server's writes end the
+  caller's deadline when that comes first, or half the time left if that is
+  less. Only this server's writes end the
   wait early: with several servers on one store, another's write is seen at
   the timeout. `SubscribeToTask` with `lastSeenGeneration` goes on from that
   generation with no `Task` snapshot when the caller is at the task's
   generation, or when the task's channel still keeps every event since: it
-  keeps the last 64 while a turn runs or a stream listens. Otherwise the
+  keeps the last 64, and a megabyte of them as JSON at most, while a turn runs
+  or a stream listens, a whole `Task` replacing the events before it.
+  Otherwise the
   stream opens with the task, as without the field. A stream that fell behind
   and ended can resume this way.
 
@@ -108,6 +114,78 @@ events is narrower, and worth knowing before you write one:
 keeps every task it is given for the life of the process.
 `InMemoryTaskStore::with_terminal_task_limit` bounds how many finished ones it
 retains; that is retention, not a limit on work in flight.
+
+### Input the executor decides on
+
+A 1.1 client may send a message while a turn runs, and an update to an artifact
+the agent wrote. The specification leaves the answer to the agent, so
+`AgentExecutor::admit` is where the agent gives it. The method is optional, and
+the default gives the answers the handler gave before it existed, to a
+well-formed request. One that names the wrong context, an artifact that is not
+the task's, or a webhook the agent does not support is now refused for that, as
+it would be to a task between turns, before `admit` is asked.
+
+`admit` gets an `InputView`: the stored task, whether a turn is running, and
+one message or one artifact update (with the `role` the artifact was created
+with). It answers `Admission::Accept(delivery)` or `Admission::Decline(error)`.
+The handler asks for each input of a request, under the task's lock and before
+the input is saved. The method must be quick and do no I/O. It must also be a pure
+decision: it may be asked again about the same input when the turn it was
+judged against ends first, and an input it accepts is still declined if a later
+input of the request is. Record what was accepted when it arrives, in
+`execute`.
+
+- **A decline saves nothing.** The task is as it was, the turn keeps running,
+  and the caller gets the error.
+- **An input is saved for a caller that waits.** The turn takes it between its
+  events. One whose caller has gone, or passes its deadline, before that is
+  not saved. Once the turn has taken it, the caller is told it was saved,
+  however long that takes. A push config sent with it is saved first, so its
+  webhook gets the input's own artifact events. If the input is then refused,
+  a config the request did not name is deleted; one it named stays, as another
+  call may have set it meanwhile. A message to a task between turns does the
+  same.
+- **`Delivery::Live` puts the input in front of the running turn.** The input
+  is saved, in the order it arrived, and the executor reads it from
+  `ExecutorContext::inputs` while it works. The caller's response is the task
+  as saved, then follows the task like a subscriber's; a blocking call returns
+  when the turn ends, and `returnImmediately` returns at once.
+- **`Delivery::NextTurn` saves it and runs it after.** The input is saved at
+  once, and when the turn ends the executor runs again with it as
+  `ExecutorContext::message` or `artifact_updates`, if the task is still open.
+  Of several saved during one turn, the first is that run's message and the rest
+  arrive on `ExecutorContext::inputs`, in the order saved.
+- **Input the executor has not read rolls over.** Live input still unread when
+  the turn ends goes to the next turn with the `NextTurn` input, in the order
+  saved, so a message is never saved and dropped. The executor runs again within
+  the same turn, so a 1.1 stream sees no end of turn in between. A 1.0 caller,
+  and a blocking call, are answered when the run that took their request ends,
+  and a `Message` a later run yields answers the requests whose input it took.
+  A turn that ends the task, fails it or is canceled leaves the later inputs
+  saved and unrun; a task canceled meanwhile takes no further run.
+- **With no turn running, either delivery starts one.** `admit` is asked for
+  messages to an idle task too, with `turn_running` false, and a `Live`
+  answer then has no turn to reach.
+- **A `Task` the executor yields replaces the task's `history`.** As for a 1.0
+  server, so an executor that yields whole tasks while it reads live input puts
+  that input in the history it yields. The saved input stays in the task's
+  `timeline` either way.
+- **The executor still may not yield a `MessageUpdate`.** The handler writes
+  the client's messages and publishes them as updates; an executor that emits
+  one is an invalid agent response, as before.
+- **A 1.0 caller's message to a running task is not offered.** It is refused as
+  in progress without asking `admit`, as before.
+- **A reply to a turn that asked for input waits first.** A turn that has
+  yielded `InputRequired` or `AuthRequired` may still be running its last
+  events. The handler waits for it to stop, up to the grace period, before it
+  asks `admit`.
+
+The default declines any input to a running turn as in progress, declines an
+update to an artifact the agent wrote with `InvalidParamsError`, and accepts
+anything else for the next turn. An override decides what it wants to and
+returns `default_admission(input)` for the rest, as the ITK agent does for
+`tck-hold-working` (live) and `tck-artifact-shared` (a client update to the
+agent's artifact).
 
 ### Artifacts the client writes
 
@@ -131,10 +209,12 @@ needs the `unstable-1-1` feature and `DefaultRequestHandler::with_protocol_versi
   the task.
 - **They reach streams and webhooks** as the agent's artifacts do, on a new
   task and on a later turn.
-- **The agent's artifacts stay the agent's.** An update to an artifact the
-  agent wrote is refused with `InvalidParamsError`, and nothing of the request
-  is saved, its push config included. A snapshot from the executor replaces the agent's artifacts, not the
-  client's.
+- **The agent's artifacts stay the agent's, unless it says otherwise.** An
+  update to an artifact the agent wrote is refused with `InvalidParamsError`,
+  and nothing of the request is saved, its push config included, unless the
+  executor's `admit` accepts it ([below](#input-the-executor-decides-on)). An
+  accepted update keeps the artifact's `role`. A snapshot from the executor
+  replaces the agent's artifacts, not the client's.
 
 ## The store
 
@@ -216,7 +296,7 @@ offset, and refuse a token issued for the other order with `INVALID_PARAMS`.
 
 | Type | Crate | Reference |
 | --- | --- | --- |
-| `AgentExecutor`, `ExecutorContext` | `a2a-server-lf` | [`a2a_server::executor`](https://docs.rs/a2a-server-lf/latest/a2a_server/executor/index.html) |
+| `AgentExecutor`, `ExecutorContext`, `InputView`, `Admission`, `Delivery` | `a2a-server-lf` | [`a2a_server::executor`](https://docs.rs/a2a-server-lf/latest/a2a_server/executor/index.html) |
 | `DefaultRequestHandler` | `a2a-server-lf` | [`a2a_server::handler`](https://docs.rs/a2a-server-lf/latest/a2a_server/handler/index.html) |
 | `TaskStore`, `InMemoryTaskStore` | `a2a-server-lf` | [`a2a_server::task_store`](https://docs.rs/a2a-server-lf/latest/a2a_server/task_store/index.html) |
 | `TaskState` | `a2a-lf` | [`a2a::types`](https://docs.rs/a2a-lf/latest/a2a/types/index.html) |

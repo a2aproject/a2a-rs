@@ -34,43 +34,33 @@ the agent does not declare `tck-live-echo` or `tck-live-reject`.
 | `STREAM-LIVE-014` | 1.1 | all | should | no live exchange | #658, #660 |
 | `STREAM-LIVE-015` | 1.1 | grpc | must | no live exchange | #658 |
 | `STREAM-LIVE-016` | 1.1 | grpc | must | no live exchange | #658 |
-| `STREAM-LIVE-017` | 1.1 | all | must | no live exchange; a message to a running task is refused | #657, #658, #660 |
+| `STREAM-LIVE-017` | 1.1 | all | must | no live exchange | #658, #660 |
 | `STREAM-LIVE-018` | 1.1 | grpc | must | no live exchange | #658 |
 | `STREAM-LIVE-019` | 1.1 | grpc | should | no live exchange | #658 |
 | `PUSH-DELIV-004` | 1.1 | grpc | must | needs `tck-live-reject` | #658 |
 | `CLIENT-PARSE-011` | 1.1 | all | must | the client cannot send a live message | #658, #660 |
-
-## A message to a running task
-
-The server refuses a message to a task whose turn is still running ("task
-execution is already in progress"). Once it can admit one, the agent also has to
-accept it while it holds a task for `tck-hold-working`.
-
-| Test | A2A | Bindings | Level | Reason | Fixed by |
-| --- | --- | --- | --- | --- | --- |
-| `STREAM-MSGUPD-001` | 1.1 | all | should | message to a running task refused | #657 |
-| `STREAM-MSGUPD-002` | 1.1 | all | must | message to a running task refused | #657 |
-| `STREAM-SUB-005` | 1.1 | all | must | message to a running task refused | #657 |
-| `STREAM-SUB-006` | 1.1 | all | should | message to a running task refused | #657 |
-| `STREAM-TS-002` | 1.1 | all | must | message to a running task refused | #657 |
 
 ## User artifacts
 
 | Test | A2A | Bindings | Level | Reason | Fixed by |
 | --- | --- | --- | --- | --- | --- |
 | `CORE-USERART-010` | 1.1 | grpc, rest | must | the runner does not read `INVALID_PARAMS` in ErrorInfo as InvalidParamsError; passes on JSON-RPC | a2a-itk runner |
-| `CORE-USERART-011` | 1.1 | all | should | needs `tck-artifact-shared`: the agent cannot accept a client update to its own artifact | #657 |
 
 ## Counts
 
-Passed of run, local runs on 2026-12-12 with `ITK_ACTS_TRANSPORTS=jsonrpc,grpc,rest`.
-"Before" for 1.0 is the base commit (4cf5dc7) against a2a-itk main. "Before"
-for 1.1 is the agent serving 1.1 with its 1.1 card but none of the new
-behaviours. "After" is this change on top of the long-poll change (#716), which
-fixes `CORE-POLL-002` and `CORE-POLL-003`. No test was skipped.
+Passed of run, local runs on 2026-12-12 and 2026-12-13 with
+`ITK_ACTS_TRANSPORTS=jsonrpc,grpc,rest`. "Before" for 1.0 is the base commit
+(4cf5dc7) against a2a-itk main. "Before" for 1.1 is the agent serving 1.1 with
+its 1.1 card but none of the new behaviours. "After" is this change on top of
+the long-poll change (#716), which fixes `CORE-POLL-002` and `CORE-POLL-003`,
+and the 1.1 ITK behaviours (#719); it fixes `STREAM-MSGUPD-001`,
+`STREAM-MSGUPD-002`, `STREAM-SUB-005`, `STREAM-SUB-006`, `STREAM-TS-002` and
+`CORE-USERART-011`. `PUSH-VER-003` failed on REST in that run, as it did one
+run in four on JSON-RPC, until the push worker sent a push again after a
+closed connection. No test was skipped.
 
 | Binding | 1.0 before | 1.0 after | 1.1 before | 1.1 after |
 | --- | --- | --- | --- | --- |
-| jsonrpc | 101/101 | 102/102 | 155/186 | 168/186 |
-| grpc | 88/88 | 89/89 | 141/181 | 154/181 |
-| rest | 94/94 | 95/95 | 146/178 | 159/178 |
+| jsonrpc | 101/101 | 102/102 | 155/186 | 175/186 |
+| grpc | 88/88 | 89/89 | 141/181 | 160/181 |
+| rest | 94/94 | 95/95 | 146/178 | 165/178 |

@@ -123,13 +123,21 @@ pub(crate) fn bind(
 }
 
 /// What a continuation saves on arrival: the message first, then the
-/// updates in list order, one generation each.
+/// updates in list order, one generation each. `shared[i]` is whether the
+/// agent allowed update `i` to an artifact of its own (UA-3).
 pub(crate) fn mutations(
     message: Option<Message>,
     updates: &[TaskArtifactUpdateEvent],
+    shared: &[bool],
 ) -> Vec<Mutation> {
     let message = message.map(Mutation::ClientMessage);
-    let updates = updates.iter().cloned().map(Mutation::ClientArtifact);
+    let updates = updates
+        .iter()
+        .zip(shared)
+        .map(|(update, shared)| match shared {
+            true => Mutation::SharedArtifact(update.clone()),
+            false => Mutation::ClientArtifact(update.clone()),
+        });
     message.into_iter().chain(updates).collect()
 }
 
@@ -233,16 +241,20 @@ mod tests {
     #[test]
     fn a_continuation_saves_the_message_then_the_updates() {
         let message = Message::new(Role::User, vec![Part::text("hi")]);
-        let saved = mutations(Some(message), &[update("t", "a"), update("t", "b")]);
+        let updates = [update("t", "a"), update("t", "b")];
+        let saved = mutations(Some(message), &updates, &[false, true]);
         let kinds: Vec<_> = saved
             .iter()
             .map(|mutation| match mutation {
                 Mutation::ClientMessage(_) => "message".to_string(),
                 Mutation::ClientArtifact(update) => update.artifact.artifact_id.clone(),
+                Mutation::SharedArtifact(update) => {
+                    format!("{}, shared", update.artifact.artifact_id)
+                }
                 other => panic!("{other:?}"),
             })
             .collect();
-        assert_eq!(kinds, ["message", "a", "b"]);
-        assert_eq!(mutations(None, &[update("t", "a")]).len(), 1);
+        assert_eq!(kinds, ["message", "a", "b, shared"]);
+        assert_eq!(mutations(None, &[update("t", "a")], &[false]).len(), 1);
     }
 }
