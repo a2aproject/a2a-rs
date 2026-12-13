@@ -1036,8 +1036,11 @@ async fn drive_execution(
                         match create_task(&runtime, pending, first).await {
                             Ok((created, committed)) => {
                                 if opens {
+                                    // With its snapshot: the caller this wakes may reply
+                                    // at once, and must find the task there.
+                                    let snapshot = created.clone();
                                     let created = StreamResponse::Task(created);
-                                    active.publish(Ok(&created), None).await;
+                                    active.publish(Ok(&created), Some(snapshot)).await;
                                 }
                                 Ok(Some(committed))
                             }
