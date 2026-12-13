@@ -299,6 +299,31 @@ async fn a_long_poll_returns_the_task_as_it_is_at_its_timeout() {
     }
 }
 
+/// A timeout too large to add to the clock leaves the wait unbounded: the
+/// poll holds past any time, and returns when the task moves.
+#[tokio::test(start_paused = true)]
+async fn a_long_poll_with_no_timeout_waits_for_the_task_to_move() {
+    let handler = DefaultRequestHandler::new(Turns::default(), InMemoryTaskStore::new())
+        .with_long_poll_timeout(Duration::MAX);
+    let handler = Arc::new(handler);
+    let id = awaiting_input(&handler).await;
+    let v1_1 = caller(A2AVersion::V1_1);
+    let polling = tokio::spawn({
+        let (handler, v1_1, id) = (handler.clone(), v1_1.clone(), id.clone());
+        async move { handler.get_task(&v1_1, poll(&id, 4)).await }
+    });
+
+    tokio::time::sleep(HOUR).await;
+    assert!(!polling.is_finished());
+    handler
+        .send_message(&v1_1, send("done", Some(&id)))
+        .await
+        .unwrap();
+
+    let task = within(polling).await.unwrap().unwrap();
+    assert!(task.generation > Some(4), "{task:?}");
+}
+
 /// A long-poll returns at once when there is nothing to wait for: the task
 /// is past the generation or ended. A 1.0 caller never waits.
 #[tokio::test(start_paused = true)]
