@@ -534,6 +534,10 @@ impl a2a_server::AgentExecutor for ItkExecutor {
         })
     }
 
+    fn admit(&self, input: &a2a_server::InputView<'_>) -> a2a_server::Admission {
+        acts::admit(input)
+    }
+
     fn cancel(
         &self,
         ctx: a2a_server::ExecutorContext,

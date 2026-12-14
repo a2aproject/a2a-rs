@@ -11,15 +11,16 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::{RwLock, broadcast, watch};
+use tokio::sync::{RwLock, broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::compat;
+use crate::executor::{Admission, Delivery, Input, InputSender, InputView, input_channel};
 use crate::middleware::{CallContext, ServiceParams};
 use crate::pagination::{resolve_page_offset, resolve_page_size};
 use crate::task_store::{StoredTask, apply_history_length};
@@ -33,6 +34,10 @@ const EXECUTION_BUFFER_CAPACITY: usize = 32;
 /// How many of its latest task events a task's channel keeps for the streams
 /// that resume (§2.7).
 const REPLAY_CAPACITY: usize = 64;
+
+/// The most a task's channel keeps for them, as JSON: an event that does not
+/// fit is not kept, and a stream that resumes past it opens with the task.
+const REPLAY_BYTES: usize = 1 << 20;
 
 /// How long a long-poll `GetTask` waits by default; see
 /// [`DefaultRequestHandler::with_long_poll_timeout`].
@@ -61,15 +66,34 @@ enum ChannelEvent {
     /// A turn starts from this task: a 1.0 stream takes it as the task the
     /// turn found, as it took a snapshot of each turn before.
     TurnStarted(Task),
-    /// The turn is over and its execution deregistered.
-    TurnEnded,
-    /// A turn's `Message` answer (§3.1.2): it ends the stream of the request
-    /// it answers. The task's other 1.1 streams skip it.
-    Answer(TurnId, Message),
+    /// A run of the turn is over: the requests whose input it ran end their
+    /// 1.0 and blocking streams, as does a stream with no request of its own.
+    /// `None`: the turn is over and its execution deregistered, which ends
+    /// them all.
+    TurnEnded(Option<Vec<RequestId>>),
+    /// A run's `Message` answer (§3.1.2): it ends the stream of each request
+    /// whose input the run ran. The task's other 1.1 streams skip it.
+    Answer(Vec<RequestId>, Message),
 }
 
-/// One turn of a task: the execution a message starts.
-type TurnId = u64;
+/// A request that starts a turn or sends an input to one. Its stream follows
+/// the runs that take its input.
+type RequestId = u64;
+
+fn new_request_id() -> RequestId {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether a stream follows the run that served `served`: its own request is
+/// one of them, or it has none and follows whatever turn it joined. Only a 1.0
+/// or blocking stream joins a run that way.
+fn follows(own: Option<RequestId>, policy: ClosePolicy, served: &[RequestId]) -> bool {
+    match own {
+        Some(own) => served.contains(&own),
+        None => policy != ClosePolicy::Terminal,
+    }
+}
 
 /// A task's channel (§2.4): one for all the task's turns and streams. It
 /// stays open while an execution runs or a stream follows the task.
@@ -77,7 +101,66 @@ struct TaskChannel {
     sender: broadcast::Sender<ChannelEvent>,
     /// The latest task events sent, for the streams that resume. Events are
     /// kept and sent, and streams resume, under its lock.
-    kept: Mutex<VecDeque<StreamResponse>>,
+    kept: Mutex<Kept>,
+}
+
+/// The task events a channel keeps: the latest, within `REPLAY_CAPACITY`
+/// events and `REPLAY_BYTES`, with no gap between them.
+#[derive(Default)]
+struct Kept {
+    events: VecDeque<StreamResponse>,
+    /// The size of each of `events`, and their sum.
+    sizes: VecDeque<usize>,
+    bytes: usize,
+}
+
+impl Kept {
+    fn clear(&mut self) {
+        self.events.clear();
+        self.sizes.clear();
+        self.bytes = 0;
+    }
+
+    fn pop_front(&mut self) {
+        self.events.pop_front();
+        self.bytes -= self.sizes.pop_front().unwrap_or(0);
+    }
+
+    /// Keeps `event`, of `size` bytes, dropping the oldest events to make
+    /// room. A whole task covers the events before it.
+    fn push(&mut self, event: StreamResponse, size: usize) {
+        if matches!(event, StreamResponse::Task(_)) || size > REPLAY_BYTES {
+            self.clear();
+        }
+        if size > REPLAY_BYTES {
+            return;
+        }
+        while self.events.len() == REPLAY_CAPACITY || self.bytes + size > REPLAY_BYTES {
+            self.pop_front();
+        }
+        self.events.push_back(event);
+        self.sizes.push_back(size);
+        self.bytes += size;
+    }
+}
+
+/// An event's size as JSON, counted as it is written.
+fn json_size(event: &StreamResponse) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // An event that will not serialize counts as far as it got.
+    let _ = serde_json::to_writer(&mut count, event);
+    count.0
 }
 
 /// The open task channels.
@@ -102,7 +185,7 @@ impl TaskChannels {
         let mut channels = self.lock();
         let held = channels.entry(task_id.to_owned()).or_insert_with(|| {
             let (sender, _) = broadcast::channel(EXECUTION_BUFFER_CAPACITY);
-            let kept = Mutex::new(VecDeque::with_capacity(REPLAY_CAPACITY));
+            let kept = Mutex::new(Kept::default());
             HeldChannel {
                 channel: Arc::new(TaskChannel { sender, kept }),
                 holds: 0,
@@ -139,7 +222,7 @@ impl ChannelHold {
         self.channel.sender.subscribe()
     }
 
-    fn kept(&self) -> MutexGuard<'_, VecDeque<StreamResponse>> {
+    fn kept(&self) -> MutexGuard<'_, Kept> {
         self.channel
             .kept
             .lock()
@@ -149,14 +232,13 @@ impl ChannelHold {
     /// Sends the event to the task's streams, and keeps a task event for the
     /// streams that resume, whether or not any stream listens now.
     fn send(&self, event: ChannelEvent) {
+        let size = match &event {
+            ChannelEvent::Item(Ok(item)) if generation_of(item).is_some() => Some(json_size(item)),
+            _ => None,
+        };
         let mut kept = self.kept();
-        if let ChannelEvent::Item(Ok(item)) = &event {
-            if generation_of(item).is_some() {
-                if kept.len() == REPLAY_CAPACITY {
-                    kept.pop_front();
-                }
-                kept.push_back(item.clone());
-            }
+        if let (ChannelEvent::Item(Ok(item)), Some(size)) = (&event, size) {
+            kept.push(item.clone(), size);
         }
         if self.channel.sender.receiver_count() > 0 {
             let _ = self.channel.sender.send(event);
@@ -174,7 +256,7 @@ impl ChannelHold {
         Option<Vec<StreamResponse>>,
     ) {
         let kept = self.kept();
-        (self.subscribe(), missed(&kept, seen))
+        (self.subscribe(), missed(&kept.events, seen))
     }
 }
 
@@ -222,9 +304,9 @@ enum Start {
 /// error or a lag.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClosePolicy {
-    /// At the end of its turn too: a blocking `SendMessage`.
+    /// At the end of its run too: a blocking `SendMessage`.
     Turn,
-    /// At an interrupted state or the end of its turn too: a 1.0 stream.
+    /// At an interrupted state or the end of its run too: a 1.0 stream.
     Interrupted,
     /// Nowhere else: a 1.1 stream carries the task's next turns (STR-2).
     Terminal,
@@ -260,14 +342,14 @@ impl Subscription {
         !self.receiver.is_empty()
     }
 
-    /// `turn` is the turn the stream's own request started, if any.
+    /// `own` is the request the stream answers, if any.
     fn into_stream(
         self,
         start: Start,
         policy: ClosePolicy,
-        turn: Option<TurnId>,
+        own: Option<RequestId>,
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-        subscription_stream(self, start, policy, turn)
+        subscription_stream(self, start, policy, own)
     }
 }
 
@@ -295,28 +377,213 @@ enum Turn {
 }
 
 struct ActiveExecution {
-    id: TurnId,
+    /// The request that started the turn.
+    id: RequestId,
     /// The task's channel, which the turn publishes to.
     channel: ChannelHold,
     state: RwLock<ActiveExecutionState>,
     /// The running turn's `ExecutorContext::cancel`.
     cancel: CancellationToken,
     turn: watch::Sender<Turn>,
+    /// Where an input for the running turn goes: to its driver, which saves
+    /// it in order with the executor's events.
+    requests: mpsc::UnboundedSender<InputRequest>,
+    /// The driver's end of `requests`, until it takes it.
+    intake: Mutex<Option<mpsc::UnboundedReceiver<InputRequest>>>,
+}
+
+/// An input for a running turn, which its driver saves and delivers.
+struct Submission {
+    input: Input,
+    mutations: Vec<Mutation>,
+    precondition: Precondition,
+    delivery: Delivery,
+    /// The request's push config, saved before the input so the webhook gets
+    /// the input's own events.
+    push_config: Option<TaskPushNotificationConfig>,
+}
+
+/// A [`Submission`] on its way to the driver.
+struct InputRequest {
+    submission: Submission,
+    reply: oneshot::Sender<InputReply>,
+    claim: Claim,
+}
+
+/// Who has an input request: nobody yet, its driver, or its caller, who gave
+/// up. The first to take it has it, so an input is saved if and only if its
+/// caller waits for the answer.
+#[derive(Clone, Default)]
+struct Claim(Arc<AtomicU8>);
+
+impl Claim {
+    const OPEN: u8 = 0;
+    const DRIVER: u8 = 1;
+    const GAVE_UP: u8 = 2;
+
+    /// The driver takes the request: false if its caller gave up first.
+    fn take(&self) -> bool {
+        self.set_if_open(Self::DRIVER)
+    }
+
+    /// The caller gives up: false if the driver has the request, which it
+    /// answers.
+    fn give_up(&self) -> bool {
+        self.set_if_open(Self::GAVE_UP)
+    }
+
+    fn set_if_open(&self, to: u8) -> bool {
+        let open = Self::OPEN;
+        let taken = self
+            .0
+            .compare_exchange(open, to, Ordering::AcqRel, Ordering::Acquire);
+        taken.is_ok()
+    }
+}
+
+/// A caller's side of an input request that ends however its call does.
+struct GiveUpOnDrop(Claim);
+
+impl Drop for GiveUpOnDrop {
+    fn drop(&mut self) {
+        self.0.give_up();
+    }
+}
+
+enum InputReply {
+    /// The task as saved, or why the input was not.
+    Saved(Box<Result<Task, A2AError>>),
+    /// The turn ended before it could take the input.
+    Over,
+}
+
+/// What a turn's driver takes in besides the executor's events.
+struct Intake {
+    requests: mpsc::UnboundedReceiver<InputRequest>,
+    /// Feeds the running executor's `ExecutorContext::inputs`.
+    inputs: InputSender,
+    /// The request whose input started the running executor.
+    starter: RequestId,
+    /// The requests whose input went to the running executor live.
+    delivered: Vec<RequestId>,
+    /// Saved for the executor after this one, in the order saved.
+    next: Vec<Input>,
+    /// What the request saved, which the driver publishes before the first
+    /// run's events. The message's `MessageUpdate` reaches the task's streams
+    /// ahead of the turn's events (§2.6); `compat` keeps it from 1.0 callers.
+    opening: Vec<StreamResponse>,
+}
+
+impl Intake {
+    /// The requests the running executor serves: the one that started it, and
+    /// those whose live input it has read, which is all but `unread`.
+    fn served(&self, unread: &[RequestId]) -> Vec<RequestId> {
+        let taken = self.delivered.iter().filter(|id| !unread.contains(id));
+        std::iter::once(self.starter)
+            .chain(taken.copied())
+            .collect()
+    }
+
+    /// As [`served`](Self::served), for the executor as it runs.
+    fn served_now(&self) -> Vec<RequestId> {
+        self.served(&self.inputs.unread_origins())
+    }
 }
 
 impl ActiveExecution {
     /// `snapshot` is `None` for a task its first event has yet to create.
     fn new(channel: ChannelHold, snapshot: Option<Task>) -> Arc<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (requests, intake) = mpsc::unbounded_channel();
         Arc::new(Self {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            id: new_request_id(),
             channel,
             state: RwLock::new(ActiveExecutionState {
                 snapshot_task: snapshot,
             }),
             cancel: CancellationToken::new(),
             turn: watch::Sender::new(Turn::Working),
+            requests,
+            intake: Mutex::new(Some(intake)),
         })
+    }
+
+    /// The driver's end of the input requests. Once only.
+    fn take_intake(&self) -> mpsc::UnboundedReceiver<InputRequest> {
+        let mut intake = self.intake.lock().unwrap_or_else(PoisonError::into_inner);
+        intake.take().expect("an execution has one driver")
+    }
+
+    /// The turn goes back to work when its driver runs the executor again,
+    /// for input that arrived while the last run ended. A reply that waited
+    /// for the turn to give way is then input to a turn that works.
+    fn resume_work(&self) {
+        self.turn.send_if_modified(|turn| {
+            let resumed = matches!(*turn, Turn::Asked | Turn::Published { .. });
+            if resumed {
+                *turn = Turn::Working;
+            }
+            resumed
+        });
+    }
+
+    /// Has the turn's driver save the input and deliver it, and waits for
+    /// that, until `deadline` at most: a caller that gave up has its input
+    /// left unsaved. Once the driver has the input, it is saved and the
+    /// caller is told so, however long that takes. The task as saved, or
+    /// `None` if the turn ended first: it takes no input, and nothing is
+    /// saved.
+    async fn submit(
+        &self,
+        submission: Submission,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Task>, A2AError> {
+        let too_late = || {
+            crate::sanitized_internal_error("the turn took no input before the caller's deadline")
+        };
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(too_late());
+        }
+        let (reply, mut answer) = oneshot::channel();
+        let claim = Claim::default();
+        let _gives_up = GiveUpOnDrop(claim.clone());
+        let request = InputRequest {
+            submission,
+            reply,
+            claim: claim.clone(),
+        };
+        let in_progress = || {
+            A2AError::invalid_request(format!(
+                "task execution is already in progress: {}",
+                self.channel.task_id
+            ))
+        };
+        if self.requests.send(request).is_err() {
+            // The driver closed its end, after it deregistered the execution,
+            // or its executor panicked.
+            return match *self.turn.borrow() {
+                Turn::Over => Ok(None),
+                _ => Err(in_progress()),
+            };
+        }
+        let answer = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, &mut answer).await {
+                Ok(answer) => answer,
+                Err(_) => {
+                    if claim.give_up() {
+                        return Err(too_late());
+                    }
+                    // The driver has it: the answer is on its way.
+                    answer.await
+                }
+            },
+            None => answer.await,
+        };
+        match answer {
+            Ok(InputReply::Saved(saved)) => (*saved).map(Some),
+            Ok(InputReply::Over) => Ok(None),
+            // The driver is gone with the request: its executor panicked.
+            Err(_) => Err(in_progress()),
+        }
     }
 
     /// Records where the turn stands as its executor reports a status.
@@ -395,6 +662,17 @@ impl ActiveExecution {
         result: Result<&StreamResponse, &A2AError>,
         snapshot_task: Option<Task>,
     ) {
+        self.publish_for(result, snapshot_task, &[self.id]).await;
+    }
+
+    /// As [`publish`](Self::publish), for a run that serves `served`: a
+    /// `Message` it yields answers them.
+    async fn publish_for(
+        &self,
+        result: Result<&StreamResponse, &A2AError>,
+        snapshot_task: Option<Task>,
+        served: &[RequestId],
+    ) {
         let mut state = self.state.write().await;
         // An event can be persisted before cancellation, but held up while
         // its push notification is sent. It must not restore the old snapshot
@@ -411,7 +689,9 @@ impl ActiveExecution {
         }
         // Under the lock, so events reach the channel in publishing order.
         self.channel.send(match result {
-            Ok(StreamResponse::Message(message)) => ChannelEvent::Answer(self.id, message.clone()),
+            Ok(StreamResponse::Message(message)) => {
+                ChannelEvent::Answer(served.to_vec(), message.clone())
+            }
             _ => ChannelEvent::Item(result.cloned().map_err(Clone::clone)),
         });
     }
@@ -420,7 +700,15 @@ impl ActiveExecution {
     /// ended: nothing follows its terminal event.
     async fn end_turn(&self) {
         if !self.snapshot_is_terminal().await {
-            self.channel.send(ChannelEvent::TurnEnded);
+            self.channel.send(ChannelEvent::TurnEnded(None));
+        }
+    }
+
+    /// Tells the streams of `served` that their run is over, and the turn
+    /// goes on with another.
+    async fn end_run(&self, served: Vec<RequestId>) {
+        if !self.snapshot_is_terminal().await {
+            self.channel.send(ChannelEvent::TurnEnded(Some(served)));
         }
     }
 
@@ -651,8 +939,8 @@ struct SubscriptionState {
     /// already in what the stream has.
     from: i64,
     policy: ClosePolicy,
-    /// The turn the stream's own request started, whose answer ends it.
-    turn: Option<TurnId>,
+    /// The request the stream answers, if it has one.
+    own: Option<RequestId>,
     done: bool,
 }
 
@@ -855,7 +1143,7 @@ fn subscription_stream(
     subscription: Subscription,
     start: Start,
     policy: ClosePolicy,
-    turn: Option<TurnId>,
+    own: Option<RequestId>,
 ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
     let (snapshot_task, from, replay) = match start {
         Start::Snapshot(task) => {
@@ -875,7 +1163,7 @@ fn subscription_stream(
             replay: replay.into(),
             from,
             policy,
-            turn,
+            own,
             done: false,
         },
         |mut state| async move {
@@ -910,11 +1198,11 @@ fn subscription_stream(
                         return Some((result, state));
                     }
                     // §3.1.2: a Message answer is "exactly one Message object
-                    // and then close immediately", for the request it answers;
-                    // a 1.0 stream follows that one turn and ends at it too. A
-                    // 1.1 stream of another request skips it: the task goes on.
-                    Ok(ChannelEvent::Answer(turn, message)) => {
-                        if state.policy == ClosePolicy::Terminal && state.turn != Some(turn) {
+                    // and then close immediately", for the requests it
+                    // answers. A stream of another request skips it: the task
+                    // goes on.
+                    Ok(ChannelEvent::Answer(served, message)) => {
+                        if !follows(state.own, state.policy, &served) {
                             continue;
                         }
                         state.done = true;
@@ -928,7 +1216,12 @@ fn subscription_stream(
                         state.from = task.generation.unwrap_or(0);
                         return Some((Ok(StreamResponse::Task(task)), state));
                     }
-                    Ok(ChannelEvent::TurnEnded) if state.policy != ClosePolicy::Terminal => {
+                    Ok(ChannelEvent::TurnEnded(served))
+                        if state.policy != ClosePolicy::Terminal
+                            && served
+                                .as_ref()
+                                .is_none_or(|served| follows(state.own, state.policy, served)) =>
+                    {
                         return None;
                     }
                     Ok(_) => continue,
@@ -990,15 +1283,148 @@ fn for_version(
         .boxed()
 }
 
+/// A push config saved for a request that may still be refused.
+struct SavedConfig {
+    task_id: String,
+    /// The id the store gave a config that named none: no other call can have
+    /// set it. A config the request named stays, as a call may have set it
+    /// meanwhile, and an undo would overwrite or revive that.
+    made: Option<String>,
+}
+
+impl SavedConfig {
+    /// Deletes the config the request made: the request was refused.
+    async fn undo(self, store: &dyn crate::PushConfigStore) {
+        if let Some(id) = self.made {
+            let _ = store.delete(&self.task_id, &id).await;
+        }
+    }
+}
+
+async fn save_push_config(
+    store: &dyn crate::PushConfigStore,
+    worker: Option<&crate::push::PushWorker>,
+    config: TaskPushNotificationConfig,
+) -> Result<SavedConfig, A2AError> {
+    let named = config.id.is_some();
+    let saved = store.save(config).await?;
+    // A config set again starts with no failures counted.
+    if let (Some(worker), Some(id)) = (worker, &saved.id) {
+        worker.reset(&saved.task_id, id);
+    }
+    let made = saved.id.filter(|_| !named);
+    Ok(SavedConfig {
+        task_id: saved.task_id,
+        made,
+    })
+}
+
+/// Saves an input for the running turn as the driver reads it, between the
+/// executor's events, so the task's record follows the order things arrived
+/// in, and delivers it as the agent chose (§2.8). The caller waits for the
+/// answer, unless it has gone: its input is then left alone.
+async fn serve_input(
+    runtime: &ExecutionRuntime,
+    task_id: &str,
+    active: &ActiveExecution,
+    current: &mut Option<StoredTask>,
+    intake: &mut Intake,
+    request: InputRequest,
+) {
+    let InputRequest {
+        submission,
+        reply,
+        claim,
+    } = request;
+    if reply.is_closed() || !claim.take() {
+        return;
+    }
+    let Submission {
+        mut input,
+        mutations,
+        precondition,
+        delivery,
+        push_config,
+    } = submission;
+    // First, so the input's own events reach its webhook, and a config the
+    // store refuses leaves the input unsaved.
+    let config = match push_config {
+        Some(config) => {
+            let saved = match runtime.push_config_store.as_deref() {
+                Some(store) => {
+                    save_push_config(store, runtime.push_worker.as_deref(), config).await
+                }
+                None => Err(A2AError::push_notification_not_supported()),
+            };
+            match saved {
+                Ok(config) => Some(config),
+                Err(error) => {
+                    let _ = reply.send(InputReply::Saved(Box::new(Err(error))));
+                    return;
+                }
+            }
+        }
+        None => None,
+    };
+    let store = runtime.task_store.as_ref();
+    let committed = runtime
+        .writer
+        .commit(store, task_id, current.clone(), precondition, mutations)
+        .await;
+    let committed = match committed {
+        Ok(committed) => committed,
+        Err(error) => {
+            // A refused input leaves no webhook it made.
+            if let (Some(config), Some(configs)) = (config, runtime.push_config_store.as_deref()) {
+                config.undo(configs).await;
+            }
+            let _ = reply.send(InputReply::Saved(Box::new(Err(error))));
+            return;
+        }
+    };
+    let task = committed.stored.task.clone();
+    // The message's `MessageUpdate` and the client's artifacts reach the
+    // task's streams in order with the turn's events; webhooks get the
+    // artifacts, as a new task's do.
+    for (index, event) in committed.events.iter().enumerate() {
+        let last = index + 1 == committed.events.len();
+        active.publish(Ok(event), last.then(|| task.clone())).await;
+        if matches!(event, StreamResponse::ArtifactUpdate(_)) {
+            let (configs, worker) = (&runtime.push_config_store, &runtime.push_worker);
+            queue_push(task_id, configs.as_deref(), worker.as_deref(), event).await;
+        }
+    }
+    *current = Some(committed.stored);
+    input.generation = task.generation;
+    // Before the answer: the executor finds it when the caller does.
+    match delivery {
+        Delivery::Live => {
+            intake.delivered.push(input.origin);
+            intake.inputs.send(input);
+        }
+        Delivery::NextTurn => intake.next.push(input),
+    }
+    let _ = reply.send(InputReply::Saved(Box::new(Ok(task))));
+}
+
+/// What a run of the executor leaves for the driver of its turn.
+struct Run {
+    /// The task as the run last wrote it.
+    current: Option<StoredTask>,
+    /// The run ended in a failure.
+    failed: bool,
+}
+
+/// One run of the turn's executor, with the input that arrives meanwhile.
 async fn drive_execution(
-    runtime: ExecutionRuntime,
-    task_id: TaskId,
-    active: Arc<ActiveExecution>,
+    runtime: &ExecutionRuntime,
+    task_id: &TaskId,
+    active: &Arc<ActiveExecution>,
     exec_ctx: crate::ExecutorContext,
     mut pending: Option<PendingTask>,
     known: Option<StoredTask>,
-) {
-    let _abandon = AbandonOnDrop(Arc::clone(&active));
+    intake: &mut Intake,
+) -> Run {
     let context_id = exec_ctx.context_id.clone();
     // The task as this execution last wrote it: the next write goes over it.
     let mut current = known;
@@ -1007,7 +1433,17 @@ async fn drive_execution(
     // §3.1.2: a response is one Message, or a Task and its updates, not both.
     let (mut answered, mut tracked) = (false, false);
 
-    while let Some(result) = stream.next().await {
+    loop {
+        let result = tokio::select! {
+            next = stream.next() => match next {
+                Some(result) => result,
+                None => break,
+            },
+            Some(request) = intake.requests.recv() => {
+                serve_input(runtime, task_id, active, &mut current, intake, request).await;
+                continue;
+            }
+        };
         if active.snapshot_is_terminal().await {
             break;
         }
@@ -1033,7 +1469,7 @@ async fn drive_execution(
                         // follow the task as created, at generation 1. Never pushed.
                         let opens = !matches!(first, Mutation::Snapshot(_))
                             || !pending.artifact_updates.is_empty();
-                        match create_task(&runtime, pending, first).await {
+                        match create_task(runtime, pending, first).await {
                             Ok((created, committed)) => {
                                 if opens {
                                     // With its snapshot: the caller this wakes may reply
@@ -1051,7 +1487,7 @@ async fn drive_execution(
                         .writer
                         .commit(
                             runtime.task_store.as_ref(),
-                            &task_id,
+                            task_id,
                             current.clone(),
                             Precondition::Open,
                             vec![mutation],
@@ -1062,7 +1498,7 @@ async fn drive_execution(
                 match committed {
                     Ok(committed) => {
                         if let Some(committed) = &committed {
-                            publish_client_artifacts(&runtime, &task_id, &active, committed).await;
+                            publish_client_artifacts(runtime, task_id, active, committed).await;
                         }
                         // The event as stored, stamped with its generation.
                         let event = match committed {
@@ -1074,9 +1510,15 @@ async fn drive_execution(
                             None => event,
                         };
                         let snapshot = current.as_ref().map(|current| current.task.clone());
-                        active.publish(Ok(&event), snapshot).await;
+                        // A `Message` answers the requests this run serves.
+                        let served = if message {
+                            intake.served_now()
+                        } else {
+                            Vec::new()
+                        };
+                        active.publish_for(Ok(&event), snapshot, &served).await;
                         queue_push(
-                            &task_id,
+                            task_id,
                             runtime.push_config_store.as_deref(),
                             runtime.push_worker.as_deref(),
                             &event,
@@ -1105,18 +1547,19 @@ async fn drive_execution(
     if failure.is_none() && pending.is_some() && !answered {
         failure = Some(A2AError::invalid_agent_response());
     }
+    let failed = failure.is_some();
     if let Some(error) = failure {
         // A new task its first event never created has nothing to fail.
         let failed = match pending {
             Some(_) => None,
-            None => fail_task(&runtime, &task_id, &context_id, &error).await,
+            None => fail_task(runtime, task_id, &context_id, &error).await,
         };
         let snapshot = failed.as_ref().map(|failed| failed.stored.task.clone());
         active.publish(Err(&error), snapshot).await;
         // §4.3.3: the webhook learns the task ended.
         if let Some(failed) = failed {
             queue_push(
-                &task_id,
+                task_id,
                 runtime.push_config_store.as_deref(),
                 runtime.push_worker.as_deref(),
                 failed.event(),
@@ -1125,7 +1568,119 @@ async fn drive_execution(
         }
     }
 
+    Run { current, failed }
+}
+
+/// Drives a turn: its executor, and the executor again with the input that was
+/// saved while it ran and went unread, or was left for the next turn, for as
+/// long as there is some and the task is open. An input that arrives as the
+/// turn ends is not lost: the caller finds the execution gone and starts the
+/// next turn itself.
+async fn drive_turn(
+    runtime: ExecutionRuntime,
+    task_id: TaskId,
+    active: Arc<ActiveExecution>,
+    mut exec_ctx: crate::ExecutorContext,
+    mut pending: Option<PendingTask>,
+    mut known: Option<StoredTask>,
+    mut intake: Intake,
+) {
+    let _abandon = AbandonOnDrop(Arc::clone(&active));
+    for event in std::mem::take(&mut intake.opening) {
+        active.publish(Ok(&event), None).await;
+        // The client's artifacts reach webhooks too, as a new task's do.
+        if matches!(event, StreamResponse::ArtifactUpdate(_)) {
+            let (configs, worker) = (&runtime.push_config_store, &runtime.push_worker);
+            queue_push(&task_id, configs.as_deref(), worker.as_deref(), &event).await;
+        }
+    }
+    loop {
+        let context_id = exec_ctx.context_id.clone();
+        let run = drive_execution(
+            &runtime,
+            &task_id,
+            &active,
+            exec_ctx,
+            pending.take(),
+            known.take(),
+            &mut intake,
+        )
+        .await;
+        // Unread live input rolls into the next run: it is already saved.
+        let unread = intake.inputs.close();
+        let unread_origins: Vec<_> = unread.iter().map(|input| input.origin).collect();
+        let served = intake.served(&unread_origins);
+        let mut carried = std::mem::take(&mut intake.next);
+        carried.extend(unread);
+        carried.sort_by_key(|input| input.generation);
+        // A task that ended, or that a cancel is ending or has deregistered,
+        // takes no more turns.
+        let open = !run.failed
+            && !active.cancel.is_cancelled()
+            && !active.snapshot_is_terminal().await
+            && *active.turn.borrow() != Turn::Over;
+        if !open || carried.is_empty() || run.current.is_none() {
+            break;
+        }
+        // The task as stored, read once a cancel that is committing has
+        // finished: a canceled task takes no more runs, though the turn has
+        // not been told yet.
+        let stored = match runtime
+            .writer
+            .read(runtime.task_store.as_ref(), &task_id)
+            .await
+        {
+            Ok(Some(stored)) if !stored.task.status.state.is_terminal() => stored,
+            Ok(_) => break,
+            // The input is saved: the run goes on from the task as last written.
+            Err(error) => match run.current.clone() {
+                Some(current) => {
+                    tracing::warn!(%task_id, %error, "task unreadable at the next run");
+                    current
+                }
+                None => break,
+            },
+        };
+        let first = carried.remove(0);
+        let (sender, inputs) = input_channel();
+        intake.starter = first.origin;
+        intake.delivered = carried.iter().map(|input| input.origin).collect();
+        for input in carried {
+            sender.send(input);
+        }
+        intake.inputs = sender;
+        // The requests this run served are answered; the next run is another's.
+        active.end_run(served).await;
+        let mut next = crate::ExecutorContext::new(task_id.clone(), context_id);
+        next.message = first.message;
+        next.artifact_updates = first.artifact_updates;
+        next.stored_task = Some(stored.task.clone());
+        next.metadata = first.metadata;
+        next.service_params = first.service_params;
+        next.tenant = first.tenant;
+        next.cancel = active.cancel.clone();
+        next.version = first.version;
+        next.inputs = inputs;
+        exec_ctx = next;
+        known = Some(stored);
+        active.resume_work();
+    }
+
     runtime.execution_manager.finish(&task_id, &active).await;
+    turn_over(&mut intake.requests).await;
+}
+
+/// Answers the requests that arrived after the turn's last run read them:
+/// the turn took none, and a caller that waits starts the next one itself.
+/// The execution is deregistered first, so it finds the task free.
+async fn turn_over(requests: &mut mpsc::UnboundedReceiver<InputRequest>) {
+    requests.close();
+    // Not `try_recv`: a send that began before the close may still be
+    // pushing, and `recv` waits for it. Its request would be dropped
+    // unanswered, and its caller refused as if the executor had panicked.
+    while let Some(request) = requests.recv().await {
+        let _ = request.reply.send(InputReply::Over);
+    }
 }
 
 /// Transport-agnostic request handler interface.
@@ -1570,10 +2125,12 @@ impl DefaultRequestHandler {
         let moved =
             |task: &Task| task.generation.unwrap_or(0) > awaited || task.status.state.is_terminal();
         let now = Instant::now();
-        // A margin before the caller's deadline, if that comes first.
+        // A margin before the caller's deadline, if that comes first: a
+        // second, or half the time left if that is less, so a short deadline
+        // still waits.
         let deadline = deadline.map(|deadline| {
-            let cut = deadline.checked_sub(LONG_POLL_DEADLINE_MARGIN);
-            cut.unwrap_or(now)
+            let left = deadline.saturating_duration_since(now);
+            deadline - LONG_POLL_DEADLINE_MARGIN.min(left / 2)
         });
         let until = match (now.checked_add(self.long_poll_timeout), deadline) {
             (Some(timeout), Some(deadline)) => Some(timeout.min(deadline)),
@@ -1692,6 +2249,99 @@ impl DefaultRequestHandler {
         Ok(Some(config))
     }
 
+    /// Asks the agent about each input of a request to `task`, in order: the
+    /// message, then the artifact updates. How the request is delivered, live
+    /// only if each input was accepted live, and for each update whether the
+    /// agent allowed it to an artifact of its own. The first decline is the
+    /// error, with nothing saved.
+    fn admit_inputs(
+        &self,
+        message: Option<&Message>,
+        updates: &[TaskArtifactUpdateEvent],
+        task: &Task,
+        turn_running: bool,
+    ) -> Result<(Delivery, Vec<bool>), A2AError> {
+        let mut delivery = Delivery::Live;
+        let mut shared = Vec::with_capacity(updates.len());
+        let messages = message.map(|message| InputView::of_message(task, turn_running, message));
+        let updates = updates
+            .iter()
+            .map(|update| InputView::of_artifact_update(task, turn_running, update));
+        for view in messages.into_iter().chain(updates) {
+            match self.executor.admit(&view) {
+                Admission::Accept(Delivery::Live) => {}
+                Admission::Accept(Delivery::NextTurn) => delivery = Delivery::NextTurn,
+                Admission::Decline(error) => return Err(error),
+            }
+            if view.artifact_update().is_some() {
+                shared.push(view.crosses_roles());
+            }
+        }
+        Ok((delivery, shared))
+    }
+
+    /// A 1.1 caller's input to a task whose turn runs. The agent decides; the
+    /// turn's driver saves it in order with the executor's events and
+    /// delivers it as the agent chose. The response opens with the task as
+    /// saved and follows the task. `None` if the turn ended before it took
+    /// the input, which then starts the next turn.
+    async fn input_to_running_turn(
+        &self,
+        ctx: &CallContext,
+        req: &SendMessageRequest,
+        active: &ActiveExecution,
+        if_generation_match: Option<i64>,
+        policy: ClosePolicy,
+    ) -> Result<Option<StartedExecution>, A2AError> {
+        let (task, _, _) = self
+            .prepare_task_for_execution(req, if_generation_match)
+            .await?;
+        let task_id = task.id.clone();
+        let artifact_updates = user_artifacts::bind(req, &task, false)?;
+        let push_config = self.request_push_config(&task_id, req, ctx.version)?;
+        let (delivery, shared) =
+            self.admit_inputs(req.message.as_ref(), &artifact_updates, &task, true)?;
+        // Before the input is saved: the response misses nothing after it.
+        let events = self.execution_manager.subscribe(&task_id);
+        let own = new_request_id();
+        let input = Input {
+            message: req.message.clone(),
+            artifact_updates: artifact_updates.clone(),
+            generation: None,
+            metadata: req.metadata.clone(),
+            service_params: ctx.service_params.clone(),
+            tenant: req.tenant.clone(),
+            version: ctx.version,
+            origin: own,
+        };
+        let mutations = user_artifacts::mutations(req.message.clone(), &artifact_updates, &shared);
+        // The turn writes meanwhile: the task is checked, not its version.
+        let precondition = match if_generation_match {
+            Some(generation) => Precondition::OpenAt(generation),
+            None => Precondition::Open,
+        };
+        // The driver saves the push config with the input, and drops both if
+        // the input is refused.
+        let submission = Submission {
+            input,
+            mutations,
+            precondition,
+            delivery,
+            push_config,
+        };
+        let saved = active.submit(submission, ctx.deadline).await?;
+        let Some(task) = saved else {
+            return Ok(None);
+        };
+        // The response opens with `task`, which covers the input.
+        let from = task.generation.unwrap_or(0);
+        let opening = stream::iter([Ok(StreamResponse::Task(task.clone()))]);
+        let events = opening
+            .chain(events.into_stream(Start::After(from), policy, Some(own)))
+            .boxed();
+        Ok(Some((task_id, task, events)))
+    }
+
     async fn start_execution(
         &self,
         ctx: &CallContext,
@@ -1735,14 +2385,33 @@ impl DefaultRequestHandler {
                     // A task its first event has yet to create is not found,
                     // which the read below reports.
                     if active.has_task().await && !active.gave_way().await {
-                        // A stale generation is refused as such, not as busy.
-                        if let Some(expected) = if_generation_match {
-                            let task = self.load_task(task_id).await?;
-                            check_generation(&task, expected)?;
+                        // The agent decides on a 1.1 caller's input to a turn
+                        // that runs. A turn that ended meanwhile is gone: the
+                        // input starts the next, below.
+                        let abandoned = *active.turn.borrow() == Turn::Abandoned;
+                        if compat::admits_input_while_running(ctx.version) && !abandoned {
+                            let started = self
+                                .input_to_running_turn(
+                                    ctx,
+                                    &req,
+                                    &active,
+                                    if_generation_match,
+                                    policy,
+                                )
+                                .await?;
+                            if let Some(started) = started {
+                                return Ok(started);
+                            }
+                        } else {
+                            // A stale generation is refused as such, not as busy.
+                            if let Some(expected) = if_generation_match {
+                                let task = self.load_task(task_id).await?;
+                                check_generation(&task, expected)?;
+                            }
+                            return Err(A2AError::invalid_request(format!(
+                                "task execution is already in progress: {task_id}"
+                            )));
                         }
-                        return Err(A2AError::invalid_request(format!(
-                            "task execution is already in progress: {task_id}"
-                        )));
                     }
                 }
                 Some(admission)
@@ -1755,12 +2424,31 @@ impl DefaultRequestHandler {
         let task_id = task.id.clone();
         let artifact_updates = user_artifacts::bind(&req, &task, stored.is_none())?;
         let push_config = self.request_push_config(&task_id, &req, ctx.version)?;
+        // The agent decides on each input to a task that exists, before any
+        // is saved. A new task has none: its executor decides.
+        let shared = match &stored {
+            Some(stored) => {
+                let message = req.message.as_ref();
+                self.admit_inputs(message, &artifact_updates, &stored.task, false)?
+                    .1
+            }
+            None => vec![false; artifact_updates.len()],
+        };
         // Before the message is saved: the response misses nothing after it.
         let events = self.execution_manager.subscribe(&task_id);
         let mut accepted = Vec::new();
         // A continuation's task exists; a new one waits for its first event.
         let (task, stored_task, pending, known) = match stored {
             Some(stored) => {
+                // Before the message: a config the store refuses leaves the
+                // task as it was, for a 1.0 caller too.
+                let saved_config = match push_config {
+                    Some(config) => {
+                        let store = self.push_config_store()?;
+                        Some(save_push_config(store, self.push_worker.as_deref(), config).await?)
+                    }
+                    None => None,
+                };
                 // Saved on arrival, over the task as admitted: a message that
                 // another process saved first moved it on, and this one fails.
                 // A client's generation is checked in the same write.
@@ -1778,14 +2466,21 @@ impl DefaultRequestHandler {
                         &task_id,
                         Some(stored.clone()),
                         precondition,
-                        user_artifacts::mutations(req.message.clone(), &artifact_updates),
+                        user_artifacts::mutations(req.message.clone(), &artifact_updates, &shared),
                     )
-                    .await?;
-                // Only once the message is in: a refused one leaves no webhook.
-                if let Some(config) = push_config {
-                    let saved = self.push_config_store()?.save(config).await?;
-                    self.reset_push_failures(&saved.task_id, saved.id.as_deref());
-                }
+                    .await;
+                let committed = match committed {
+                    Ok(committed) => committed,
+                    Err(error) => {
+                        // A refused message leaves no webhook it made.
+                        if let (Some(config), Some(store)) =
+                            (saved_config, self.push_config_store.as_deref())
+                        {
+                            config.undo(store).await;
+                        }
+                        return Err(error);
+                    }
+                };
                 let task = committed.stored.task.clone();
                 accepted = committed.events;
                 (task, Some(stored.task), None, Some(committed.stored))
@@ -1805,16 +2500,10 @@ impl DefaultRequestHandler {
             .start(task_id.clone(), snapshot)
             .await?;
         drop(admission);
-        // The message's `MessageUpdate` reaches the task's streams ahead of
-        // the turn's events (§2.6); `compat` keeps it from 1.0 callers.
-        for event in &accepted {
-            active.publish(Ok(event), None).await;
-            // The client's artifacts reach webhooks too, as a new task's do.
-            if matches!(event, StreamResponse::ArtifactUpdate(_)) {
-                self.queue_push(&task_id, event).await;
-            }
-        }
+        // No await from here to the spawn: a call dropped in between would
+        // leave an execution no driver ever ends, and the task refused for good.
 
+        let (sender, inputs) = input_channel();
         let exec_ctx = crate::ExecutorContext {
             message: req.message,
             artifact_updates,
@@ -1830,6 +2519,16 @@ impl DefaultRequestHandler {
             service_params: ctx.service_params.clone(),
             tenant: req.tenant,
             cancel: active.cancel.clone(),
+            version: ctx.version,
+            inputs,
+        };
+        let intake = Intake {
+            requests: active.take_intake(),
+            inputs: sender,
+            starter: active.id,
+            delivered: Vec::new(),
+            next: Vec::new(),
+            opening: accepted,
         };
 
         let runtime = ExecutionRuntime {
@@ -1845,13 +2544,14 @@ impl DefaultRequestHandler {
         let execution_task_id = task_id.clone();
 
         tokio::spawn(async move {
-            drive_execution(
+            drive_turn(
                 runtime,
                 execution_task_id,
                 active_execution,
                 exec_ctx,
                 pending,
                 known,
+                intake,
             )
             .await;
         });
@@ -2130,6 +2830,8 @@ impl RequestHandler for DefaultRequestHandler {
             service_params: ctx.service_params.clone(),
             tenant: req.tenant,
             cancel: CancellationToken::new(),
+            version: ctx.version,
+            inputs: Default::default(),
         };
 
         let mut stream = self.executor.cancel(exec_ctx);
@@ -3222,7 +3924,7 @@ mod tests {
             match self {
                 ChannelEvent::Item(result) => result,
                 ChannelEvent::TurnStarted(_) => panic!("expected an item, got a turn start"),
-                ChannelEvent::TurnEnded => panic!("expected an item, got a turn end"),
+                ChannelEvent::TurnEnded(_) => panic!("expected an item, got a turn end"),
                 ChannelEvent::Answer(_, message) => Ok(StreamResponse::Message(message)),
             }
         }
@@ -3277,7 +3979,7 @@ mod tests {
         for generation in 1..=70 {
             hold.send(ChannelEvent::Item(Ok(working_at(generation))));
         }
-        hold.send(ChannelEvent::TurnEnded);
+        hold.send(ChannelEvent::TurnEnded(None));
         hold.send(ChannelEvent::Item(Err(A2AError::internal("failed"))));
         let answer = StreamResponse::Message(make_message());
         hold.send(ChannelEvent::Item(Ok(answer)));
@@ -3298,6 +4000,99 @@ mod tests {
         };
         assert_eq!(generation_of(&live), Some(71));
         assert!(receiver.try_recv().is_err());
+    }
+
+    fn snapshot_at(generation: i64) -> StreamResponse {
+        let status = TaskStatus::new(TaskState::Working);
+        StreamResponse::Task(Task::new("t", "c", status).with_generation(generation))
+    }
+
+    // A whole task covers the events before it, so a channel keeps it alone:
+    // a run of task snapshots does not fill the ring with copies of the task.
+    #[test]
+    fn a_whole_task_replaces_the_events_kept_before_it() {
+        let channels = Arc::new(TaskChannels::default());
+        let hold = channels.hold("t");
+        for generation in 1..=5 {
+            hold.send(ChannelEvent::Item(Ok(working_at(generation))));
+        }
+        for generation in 6..=200 {
+            hold.send(ChannelEvent::Item(Ok(snapshot_at(generation))));
+        }
+        hold.send(ChannelEvent::Item(Ok(working_at(201))));
+        hold.send(ChannelEvent::Item(Ok(working_at(202))));
+
+        let kept = hold.kept();
+        assert_eq!(
+            generations(&kept.events.iter().cloned().collect::<Vec<_>>()),
+            [200, 201, 202]
+        );
+        drop(kept);
+        // A stream one behind the task still resumes; one further back opens
+        // with the task.
+        assert_eq!(generations(&hold.resume(199).1.unwrap()), [200, 201, 202]);
+        assert!(hold.resume(150).1.is_none());
+    }
+
+    // A refused request takes back the push config it made, not one it named:
+    // another call may have set that one meanwhile.
+    #[tokio::test]
+    async fn a_refused_requests_push_config_is_deleted_only_when_it_made_it() {
+        let store = InMemoryPushConfigStore::new();
+        let made = save_push_config(
+            &store,
+            None,
+            TaskPushNotificationConfig::new("t", "http://x/"),
+        )
+        .await
+        .unwrap();
+        let id = made.made.clone().unwrap();
+        assert!(store.get("t", &id).await.is_ok());
+        made.undo(&store).await;
+        assert!(store.get("t", &id).await.is_err());
+
+        let mut named = TaskPushNotificationConfig::new("t", "http://x/");
+        named.id = Some("hook".into());
+        let named = save_push_config(&store, None, named).await.unwrap();
+        assert!(named.made.is_none());
+        named.undo(&store).await;
+        assert!(store.get("t", "hook").await.is_ok());
+    }
+
+    fn working_of(generation: i64, text: &str) -> StreamResponse {
+        let message = Message::new(Role::Agent, vec![Part::text(text)]);
+        let status = TaskStatus::new(TaskState::Working).with_message(message);
+        let update = TaskStatusUpdateEvent::new("t", "c", status);
+        StreamResponse::StatusUpdate(update.with_generation(generation))
+    }
+
+    // The ring holds a megabyte at most: the oldest events go first, an event
+    // too big to keep takes the ring with it, and a stream that resumes past
+    // what is kept opens with the task.
+    #[test]
+    fn a_channel_keeps_no_more_than_its_byte_budget() {
+        let channels = Arc::new(TaskChannels::default());
+        let hold = channels.hold("t");
+        let big = "x".repeat(REPLAY_BYTES / 4);
+        for generation in 1..=10 {
+            hold.send(ChannelEvent::Item(Ok(working_of(generation, &big))));
+        }
+        let kept = hold.kept();
+        assert!(kept.bytes <= REPLAY_BYTES, "{}", kept.bytes);
+        assert!(kept.events.len() < 4, "{}", kept.events.len());
+        assert_eq!(kept.bytes, kept.sizes.iter().sum::<usize>());
+        drop(kept);
+        assert_eq!(generations(&hold.resume(9).1.unwrap()), [10]);
+        assert!(hold.resume(2).1.is_none());
+
+        // One that does not fit is not kept; the next is, and a stream past
+        // the big one resumes from it.
+        let huge = "x".repeat(REPLAY_BYTES);
+        hold.send(ChannelEvent::Item(Ok(working_of(11, &huge))));
+        assert_eq!(hold.kept().bytes, 0);
+        hold.send(ChannelEvent::Item(Ok(working_at(12))));
+        assert_eq!(generations(&hold.resume(11).1.unwrap()), [12]);
+        assert!(hold.resume(10).1.is_none());
     }
 
     // A resume needs every generation after the caller's, with no gap.
@@ -8342,6 +9137,89 @@ mod tests {
             .err()
             .expect("a second start fails");
         assert!(error.to_string().contains("already in progress"), "{error}");
+    }
+
+    /// A message for the running turn, to hand to `submit`.
+    fn live_input() -> Submission {
+        let message = Message::new(Role::User, vec![Part::text("hi")]);
+        Submission {
+            mutations: vec![Mutation::ClientMessage(message.clone())],
+            input: Input::new(message),
+            precondition: Precondition::Open,
+            delivery: Delivery::Live,
+            push_config: None,
+        }
+    }
+
+    async fn submit(active: &ActiveExecution) -> Result<Option<Task>, A2AError> {
+        active.submit(live_input(), None).await
+    }
+
+    // A request for a turn that ended is not lost: the driver has closed its
+    // end after it deregistered the execution, and `submit` says so.
+    #[tokio::test]
+    async fn an_input_to_an_ended_turn_is_not_taken() {
+        let manager = ExecutionManager::default();
+        let active = manager.start("t-ended".into(), None).await.unwrap();
+        let requests = active.take_intake();
+        manager.finish("t-ended", &active).await;
+        drop(requests);
+        assert!(submit(&active).await.unwrap().is_none());
+    }
+
+    // A driver that is gone without finishing, as when its executor panics,
+    // leaves the turn in progress.
+    #[tokio::test]
+    async fn an_input_to_an_abandoned_turn_is_refused_as_in_progress() {
+        let manager = ExecutionManager::default();
+        let active = manager.start("t-gone".into(), None).await.unwrap();
+        drop(AbandonOnDrop(Arc::clone(&active)));
+        drop(active.take_intake());
+        let error = submit(&active).await.unwrap_err();
+        assert!(error.message.contains("already in progress"), "{error:?}");
+    }
+
+    // A request that is waiting as the driver ends is answered `Over`, not left
+    // to wait for a driver that is gone.
+    #[tokio::test]
+    async fn an_input_waiting_as_the_turn_ends_is_answered_over() {
+        let manager = ExecutionManager::default();
+        let active = manager.start("t-over".into(), None).await.unwrap();
+        let mut requests = active.take_intake();
+        let waiting = tokio::spawn({
+            let active = Arc::clone(&active);
+            async move { submit(&active).await }
+        });
+        // Queued, as the driver ends without reading it.
+        while requests.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        turn_over(&mut requests).await;
+        assert!(waiting.await.unwrap().unwrap().is_none());
+        // Nothing can be queued after it.
+        manager.finish("t-over", &active).await;
+        assert!(submit(&active).await.unwrap().is_none());
+    }
+
+    // A turn that went back to work for input is working for a reply that
+    // waited on it; one that is over stays over.
+    #[tokio::test]
+    async fn a_turn_resumes_work_unless_it_is_over() {
+        let manager = ExecutionManager::default();
+        let active = manager.start("t-work".into(), None).await.unwrap();
+        for asked in [
+            Turn::Asked,
+            Turn::Published {
+                until: Instant::now(),
+            },
+        ] {
+            active.turn.send_replace(asked);
+            active.resume_work();
+            assert!(*active.turn.borrow() == Turn::Working);
+        }
+        manager.finish("t-work", &active).await;
+        active.resume_work();
+        assert!(*active.turn.borrow() == Turn::Over);
     }
 
     /// A task, an artifact update and a status update with every 1.1 field

@@ -20,7 +20,8 @@
 use std::time::Duration;
 
 use a2a::*;
-use a2a_server::ExecutorContext;
+use a2a_server::executor::default_admission;
+use a2a_server::{Admission, Delivery, ExecutorContext, InputView};
 use futures::stream::BoxStream;
 use tokio::time::sleep;
 use tracing::info;
@@ -42,7 +43,8 @@ const LONG_RUNNING_DELAY: Duration = Duration::from_secs(1);
 const CANCEL_HEARTBEAT: Duration = Duration::from_secs(1);
 const CANCEL_HEARTBEATS: usize = 120;
 
-/// The artifact `tck-artifact-owned` writes when its argument names none.
+/// The artifact `tck-artifact-owned` and `tck-artifact-shared` write when
+/// their argument names none.
 const OWNED_ARTIFACT: &str = "agent-artifact";
 
 /// How long `tck-hold-working` holds without an argument, and the longest
@@ -120,11 +122,29 @@ fn opening(ctx: &ExecutorContext) -> Option<&str> {
     if incoming.and_then(behavior_in).is_some() {
         return incoming;
     }
-    ctx.stored_task
-        .as_ref()
-        .and_then(|task| task.history.as_ref())
-        .and_then(|history| history.first())
-        .and_then(Message::text)
+    ctx.stored_task.as_ref().and_then(opened_with)
+}
+
+/// The text of the message that opened `task`.
+fn opened_with(task: &Task) -> Option<&str> {
+    task.history.as_ref()?.first()?.text()
+}
+
+/// What this agent takes of an input to a task it works on, as
+/// `AgentExecutor::admit`: a message while `tck-hold-working` holds, and an
+/// update to the artifact `tck-artifact-shared` wrote. The rest is the
+/// default's.
+pub fn admit(input: &InputView<'_>) -> Admission {
+    let behavior = opened_with(input.task()).and_then(behavior_in);
+    match behavior.as_deref() {
+        Some("tck-hold-working") if input.turn_running() && input.message().is_some() => {
+            Admission::Accept(Delivery::Live)
+        }
+        Some("tck-artifact-shared") if input.crosses_roles() => {
+            Admission::Accept(Delivery::NextTurn)
+        }
+        _ => default_admission(input),
+    }
 }
 
 /// The first word after the behaviour's name (ACTS §11.3).
@@ -212,7 +232,7 @@ fn artifact_parts(behavior: &str) -> Option<Vec<Part>> {
 /// Serve one ACTS request, start to finish.
 pub fn run(
     behavior: String,
-    ctx: ExecutorContext,
+    mut ctx: ExecutorContext,
 ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
     Box::pin(async_stream::try_stream! {
         info!(behavior = %behavior, task_id = %ctx.task_id, "Serving ACTS behaviour");
@@ -303,12 +323,20 @@ pub fn run(
                 yield status(&ctx, TaskState::Completed, Some("tck-progress-update ok"));
             }
 
-            // A2A 1.1: holds still, so a long-poll at its generation waits.
+            // A2A 1.1: holds still, so a long-poll at its generation waits. A
+            // message sent meanwhile is saved by the server (`admit`) and read
+            // off `ctx.inputs` here, which leaves the task as it was.
             "tck-hold-working" => {
                 let cancel = ctx.cancel.clone();
-                let canceled = tokio::select! {
-                    _ = sleep(hold(&ctx)) => false,
-                    _ = cancel.cancelled() => true,
+                let mut inputs = std::mem::take(&mut ctx.inputs);
+                let held = sleep(hold(&ctx));
+                tokio::pin!(held);
+                let canceled = loop {
+                    tokio::select! {
+                        _ = &mut held => break false,
+                        _ = cancel.cancelled() => break true,
+                        Some(_) = inputs.recv() => {}
+                    }
                 };
                 if !canceled {
                     yield status(&ctx, TaskState::Completed, Some("tck-hold-working ok"));
@@ -334,17 +362,20 @@ pub fn run(
                 }
             }
 
-            // A2A 1.1: the agent writes an artifact the client may not update;
-            // the server refuses that update before this runs (UA-3).
-            "tck-artifact-owned" => {
-                let artifact_id = argument(&ctx, "tck-artifact-owned").unwrap_or(OWNED_ARTIFACT);
+            // A2A 1.1: the agent writes an artifact, and the client may update
+            // it only if the agent says so. `owned` is refused before this
+            // runs (UA-3); `shared` is accepted (`admit`) and echoed.
+            "tck-artifact-owned" | "tck-artifact-shared" => {
+                let shared = behavior == "tck-artifact-shared";
+                let artifact_id = argument(&ctx, &behavior).unwrap_or(OWNED_ARTIFACT);
                 let written = ctx
                     .stored_task
                     .iter()
                     .flat_map(|task| task.artifacts.iter().flatten())
                     .any(|artifact| artifact.artifact_id == artifact_id);
                 if said_done(&ctx) {
-                    yield status(&ctx, TaskState::Completed, Some("owned artifact complete"));
+                    let kind = if shared { "shared" } else { "owned" };
+                    yield status(&ctx, TaskState::Completed, Some(&format!("{kind} artifact complete")));
                 } else {
                     if !written {
                         yield StreamResponse::ArtifactUpdate(
@@ -356,7 +387,9 @@ pub fn run(
                             .with_last_chunk(true),
                         );
                     }
-                    yield status(&ctx, TaskState::InputRequired, Some("waiting for done"));
+                    let received = shared.then(|| artifact_received(&ctx)).flatten();
+                    let said = received.as_deref().unwrap_or("waiting for done");
+                    yield status(&ctx, TaskState::InputRequired, Some(said));
                 }
             }
 
@@ -600,5 +633,94 @@ mod tests {
         );
         let ctx = continuing(opening, Some("input please"), Some("the answer"));
         assert_eq!(outcome(ctx).await.0, TaskState::Completed);
+    }
+
+    #[tokio::test]
+    async fn artifact_shared_echoes_a_client_update_and_ends_on_done() {
+        let opening = "tck-artifact-shared core-userart-011-agent";
+        let (state, text, written) = outcome(context(Some(opening))).await;
+        assert_eq!(state, TaskState::InputRequired);
+        assert_eq!(text.as_deref(), Some("waiting for done"));
+        assert_eq!(written, ["core-userart-011-agent"]);
+
+        // The client's edit arrives with the artifact already written.
+        let mut ctx = continuing(opening, None, None);
+        let agent = Artifact::new("core-userart-011-agent", vec![Part::text("agent text")]);
+        ctx.stored_task.as_mut().unwrap().artifacts = Some(vec![agent]);
+        ctx.artifact_updates = vec![client_artifact("core-userart-011-agent", "client edit")];
+        let (state, text, written) = outcome(ctx).await;
+        assert_eq!(state, TaskState::InputRequired);
+        assert_eq!(text.as_deref(), Some("artifact-received:client edit"));
+        assert!(written.is_empty(), "the agent writes it once");
+
+        let ctx = continuing(opening, None, Some("done"));
+        assert_eq!(outcome(ctx).await.0, TaskState::Completed);
+    }
+
+    fn working(opening: &str) -> Task {
+        let opened = Message::new(Role::User, vec![Part::text(opening)]);
+        Task::new("t", "c", TaskStatus::new(TaskState::Working)).with_history(vec![opened])
+    }
+
+    fn user_says(text: &str) -> Message {
+        Message::new(Role::User, vec![Part::text(text)])
+    }
+
+    #[test]
+    fn admit_takes_a_message_live_only_while_hold_working_holds() {
+        let held = working("tck-hold-working 8000 message update");
+        let message = user_says("a message while the task is working");
+        let admission = |task, running| admit(&InputView::of_message(task, running, &message));
+        assert!(matches!(
+            admission(&held, true),
+            Admission::Accept(Delivery::Live)
+        ));
+        assert!(matches!(
+            admission(&held, false),
+            Admission::Accept(Delivery::NextTurn)
+        ));
+        // Any other behaviour keeps the default: no input while it runs.
+        let other = working("tck-long-running");
+        assert!(matches!(admission(&other, true), Admission::Decline(_)));
+    }
+
+    #[test]
+    fn admit_takes_an_update_to_the_shared_artifact_only() {
+        let edit = client_artifact("core-userart-011-agent", "client edit");
+        let with_artifact = |opening| {
+            let mut task = working(opening);
+            let agent = Artifact::new("core-userart-011-agent", vec![Part::text("agent text")]);
+            task.artifacts = Some(vec![agent]);
+            task
+        };
+        let shared = with_artifact("tck-artifact-shared core-userart-011-agent");
+        let admission = admit(&InputView::of_artifact_update(&shared, false, &edit));
+        assert!(matches!(admission, Admission::Accept(Delivery::NextTurn)));
+
+        let owned = with_artifact("tck-artifact-owned core-userart-011-agent");
+        let admission = admit(&InputView::of_artifact_update(&owned, false, &edit));
+        assert!(matches!(admission, Admission::Decline(_)));
+    }
+
+    #[tokio::test]
+    async fn hold_working_reads_the_messages_sent_while_it_holds() {
+        use futures::{FutureExt, StreamExt};
+        let (sender, inputs) = a2a_server::executor::input_channel();
+        let mut ctx = context(Some("tck-hold-working 60000"));
+        ctx.inputs = inputs;
+        let cancel = ctx.cancel.clone();
+        sender.send(a2a_server::Input::new(user_says("while holding")));
+
+        let mut events = run("tck-hold-working".to_string(), ctx);
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(StreamResponse::StatusUpdate(_)))
+        ));
+        // The hold goes on, and the message is the agent's by now.
+        assert!(events.next().now_or_never().is_none());
+        assert!(sender.close().is_empty());
+
+        cancel.cancel();
+        assert!(events.next().await.is_none());
     }
 }

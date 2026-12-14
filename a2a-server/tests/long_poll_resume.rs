@@ -355,7 +355,8 @@ async fn a_long_poll_returns_at_once_with_nothing_to_wait_for() {
 }
 
 /// A long-poll returns a second before the caller's deadline, if that comes
-/// before its timeout, and at once if the deadline is nearer than that.
+/// before its timeout; with less than two seconds left, half of what is left,
+/// so a short deadline still waits; and at once with none.
 #[tokio::test(start_paused = true)]
 async fn a_long_poll_returns_a_second_before_the_callers_deadline() {
     let handler = DefaultRequestHandler::new(Turns::default(), InMemoryTaskStore::new());
@@ -363,7 +364,8 @@ async fn a_long_poll_returns_a_second_before_the_callers_deadline() {
     for (deadline, waits) in [
         (Duration::from_secs(5), Duration::from_secs(4)),
         (Duration::from_secs(60), Duration::from_secs(30)),
-        (Duration::from_millis(500), Duration::ZERO),
+        (Duration::from_millis(1500), Duration::from_millis(750)),
+        (Duration::from_millis(500), Duration::from_millis(250)),
         (Duration::ZERO, Duration::ZERO),
     ] {
         let start = Instant::now();

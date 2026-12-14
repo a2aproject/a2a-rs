@@ -47,6 +47,12 @@ pub fn checks_if_generation_match(version: A2AVersion) -> bool {
     version >= A2AVersion::V1_1
 }
 
+/// Whether the agent may take a message that arrives while a turn of its task
+/// runs (`AgentExecutor::admit`). A 1.0 caller's is refused as in progress.
+pub fn admits_input_while_running(version: A2AVersion) -> bool {
+    version >= A2AVersion::V1_1
+}
+
 /// The order of a `ListTasks` page.
 pub fn list_tasks_order(version: A2AVersion) -> TaskOrder {
     if version >= A2AVersion::V1_1 {
@@ -308,6 +314,12 @@ mod tests {
     fn test_only_1_1_checks_if_generation_match() {
         assert!(!checks_if_generation_match(V1_0));
         assert!(checks_if_generation_match(V1_1));
+    }
+
+    #[test]
+    fn test_only_1_1_admits_input_while_a_turn_runs() {
+        assert!(!admits_input_while_running(V1_0));
+        assert!(admits_input_while_running(V1_1));
     }
 
     #[test]
