@@ -49,26 +49,37 @@ use itk_proto::{Instruction, call_agent::Behavior, instruction::Step};
 // Agent card
 // ---------------------------------------------------------------------------
 
+/// The A2A versions the agent serves, newest first, as the card lists them.
+const PROTOCOL_VERSIONS: [A2AVersion; 2] = [A2AVersion::V1_1, A2AVersion::V1_0];
+
 fn build_agent_card(http_port: u16, grpc_port: u16) -> AgentCard {
+    let bindings = [
+        (
+            format!("http://127.0.0.1:{http_port}/jsonrpc"),
+            TRANSPORT_PROTOCOL_JSONRPC,
+        ),
+        (
+            format!("http://127.0.0.1:{http_port}/rest"),
+            TRANSPORT_PROTOCOL_HTTP_JSON,
+        ),
+        (
+            format!("http://127.0.0.1:{grpc_port}"),
+            TRANSPORT_PROTOCOL_GRPC,
+        ),
+    ];
+    // One entry per binding and version, sharing the URL: an entry serves
+    // only the version it names.
+    let interfaces = bindings.iter().flat_map(|(url, binding)| {
+        PROTOCOL_VERSIONS.map(|version| {
+            AgentInterface::new(url.clone(), *binding).with_protocol_version(version.as_str())
+        })
+    });
     let mut card = AgentCard::new(
         "ITK Rust v1.0 Agent",
         "Multi-transport Rust agent for ITK traversal verification.",
         "1.0.0",
     )
-    .with_supported_interfaces(vec![
-        AgentInterface::new(
-            format!("http://127.0.0.1:{http_port}/jsonrpc"),
-            TRANSPORT_PROTOCOL_JSONRPC,
-        ),
-        AgentInterface::new(
-            format!("http://127.0.0.1:{http_port}/rest"),
-            TRANSPORT_PROTOCOL_HTTP_JSON,
-        ),
-        AgentInterface::new(
-            format!("http://127.0.0.1:{grpc_port}"),
-            TRANSPORT_PROTOCOL_GRPC,
-        ),
-    ])
+    .with_supported_interfaces(interfaces.collect())
     .with_capabilities(acts::capabilities())
     .with_default_input_modes(vec![
         "text/plain".to_string(),
@@ -562,6 +573,7 @@ impl ItkHandler {
         // those operations. Withholding the push store still matters: it is
         // what leaves nothing to save configs into when push is not advertised.
         let mut inner = DefaultRequestHandler::new(ItkExecutor, InMemoryTaskStore::new())
+            .with_protocol_versions(PROTOCOL_VERSIONS)
             .with_capabilities(card.capabilities.clone())
             .with_default_input_modes(card.default_input_modes.clone());
         if advertises_push {
@@ -736,13 +748,20 @@ fn http_router(
     //
     // Use canonical non-trailing prefixes.
     // Normalize before routing so both trailing-slash conventions reach the same handler.
+    // A GET on either prefix, the interface URL, also answers with the card (§8.1).
     let jsonrpc_sub = Router::new()
         .merge(a2a_server::jsonrpc::jsonrpc_router(handler.clone()))
+        .merge(a2a_server::agent_card::agent_card_root_router(
+            card_producer.clone(),
+        ))
         .merge(a2a_server::agent_card::agent_card_router(
             card_producer.clone(),
         ));
     let rest_sub = Router::new()
         .merge(a2a_server::rest::rest_router(handler.clone()))
+        .merge(a2a_server::agent_card::agent_card_root_router(
+            card_producer.clone(),
+        ))
         .merge(a2a_server::agent_card::agent_card_router(
             card_producer.clone(),
         ));
@@ -845,6 +864,8 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":1,"method":"ListTasks","params":{}}"#,
             ),
             ("GET", "/rest/tasks", ""),
+            ("GET", "/jsonrpc", ""),
+            ("GET", "/rest", ""),
             ("GET", "/.well-known/agent-card.json", ""),
             ("GET", "/jsonrpc/.well-known/agent-card.json", ""),
             ("GET", "/rest/.well-known/agent-card.json", ""),
@@ -874,5 +895,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_card_lists_every_binding_at_1_0_and_1_1() {
+        let card = build_agent_card(8080, 8081);
+        for binding in [
+            TRANSPORT_PROTOCOL_JSONRPC,
+            TRANSPORT_PROTOCOL_HTTP_JSON,
+            TRANSPORT_PROTOCOL_GRPC,
+        ] {
+            let interfaces = card
+                .supported_interfaces
+                .iter()
+                .filter(|interface| interface.protocol_binding == binding);
+            let versions: Vec<_> = interfaces.map(|i| i.protocol_version.as_str()).collect();
+            assert_eq!(versions, ["1.1", "1.0"], "{binding}");
+        }
+        assert_eq!(card.capabilities.user_artifacts, Some(true));
+    }
+
+    /// A JSON-RPC `GetTask` for a task that does not exist, as `version`.
+    async fn get_task_as(version: &str) -> i64 {
+        let card = build_agent_card(8080, 8081);
+        let app = http_router(
+            Arc::new(ItkHandler::new(card.clone())),
+            Arc::new(StaticAgentCard::new(card)),
+        );
+        let request = Request::builder()
+            .method("POST")
+            .uri("/jsonrpc")
+            .header("Content-Type", "application/json")
+            .header("A2A-Version", version)
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"none"}}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        body["error"]["code"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("{body}"))
+    }
+
+    #[tokio::test]
+    async fn the_agent_serves_1_0_and_1_1_and_refuses_other_versions() {
+        const TASK_NOT_FOUND: i64 = -32001;
+        const VERSION_NOT_SUPPORTED: i64 = -32009;
+        assert_eq!(get_task_as("1.0").await, TASK_NOT_FOUND);
+        assert_eq!(get_task_as("1.1").await, TASK_NOT_FOUND);
+        assert_eq!(get_task_as("1.99").await, VERSION_NOT_SUPPORTED);
+        assert_eq!(get_task_as("99.0").await, VERSION_NOT_SUPPORTED);
     }
 }
