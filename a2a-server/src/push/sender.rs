@@ -11,7 +11,8 @@ use std::time::Duration;
 ///
 /// Sends A2A streaming events to a push notification endpoint over HTTP POST.
 /// The handler delivers through it off the write path: a failed or slow
-/// webhook never fails or delays the task.
+/// webhook never fails or delays the task. A push that fails to reach the
+/// endpoint is sent again, so a webhook can receive one twice.
 pub struct HttpPushSender {
     client: reqwest::Client,
     validate_urls: bool,
@@ -111,6 +112,17 @@ impl HttpPushSender {
         config: &TaskPushNotificationConfig,
         event: StreamResponse,
     ) -> Result<(), A2AError> {
+        self.send_once(config, event)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// One attempt at `send_push`.
+    pub(crate) async fn send_once(
+        &self,
+        config: &TaskPushNotificationConfig,
+        event: StreamResponse,
+    ) -> Result<(), PushFailure> {
         if self.validate_urls {
             validate_push_url(&config.url)?;
         }
@@ -121,7 +133,8 @@ impl HttpPushSender {
             if token.contains('\r') || token.contains('\n') {
                 return Err(A2AError::invalid_params(
                     "push notification token must not contain CR/LF",
-                ));
+                )
+                .into());
             }
         }
         if let Some(ref auth) = config.authentication {
@@ -129,7 +142,8 @@ impl HttpPushSender {
                 if creds.contains('\r') || creds.contains('\n') {
                     return Err(A2AError::invalid_params(
                         "push credentials must not contain CR/LF",
-                    ));
+                    )
+                    .into());
                 }
                 // The scheme opens the Authorization header, so it must be a
                 // single HTTP auth-scheme token (RFC 9110 §11.1).
@@ -140,7 +154,8 @@ impl HttpPushSender {
                 {
                     return Err(A2AError::invalid_params(
                         "push authentication scheme must be a single token",
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -171,18 +186,50 @@ impl HttpPushSender {
             }
         }
 
-        let resp = request
-            .send()
-            .await
-            .map_err(|e| A2AError::internal(format!("failed to send push notification: {e}")))?;
+        let resp = request.send().await.map_err(|e| PushFailure {
+            // A closed connection, as a timed-out keep-alive leaves one.
+            retry: !(e.is_timeout() || e.is_builder() || e.is_redirect()),
+            error: A2AError::internal(format!(
+                "failed to send push notification: {}",
+                with_causes(&e)
+            )),
+        })?;
         if !resp.status().is_success() {
             return Err(A2AError::internal(format!(
                 "push endpoint returned status: {}",
                 resp.status()
-            )));
+            ))
+            .into());
         }
         Ok(())
     }
+}
+
+/// A failed attempt, and whether sending the push again could get it through.
+pub(crate) struct PushFailure {
+    pub(crate) error: A2AError,
+    pub(crate) retry: bool,
+}
+
+impl From<A2AError> for PushFailure {
+    fn from(error: A2AError) -> Self {
+        PushFailure {
+            error,
+            retry: false,
+        }
+    }
+}
+
+/// `error` and the errors under it, which reqwest keeps out of its message.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        cause = next.source();
+    }
+    text
 }
 
 /// Validate a push notification URL against SSRF targets (BUG-54).
