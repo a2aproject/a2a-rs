@@ -18,6 +18,10 @@ use tokio::sync::{Semaphore, mpsc, watch};
 /// How often an idle lane rechecks whether a writer gave up mid-send.
 const IDLE_RECHECK: Duration = Duration::from_secs(1);
 
+/// Sends of one push, and the pause after the first, doubled after each (§13.2).
+const ATTEMPTS: u32 = 3;
+const RETRY_PAUSE: Duration = Duration::from_millis(200);
+
 type LaneKey = (TaskId, String);
 
 struct Job {
@@ -199,13 +203,37 @@ impl Shared {
         }
     }
 
+    /// Sends again when the endpoint was not reached: a connection the
+    /// receiver closed while idle fails the first push sent on it (§13.2).
+    /// The lane waits, so the order holds.
+    async fn send(
+        &self,
+        config: &TaskPushNotificationConfig,
+        payload: StreamResponse,
+    ) -> Result<(), A2AError> {
+        let mut pause = RETRY_PAUSE;
+        for attempt in 1.. {
+            let permit = self.permits.acquire().await;
+            let outcome = self.sender.send_once(config, payload.clone()).await;
+            drop(permit);
+            match outcome {
+                Err(failure) if failure.retry && attempt < ATTEMPTS => {
+                    let error = &failure.error;
+                    tracing::debug!(attempt, %error, "push not delivered; sending again");
+                    tokio::time::sleep(pause).await;
+                    pause *= 2;
+                }
+                outcome => return outcome.map_err(|failure| failure.error),
+            }
+        }
+        unreachable!("the loop returns on its last attempt")
+    }
+
     async fn deliver(&self, key: &LaneKey, job: Job) {
         // Shaped for the config's version; that version may have no such event.
         let payload = compat::push_event((*job.event).clone(), compat::push_version(&job.config));
         if let Some(payload) = payload.filter(|_| !self.stopped(key)) {
-            let _permit = self.permits.acquire().await;
-            // Retries with backoff (§13.2) would go here.
-            let outcome = self.sender.send_push(&job.config, payload).await;
+            let outcome = self.send(&job.config, payload).await;
             self.record(key, outcome);
         }
         // Nothing follows a terminal event, so its failures need not be kept.
@@ -528,5 +556,81 @@ mod tests {
         assert!(worker.drain(Duration::from_secs(5)).await);
         assert_eq!(count(&mut seen), 4);
         assert!(worker.shared.lanes().is_empty());
+    }
+
+    /// A webhook whose keep-alive timeout fires as a request arrives: it
+    /// answers the first request, reads the second and closes the connection
+    /// with no reply, and answers every other one.
+    async fn start_closing_hook() -> (String, Seen) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (seen, receiver) = mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (seen, requests) = (seen.clone(), requests.clone());
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    loop {
+                        let mut chunk = [0; 4096];
+                        let read = stream.read(&mut chunk).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                        let Some(head) = buffer.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let text = String::from_utf8_lossy(&buffer[..head]).to_lowercase();
+                        let length = text
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buffer.len() < head + 4 + length {
+                            continue;
+                        }
+                        let body: Vec<u8> =
+                            buffer.drain(..head + 4 + length).skip(head + 4).collect();
+                        let event = serde_json::from_slice(&body).unwrap();
+                        seen.send(("closing".to_owned(), event)).unwrap();
+                        if requests.fetch_add(1, Ordering::SeqCst) == 1 {
+                            return;
+                        }
+                        let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                        stream.write_all(reply).await.unwrap();
+                    }
+                });
+            }
+        });
+        (format!("http://{address}/closing"), receiver)
+    }
+
+    #[tokio::test]
+    async fn test_a_push_lost_to_a_closed_connection_is_sent_again() {
+        let (url, mut seen) = start_closing_hook().await;
+        let worker = worker(HttpPushSenderConfig::default());
+        let configs = vec![TaskPushNotificationConfig::new("t1", url).with_id("closing")];
+        let push = |n| {
+            let (worker, configs) = (&worker, configs.clone());
+            async move {
+                worker
+                    .enqueue("t1", configs, &event(n, TaskState::Working))
+                    .await
+            }
+        };
+        push(0).await;
+        assert_eq!(next(&mut seen).await.1, 0);
+        // Let the connection back into the pool, where the next push reuses it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        push(1).await;
+        // The closed attempt, then the one that gets through.
+        assert_eq!(next(&mut seen).await.1, 1);
+        assert_eq!(next(&mut seen).await.1, 1);
+        assert!(worker.drain(Duration::from_secs(5)).await);
+        assert!(worker.shared.lanes().is_empty(), "the failure was kept");
     }
 }
