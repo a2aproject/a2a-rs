@@ -86,10 +86,11 @@ events is narrower, and worth knowing before you write one:
   `SubscribeToTask` share one channel per task, open while a turn runs or a
   stream listens. A 1.1 caller's stream closes only at a terminal state, so it
   carries the turns after `InputRequired`, each client message as a
-  `TaskMessageUpdateEvent`, and a new task's stream opens with the task at
-  generation 1. A 1.0 caller's stream closes at an interrupted state or when
-  its turn ends, as before. A stream more than 32 events behind ends with an
-  error.
+  `TaskMessageUpdateEvent`, and a new task's stream opens with the task as
+  saved, generation included. A `Message` answer ends the stream of the
+  request it answers and no other 1.1 stream. A 1.0 caller's stream closes at
+  an interrupted state, as the 1.0 specification says, or when its turn ends.
+  A stream more than 32 events behind ends with an error.
 
 [`InMemoryTaskStore`](https://docs.rs/a2a-server-lf/latest/a2a_server/task_store/struct.InMemoryTaskStore.html)
 keeps every task it is given for the life of the process.
@@ -116,9 +117,11 @@ needs the `unstable-1-1` feature and `DefaultRequestHandler::with_protocol_versi
   `ExecutorContext::message` unset.
 - **The executor sees them** in `ExecutorContext::artifact_updates`, bound to
   the task.
+- **They reach streams and webhooks** as the agent's artifacts do, on a new
+  task and on a later turn.
 - **The agent's artifacts stay the agent's.** An update to an artifact the
   agent wrote is refused with `InvalidParamsError`, and nothing of the request
-  is saved. A snapshot from the executor replaces the agent's artifacts, not the
+  is saved, its push config included. A snapshot from the executor replaces the agent's artifacts, not the
   client's.
 
 ## The store

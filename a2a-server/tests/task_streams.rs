@@ -27,7 +27,8 @@ use tokio::time::timeout;
 /// Runs the turn its message names. "ask" works, writes an artifact and asks
 /// for input; "linger" does the same, then keeps its stream open until the
 /// gate opens; "hold" works until the gate opens, then completes; "flood"
-/// writes 40 artifacts and completes; anything else completes.
+/// writes 40 artifacts and completes; "reply" answers with a Message;
+/// anything else completes.
 #[derive(Default)]
 struct Turns {
     gate: Arc<Notify>,
@@ -71,6 +72,10 @@ impl AgentExecutor for Turns {
                 .map(artifact)
                 .chain([status(TaskState::Completed)])
                 .collect(),
+            "reply" => vec![Some(StreamResponse::Message(Message::new(
+                Role::Agent,
+                vec![Part::text("noted")],
+            )))],
             _ => vec![status(TaskState::Completed)],
         };
         let gate = self.gate.clone();
@@ -334,6 +339,54 @@ async fn a_subscription_between_turns_follows_the_next_turn() {
         .filter_map(Message::text)
         .collect();
     assert_eq!(said, ["ask", "done"]);
+}
+
+/// A Message answers one request and ends its stream (§3.1.2). A 1.1 stream
+/// that another request opened skips it and follows the task on; a 1.0
+/// stream follows that one turn and ends at it.
+#[tokio::test]
+async fn a_message_answer_ends_only_the_stream_it_answers() {
+    let handler = DefaultRequestHandler::new(Turns::default(), InMemoryTaskStore::new());
+    let id = awaiting_input(&handler).await;
+    let (v1_1, v1_0) = (caller(A2AVersion::V1_1), caller(A2AVersion::V1_0));
+    let subscribe = |ctx| handler.subscribe_to_task(ctx, SubscribeToTaskRequest::new(id.clone()));
+    let observer_1_1 = subscribe(&v1_1).await.unwrap();
+    let observer_1_0 = subscribe(&v1_0).await.unwrap();
+
+    let reply = handler
+        .send_streaming_message(&v1_1, send("reply", Some(&id)))
+        .await
+        .unwrap();
+    let events = all(reply).await;
+    assert!(
+        matches!(events.last(), Some(StreamResponse::Message(_))),
+        "{events:?}"
+    );
+    let events = all(observer_1_0).await;
+    assert!(
+        matches!(events.last(), Some(StreamResponse::Message(_))),
+        "{events:?}"
+    );
+
+    // The task still awaits input: the next turn reaches the 1.1 observer.
+    handler
+        .send_message(&v1_1, send("done", Some(&id)))
+        .await
+        .unwrap();
+    let events = all(observer_1_1).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, StreamResponse::Message(_))),
+        "{events:?}"
+    );
+    let generations: Vec<_> = events.iter().map(generation).collect();
+    assert_eq!(generations, [Some(4), Some(5), Some(6), Some(7)]);
+    assert_eq!(
+        events.last().and_then(state),
+        Some(TaskState::Completed),
+        "{events:?}"
+    );
 }
 
 /// A held read: it reports that it started, then waits for its release.

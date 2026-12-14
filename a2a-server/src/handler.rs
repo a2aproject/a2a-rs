@@ -9,7 +9,10 @@ use futures::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{RwLock, broadcast, watch};
@@ -49,7 +52,13 @@ enum ChannelEvent {
     TurnStarted(Task),
     /// The turn is over and its execution deregistered.
     TurnEnded,
+    /// A turn's `Message` answer (§3.1.2): it ends the stream of the request
+    /// it answers. The task's other 1.1 streams skip it.
+    Answer(TurnId, Message),
 }
+
+/// One turn of a task: the execution a message starts.
+type TurnId = u64;
 
 /// A task's channel (§2.4): one for all the task's turns and streams. It
 /// stays open while an execution runs or a stream follows the task.
@@ -60,22 +69,33 @@ struct TaskChannel {
 /// The open task channels.
 #[derive(Default)]
 struct TaskChannels {
-    channels: Mutex<HashMap<TaskId, Arc<TaskChannel>>>,
+    channels: Mutex<HashMap<TaskId, HeldChannel>>,
+}
+
+/// A task's channel and the number of holds that keep it open.
+struct HeldChannel {
+    channel: Arc<TaskChannel>,
+    holds: usize,
 }
 
 impl TaskChannels {
-    fn lock(&self) -> MutexGuard<'_, HashMap<TaskId, Arc<TaskChannel>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<TaskId, HeldChannel>> {
         self.channels.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Holds the task's channel open, opening it if needed.
     fn hold(self: &Arc<Self>, task_id: &str) -> ChannelHold {
-        let channel = Arc::clone(self.lock().entry(task_id.to_owned()).or_insert_with(|| {
+        let mut channels = self.lock();
+        let held = channels.entry(task_id.to_owned()).or_insert_with(|| {
             let (sender, _) = broadcast::channel(EXECUTION_BUFFER_CAPACITY);
-            Arc::new(TaskChannel { sender })
-        }));
+            HeldChannel {
+                channel: Arc::new(TaskChannel { sender }),
+                holds: 0,
+            }
+        });
+        held.holds += 1;
         ChannelHold {
-            channel,
+            channel: Arc::clone(&held.channel),
             channels: Arc::clone(self),
             task_id: task_id.to_owned(),
         }
@@ -115,12 +135,13 @@ impl ChannelHold {
 impl Drop for ChannelHold {
     fn drop(&mut self) {
         let mut channels = self.channels.lock();
-        // Holds are taken under the map's lock: the map's and this one left
-        // mean nobody else holds the channel.
-        if channels.get(&self.task_id).is_some_and(|channel| {
-            Arc::ptr_eq(channel, &self.channel) && Arc::strong_count(channel) == 2
-        }) {
-            channels.remove(&self.task_id);
+        // Holds are counted under the map's lock, so two dropped at once
+        // cannot both see the other: the last one removes the channel.
+        if let Some(held) = channels.get_mut(&self.task_id) {
+            held.holds -= 1;
+            if held.holds == 0 {
+                channels.remove(&self.task_id);
+            }
         }
     }
 }
@@ -170,12 +191,14 @@ impl Subscription {
         !self.receiver.is_empty()
     }
 
+    /// `turn` is the turn the stream's own request started, if any.
     fn into_stream(
         self,
         start: Start,
         policy: ClosePolicy,
+        turn: Option<TurnId>,
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-        subscription_stream(self, start, policy)
+        subscription_stream(self, start, policy, turn)
     }
 }
 
@@ -203,6 +226,7 @@ enum Turn {
 }
 
 struct ActiveExecution {
+    id: TurnId,
     /// The task's channel, which the turn publishes to.
     channel: ChannelHold,
     state: RwLock<ActiveExecutionState>,
@@ -214,7 +238,9 @@ struct ActiveExecution {
 impl ActiveExecution {
     /// `snapshot` is `None` for a task its first event has yet to create.
     fn new(channel: ChannelHold, snapshot: Option<Task>) -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         Arc::new(Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             channel,
             state: RwLock::new(ActiveExecutionState {
                 snapshot_task: snapshot,
@@ -315,8 +341,10 @@ impl ActiveExecution {
             state.snapshot_task = Some(task);
         }
         // Under the lock, so events reach the channel in publishing order.
-        self.channel
-            .send(|| ChannelEvent::Item(result.cloned().map_err(Clone::clone)));
+        self.channel.send(|| match result {
+            Ok(StreamResponse::Message(message)) => ChannelEvent::Answer(self.id, message.clone()),
+            _ => ChannelEvent::Item(result.cloned().map_err(Clone::clone)),
+        });
     }
 
     /// Tells the task's streams that the turn is over, unless the task has
@@ -540,6 +568,8 @@ struct SubscriptionState {
     /// already in what the stream has.
     from: i64,
     policy: ClosePolicy,
+    /// The turn the stream's own request started, whose answer ends it.
+    turn: Option<TurnId>,
     done: bool,
 }
 
@@ -742,6 +772,7 @@ fn subscription_stream(
     subscription: Subscription,
     start: Start,
     policy: ClosePolicy,
+    turn: Option<TurnId>,
 ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
     let (snapshot_task, from) = match start {
         Start::Snapshot(task) => {
@@ -756,6 +787,7 @@ fn subscription_stream(
             snapshot_task,
             from,
             policy,
+            turn,
             done: false,
         },
         |mut state| async move {
@@ -783,17 +815,23 @@ fn subscription_stream(
                         state.done = match item {
                             Some(item) => {
                                 is_terminal_event(item)
-                                    // §3.1.2: a Message answer is "exactly one
-                                    // Message object and then close immediately":
-                                    // every stream of the task ends at it, and a
-                                    // pending cancellation's items do not follow.
-                                    || matches!(item, StreamResponse::Message(_))
                                     || (state.policy == ClosePolicy::Interrupted
                                         && is_interrupted_event(item))
                             }
                             None => true,
                         };
                         return Some((result, state));
+                    }
+                    // §3.1.2: a Message answer is "exactly one Message object
+                    // and then close immediately", for the request it answers;
+                    // a 1.0 stream follows that one turn and ends at it too. A
+                    // 1.1 stream of another request skips it: the task goes on.
+                    Ok(ChannelEvent::Answer(turn, message)) => {
+                        if state.policy == ClosePolicy::Terminal && state.turn != Some(turn) {
+                            continue;
+                        }
+                        state.done = true;
+                        return Some((Ok(StreamResponse::Message(message)), state));
                     }
                     Ok(ChannelEvent::TurnStarted(task))
                         if state.policy == ClosePolicy::Interrupted
@@ -1572,10 +1610,6 @@ impl DefaultRequestHandler {
         // A continuation's task exists; a new one waits for its first event.
         let (task, stored_task, pending, known) = match stored {
             Some(stored) => {
-                if let Some(config) = push_config {
-                    let saved = self.push_config_store()?.save(config).await?;
-                    self.reset_push_failures(&saved.task_id, saved.id.as_deref());
-                }
                 // Saved on arrival, over the task as admitted: a message that
                 // another process saved first moved it on, and this one fails.
                 // A client's generation is checked in the same write.
@@ -1596,6 +1630,11 @@ impl DefaultRequestHandler {
                         user_artifacts::mutations(req.message.clone(), &artifact_updates),
                     )
                     .await?;
+                // Only once the message is in: a refused one leaves no webhook.
+                if let Some(config) = push_config {
+                    let saved = self.push_config_store()?.save(config).await?;
+                    self.reset_push_failures(&saved.task_id, saved.id.as_deref());
+                }
                 let task = committed.stored.task.clone();
                 accepted = committed.events;
                 (task, Some(stored.task), None, Some(committed.stored))
@@ -1619,6 +1658,10 @@ impl DefaultRequestHandler {
         // the turn's events (§2.6); `compat` keeps it from 1.0 callers.
         for event in &accepted {
             active.publish(Ok(event), None).await;
+            // The client's artifacts reach webhooks too, as a new task's do.
+            if matches!(event, StreamResponse::ArtifactUpdate(_)) {
+                self.queue_push(&task_id, event).await;
+            }
         }
 
         let exec_ctx = crate::ExecutorContext {
@@ -1667,7 +1710,7 @@ impl DefaultRequestHandler {
         Ok((
             task_id,
             task,
-            events.into_stream(Start::After(from), policy),
+            events.into_stream(Start::After(from), policy, Some(active.id)),
         ))
     }
 
@@ -1690,7 +1733,7 @@ impl DefaultRequestHandler {
                 "task {task_id} has already reached a terminal state"
             )));
         }
-        Ok(subscription.into_stream(Start::Snapshot(Box::new(task)), policy))
+        Ok(subscription.into_stream(Start::Snapshot(Box::new(task)), policy, None))
     }
 }
 
@@ -3003,6 +3046,7 @@ mod tests {
                 ChannelEvent::Item(result) => result,
                 ChannelEvent::TurnStarted(_) => panic!("expected an item, got a turn start"),
                 ChannelEvent::TurnEnded => panic!("expected an item, got a turn end"),
+                ChannelEvent::Answer(_, message) => Ok(StreamResponse::Message(message)),
             }
         }
     }
@@ -3011,6 +3055,30 @@ mod tests {
     fn active_execution(snapshot: Option<Task>) -> Arc<ActiveExecution> {
         let channels = Arc::new(TaskChannels::default());
         ActiveExecution::new(channels.hold("t"), snapshot)
+    }
+
+    // Two holds dropped at once on two threads: whichever is last still
+    // closes the channel.
+    #[test]
+    fn holds_dropped_at_once_close_the_channel() {
+        let channels = Arc::new(TaskChannels::default());
+        for _ in 0..500 {
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let threads: Vec<_> = (0..2)
+                .map(|_| {
+                    let hold = channels.hold("t");
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        drop(hold);
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert!(channels.is_empty());
+        }
     }
 
     async fn snapshot_id(active: &ActiveExecution) -> TaskId {
@@ -8349,7 +8417,7 @@ mod lag_coverage_tests {
             channel.send(|| ChannelEvent::Item(Ok(StreamResponse::StatusUpdate(working))));
         }
 
-        let mut stream = subscription.into_stream(Start::After(0), ClosePolicy::Terminal);
+        let mut stream = subscription.into_stream(Start::After(0), ClosePolicy::Terminal, None);
         let item = stream.next().await.expect("lagged item");
 
         let error = item.expect_err("lag must surface as an error");
