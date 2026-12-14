@@ -111,3 +111,45 @@ jobs:
             echo "ERROR: $missing file(s) missing copyright header"
             exit 1
           fi
+
+  # The crates docs/install.md lists as building on the declared rust-version
+  # must still do. The toolchain comes from Cargo.toml, so there is one source
+  # of truth, and the lockfile is resolved for it (see scripts/check_msrv.sh).
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The base of the merge commit, so the next step can diff against it.
+          fetch-depth: 2
+
+      - name: Detect code changes
+        id: changes
+        uses: ./.github/actions/changes
+
+      - name: Read the MSRV
+        id: msrv
+        if: steps.changes.outputs.code == 'true'
+        run: echo "version=$(scripts/check_msrv.sh version)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        if: steps.changes.outputs.code == 'true'
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+          # Only an error counts here: an older compiler warns differently.
+          rustflags: ''
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install just and cargo-hack
+        if: steps.changes.outputs.code == 'true'
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: just,cargo-hack
+
+      - name: Check the crates on the MSRV
+        if: steps.changes.outputs.code == 'true'
+        run: just check-msrv
