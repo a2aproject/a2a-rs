@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use a2a::jsonrpc::methods;
 use a2a::{A2AError, StreamResponse};
@@ -54,9 +55,30 @@ fn extract_service_params(
     params
 }
 
+/// The `grpc-timeout` a call carries: up to 8 digits and a unit (gRPC over
+/// HTTP/2). A malformed one is ignored.
+fn grpc_timeout(metadata: &tonic::metadata::MetadataMap) -> Option<Duration> {
+    let value = metadata.get("grpc-timeout")?.to_str().ok()?;
+    let (amount, unit) = value.split_at(value.len().checked_sub(1)?);
+    if amount.is_empty() || amount.len() > 8 || !amount.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let amount: u64 = amount.parse().ok()?;
+    Some(match unit {
+        "H" => Duration::from_secs(amount * 60 * 60),
+        "M" => Duration::from_secs(amount * 60),
+        "S" => Duration::from_secs(amount),
+        "m" => Duration::from_millis(amount),
+        "u" => Duration::from_micros(amount),
+        "n" => Duration::from_nanos(amount),
+        _ => return None,
+    })
+}
+
 impl<H: RequestHandler> GrpcHandler<H> {
     /// The request's [`CallContext`], after §3.6.2 version negotiation on
     /// the `A2A-Version` read from metadata (§10.2), as the HTTP bindings do.
+    /// Its deadline is the call's `grpc-timeout` from now.
     #[allow(clippy::result_large_err)]
     fn call_context(
         &self,
@@ -66,7 +88,13 @@ impl<H: RequestHandler> GrpcHandler<H> {
         let params = extract_service_params(metadata);
         let version = negotiate_version(&params, self.handler.supported_versions())
             .map_err(|error| a2a_error_to_status(&error))?;
-        Ok(CallContext::new(method, params).with_version(version))
+        let ctx = CallContext::new(method, params).with_version(version);
+        let deadline = grpc_timeout(metadata)
+            .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
+        Ok(match deadline {
+            Some(deadline) => ctx.with_deadline(deadline),
+            None => ctx,
+        })
     }
 }
 
@@ -516,6 +544,67 @@ mod tests {
                 assert_eq!(has_history_and_timeline(task), expected, "{view:?}");
             }
         }
+    }
+
+    #[test]
+    fn test_grpc_timeout_is_read_in_every_unit() {
+        for (value, expected) in [
+            ("3S", Some(Duration::from_secs(3))),
+            ("2M", Some(Duration::from_secs(120))),
+            ("1H", Some(Duration::from_secs(3600))),
+            ("1500m", Some(Duration::from_millis(1500))),
+            ("7u", Some(Duration::from_micros(7))),
+            ("9n", Some(Duration::from_nanos(9))),
+            ("99999999H", Some(Duration::from_secs(99_999_999 * 3600))),
+            ("123456789S", None),
+            ("+5S", None),
+            ("5s", None),
+            ("5", None),
+            ("S", None),
+            ("", None),
+        ] {
+            let mut metadata = tonic::metadata::MetadataMap::new();
+            metadata.insert("grpc-timeout", value.parse().unwrap());
+            assert_eq!(grpc_timeout(&metadata), expected, "{value:?}");
+        }
+        assert_eq!(grpc_timeout(&tonic::metadata::MetadataMap::new()), None);
+    }
+
+    /// A call's deadline is its `grpc-timeout` from when it arrives.
+    #[tokio::test(start_paused = true)]
+    async fn test_the_call_deadline_is_its_grpc_timeout_from_now() {
+        let handler = grpc_handler(&[A2AVersion::V1_0]);
+        let mut request = req(proto::GetTaskRequest::default(), Some("1.0"));
+        let ctx = handler.call_context(request.metadata(), methods::GET_TASK);
+        assert_eq!(ctx.unwrap().deadline, None);
+        request.set_timeout(Duration::from_secs(3));
+        let ctx = handler.call_context(request.metadata(), methods::GET_TASK);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        assert_eq!(ctx.unwrap().deadline, Some(deadline));
+    }
+
+    /// A 1.1 long-poll returns a second before the call's deadline.
+    #[cfg(feature = "unstable-1-1")]
+    #[tokio::test(start_paused = true)]
+    async fn test_a_long_poll_returns_before_the_calls_deadline() {
+        let handler = grpc_handler(&[A2AVersion::V1_0, A2AVersion::V1_1]);
+        let task = send_with_view(&handler, "1.1", proto::TaskView::Unspecified).await;
+        let get = proto::GetTaskRequest {
+            id: task.id.clone(),
+            current_generation: Some(task.generation),
+            ..Default::default()
+        };
+        let mut request = req(get, Some("1.1"));
+        request.set_timeout(Duration::from_secs(3));
+        let start = tokio::time::Instant::now();
+        let polled = handler.get_task(request).await.unwrap();
+        assert_eq!(polled.get_ref().generation, task.generation);
+        let waited = start.elapsed();
+        let expected = Duration::from_secs(2);
+        assert!(
+            waited >= expected && waited < expected + Duration::from_millis(100),
+            "{waited:?}"
+        );
     }
 
     /// Every RPC negotiates before it reads the request.

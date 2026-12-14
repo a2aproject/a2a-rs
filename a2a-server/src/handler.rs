@@ -8,7 +8,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -29,6 +29,17 @@ use crate::writer::{
 };
 
 const EXECUTION_BUFFER_CAPACITY: usize = 32;
+
+/// How many of its latest task events a task's channel keeps for the streams
+/// that resume (§2.7).
+const REPLAY_CAPACITY: usize = 64;
+
+/// How long a long-poll `GetTask` waits by default; see
+/// [`DefaultRequestHandler::with_long_poll_timeout`].
+const DEFAULT_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long before the caller's deadline a long-poll returns.
+const LONG_POLL_DEADLINE_MARGIN: Duration = Duration::from_secs(1);
 
 /// How long a reply waits, by default, for the turn that asked for input to
 /// end its stream; see [`DefaultRequestHandler::with_input_required_grace`].
@@ -64,6 +75,9 @@ type TurnId = u64;
 /// stays open while an execution runs or a stream follows the task.
 struct TaskChannel {
     sender: broadcast::Sender<ChannelEvent>,
+    /// The latest task events sent, for the streams that resume. Events are
+    /// kept and sent, and streams resume, under its lock.
+    kept: Mutex<VecDeque<StreamResponse>>,
 }
 
 /// The open task channels.
@@ -88,8 +102,9 @@ impl TaskChannels {
         let mut channels = self.lock();
         let held = channels.entry(task_id.to_owned()).or_insert_with(|| {
             let (sender, _) = broadcast::channel(EXECUTION_BUFFER_CAPACITY);
+            let kept = Mutex::new(VecDeque::with_capacity(REPLAY_CAPACITY));
             HeldChannel {
-                channel: Arc::new(TaskChannel { sender }),
+                channel: Arc::new(TaskChannel { sender, kept }),
                 holds: 0,
             }
         });
@@ -124,11 +139,42 @@ impl ChannelHold {
         self.channel.sender.subscribe()
     }
 
-    /// Sends the event to the task's streams; with none, it is not built.
-    fn send(&self, event: impl FnOnce() -> ChannelEvent) {
-        if self.channel.sender.receiver_count() > 0 {
-            let _ = self.channel.sender.send(event());
+    fn kept(&self) -> MutexGuard<'_, VecDeque<StreamResponse>> {
+        self.channel
+            .kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sends the event to the task's streams, and keeps a task event for the
+    /// streams that resume, whether or not any stream listens now.
+    fn send(&self, event: ChannelEvent) {
+        let mut kept = self.kept();
+        if let ChannelEvent::Item(Ok(item)) = &event {
+            if generation_of(item).is_some() {
+                if kept.len() == REPLAY_CAPACITY {
+                    kept.pop_front();
+                }
+                kept.push_back(item.clone());
+            }
         }
+        if self.channel.sender.receiver_count() > 0 {
+            let _ = self.channel.sender.send(event);
+        }
+    }
+
+    /// A receiver for a stream that resumes after `seen`, and the kept
+    /// events that follow `seen`, if the channel kept every one since.
+    /// Taken together, so the stream neither misses nor repeats an event.
+    fn resume(
+        &self,
+        seen: i64,
+    ) -> (
+        broadcast::Receiver<ChannelEvent>,
+        Option<Vec<StreamResponse>>,
+    ) {
+        let kept = self.kept();
+        (self.subscribe(), missed(&kept, seen))
     }
 }
 
@@ -146,6 +192,20 @@ impl Drop for ChannelHold {
     }
 }
 
+/// The events of `kept` after generation `seen`, if they run on from it with
+/// no gap; `None` if `kept` does not reach back to it or has none after it.
+fn missed(kept: &VecDeque<StreamResponse>, seen: i64) -> Option<Vec<StreamResponse>> {
+    let first = kept
+        .iter()
+        .position(|event| generation_of(event) == seen.checked_add(1))?;
+    let missed: Vec<_> = kept.iter().skip(first).cloned().collect();
+    let gapless = missed
+        .iter()
+        .zip(seen + 1..)
+        .all(|(event, generation)| generation_of(event) == Some(generation));
+    gapless.then_some(missed)
+}
+
 /// Where a stream starts on its task's channel.
 enum Start {
     /// With the task as read once the stream subscribed: the stream opens
@@ -153,6 +213,9 @@ enum Start {
     Snapshot(Box<Task>),
     /// After this generation, which the caller has already.
     After(i64),
+    /// With the events the caller missed, kept by the channel, then after
+    /// the last of them.
+    Replay(Vec<StreamResponse>),
 }
 
 /// When a stream ends besides at a terminal state, a `Message` answer, an
@@ -174,6 +237,12 @@ impl ClosePolicy {
         } else {
             ClosePolicy::Terminal
         }
+    }
+
+    /// Whether the stream ends at `event`.
+    fn closes_at(self, event: &StreamResponse) -> bool {
+        is_terminal_event(event)
+            || (self == ClosePolicy::Interrupted && is_interrupted_event(event))
     }
 }
 
@@ -341,7 +410,7 @@ impl ActiveExecution {
             state.snapshot_task = Some(task);
         }
         // Under the lock, so events reach the channel in publishing order.
-        self.channel.send(|| match result {
+        self.channel.send(match result {
             Ok(StreamResponse::Message(message)) => ChannelEvent::Answer(self.id, message.clone()),
             _ => ChannelEvent::Item(result.cloned().map_err(Clone::clone)),
         });
@@ -351,7 +420,7 @@ impl ActiveExecution {
     /// ended: nothing follows its terminal event.
     async fn end_turn(&self) {
         if !self.snapshot_is_terminal().await {
-            self.channel.send(|| ChannelEvent::TurnEnded);
+            self.channel.send(ChannelEvent::TurnEnded);
         }
     }
 
@@ -402,7 +471,7 @@ impl ExecutionManager {
         executions.insert(task_id.clone(), active.clone());
         // Before the executor runs, so ahead of all its events.
         if let Some(task) = snapshot {
-            active.channel.send(|| ChannelEvent::TurnStarted(task));
+            active.channel.send(ChannelEvent::TurnStarted(task));
         }
         Ok(active)
     }
@@ -421,6 +490,18 @@ impl ExecutionManager {
             _hold: hold,
             receiver,
         }
+    }
+
+    /// A place on the task's channel for a stream that resumes after
+    /// `seen`, and the events it missed, if the channel kept them all.
+    fn resume(&self, task_id: &str, seen: i64) -> (Subscription, Option<Vec<StreamResponse>>) {
+        let hold = self.channels.hold(task_id);
+        let (receiver, missed) = hold.resume(seen);
+        let subscription = Subscription {
+            _hold: hold,
+            receiver,
+        };
+        (subscription, missed)
     }
 
     async fn finish(&self, task_id: &str, active: &Arc<ActiveExecution>) {
@@ -479,7 +560,7 @@ impl ParkedCancel {
             Ok(event) => is_terminal_event(event),
             Err(_) => true,
         };
-        self.channel.send(|| ChannelEvent::Item(item));
+        self.channel.send(ChannelEvent::Item(item));
     }
 }
 
@@ -487,7 +568,7 @@ impl Drop for ParkedCancel {
     fn drop(&mut self) {
         if !self.closed {
             let canceled = self.canceled.clone();
-            self.channel.send(|| ChannelEvent::Item(Ok(canceled)));
+            self.channel.send(ChannelEvent::Item(Ok(canceled)));
         }
     }
 }
@@ -564,6 +645,8 @@ struct ExecutionRuntime {
 struct SubscriptionState {
     subscription: Subscription,
     snapshot_task: Option<Task>,
+    /// The kept events a resumed stream opens with.
+    replay: VecDeque<StreamResponse>,
     /// The generation the stream covers: a live event at or below it is
     /// already in what the stream has.
     from: i64,
@@ -774,17 +857,22 @@ fn subscription_stream(
     policy: ClosePolicy,
     turn: Option<TurnId>,
 ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-    let (snapshot_task, from) = match start {
+    let (snapshot_task, from, replay) = match start {
         Start::Snapshot(task) => {
             let from = task.generation.unwrap_or(0);
-            (Some(*task), from)
+            (Some(*task), from, Vec::new())
         }
-        Start::After(generation) => (None, generation),
+        Start::After(generation) => (None, generation, Vec::new()),
+        Start::Replay(events) => {
+            let from = events.last().and_then(generation_of).unwrap_or(0);
+            (None, from, events)
+        }
     };
     Box::pin(futures::stream::unfold(
         SubscriptionState {
             subscription,
             snapshot_task,
+            replay: replay.into(),
             from,
             policy,
             turn,
@@ -802,6 +890,12 @@ fn subscription_stream(
                 return Some((Ok(StreamResponse::Task(task)), state));
             }
 
+            // Kept events end the stream as live ones do.
+            if let Some(event) = state.replay.pop_front() {
+                state.done = state.policy.closes_at(&event);
+                return Some((Ok(event), state));
+            }
+
             loop {
                 match state.subscription.receiver.recv().await {
                     Ok(ChannelEvent::Item(result)) => {
@@ -812,14 +906,7 @@ fn subscription_stream(
                         {
                             continue;
                         }
-                        state.done = match item {
-                            Some(item) => {
-                                is_terminal_event(item)
-                                    || (state.policy == ClosePolicy::Interrupted
-                                        && is_interrupted_event(item))
-                            }
-                            None => true,
-                        };
+                        state.done = item.is_none_or(|item| state.policy.closes_at(item));
                         return Some((result, state));
                     }
                     // §3.1.2: a Message answer is "exactly one Message object
@@ -949,8 +1036,11 @@ async fn drive_execution(
                         match create_task(&runtime, pending, first).await {
                             Ok((created, committed)) => {
                                 if opens {
+                                    // With its snapshot: the caller this wakes may reply
+                                    // at once, and must find the task there.
+                                    let snapshot = created.clone();
                                     let created = StreamResponse::Task(created);
-                                    active.publish(Ok(&created), None).await;
+                                    active.publish(Ok(&created), Some(snapshot)).await;
                                 }
                                 Ok(Some(committed))
                             }
@@ -1141,7 +1231,10 @@ where
 ///
 /// Streams follow a task across its turns. A 1.1 caller's stream closes at a
 /// terminal state only; a 1.0 caller's also at an interrupted state or when
-/// its turn ends. A stream that falls too far behind ends with an error.
+/// its turn ends. A stream that falls too far behind ends with an error; a
+/// 1.1 caller resumes it with `lastSeenGeneration`. A 1.1 `GetTask` with
+/// `currentGeneration` waits for the task to change: see
+/// [`DefaultRequestHandler::with_long_poll_timeout`].
 pub struct DefaultRequestHandler {
     executor: Arc<dyn crate::AgentExecutor>,
     task_store: Arc<dyn crate::TaskStore>,
@@ -1155,6 +1248,7 @@ pub struct DefaultRequestHandler {
     extended_agent_card: Option<Arc<dyn ExtendedAgentCardResolver>>,
     versions: Vec<A2AVersion>,
     input_required_grace: Duration,
+    long_poll_timeout: Duration,
 }
 
 /// Supplies the authenticated extended Agent Card (§12.4, §10.1).
@@ -1193,6 +1287,7 @@ impl DefaultRequestHandler {
             extended_agent_card: None,
             versions: vec![A2AVersion::V1_0],
             input_required_grace: DEFAULT_INPUT_REQUIRED_GRACE,
+            long_poll_timeout: DEFAULT_LONG_POLL_TIMEOUT,
         }
     }
 
@@ -1227,6 +1322,19 @@ impl DefaultRequestHandler {
     /// Defaults to 5 seconds.
     pub fn with_input_required_grace(mut self, grace: Duration) -> Self {
         self.input_required_grace = grace;
+        self
+    }
+
+    /// How long a 1.1 `GetTask` with `currentGeneration` waits for the task
+    /// to move past that generation or end, before it returns the task as
+    /// it is (§3.2.7). A caller's deadline, which gRPC sends as
+    /// `grpc-timeout`, cuts the wait to one second before it. Zero returns
+    /// at once. A timeout too long to add to the clock leaves the wait
+    /// bounded by the deadline only. Only this server's writes end a wait
+    /// early: with several sharing a store, another's write is seen at the
+    /// timeout. Defaults to 30 seconds.
+    pub fn with_long_poll_timeout(mut self, timeout: Duration) -> Self {
+        self.long_poll_timeout = timeout;
         self
     }
 
@@ -1449,6 +1557,49 @@ impl DefaultRequestHandler {
             .await?
             .map(|stored| stored.task)
             .ok_or_else(|| A2AError::task_not_found(task_id))
+    }
+
+    /// §3.2.7: `task` once its generation passes `awaited` or it ends, or
+    /// as it is when the long-poll times out or `deadline` nears.
+    async fn long_poll(
+        &self,
+        task: Task,
+        awaited: i64,
+        deadline: Option<Instant>,
+    ) -> Result<Task, A2AError> {
+        let moved =
+            |task: &Task| task.generation.unwrap_or(0) > awaited || task.status.state.is_terminal();
+        let now = Instant::now();
+        // A margin before the caller's deadline, if that comes first.
+        let deadline = deadline.map(|deadline| {
+            let cut = deadline.checked_sub(LONG_POLL_DEADLINE_MARGIN);
+            cut.unwrap_or(now)
+        });
+        let until = match (now.checked_add(self.long_poll_timeout), deadline) {
+            (Some(timeout), Some(deadline)) => Some(timeout.min(deadline)),
+            (timeout, deadline) => timeout.or(deadline),
+        };
+        if moved(&task) || until.is_some_and(|until| until <= now) {
+            return Ok(task);
+        }
+        // Taken before the task is read again, so no save after that read
+        // goes unseen.
+        let mut watch = self.writer.watch(&task.id);
+        loop {
+            let current = self.load_task(&task.id).await?;
+            if moved(&current) {
+                return Ok(current);
+            }
+            let saved = match until {
+                Some(until) => tokio::time::timeout_at(until, watch.changed())
+                    .await
+                    .unwrap_or(false),
+                None => watch.changed().await,
+            };
+            if !saved {
+                return self.load_task(&task.id).await;
+            }
+        }
     }
 
     async fn prepare_task_for_execution(
@@ -1715,15 +1866,20 @@ impl DefaultRequestHandler {
     }
 
     /// The events of `task_id` from now on, opening with the task as stored
-    /// (§3.1.6), between turns as during one.
+    /// (§3.1.6), between turns as during one. A stream that resumes after
+    /// `seen` opens instead with the events since, when it has all of them.
     async fn subscription(
         &self,
         task_id: &str,
         policy: ClosePolicy,
+        seen: Option<i64>,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         // Before the store is read: the stream gets every event published
         // after the read, and drops those the read covers.
-        let subscription = self.execution_manager.subscribe(task_id);
+        let (subscription, missed) = match seen {
+            Some(seen) => self.execution_manager.resume(task_id, seen),
+            None => (self.execution_manager.subscribe(task_id), None),
+        };
         // A task its first event has yet to create is not found either.
         let task = self.load_task(task_id).await?;
         // A task that ended while this subscribed opens the stream and ends
@@ -1733,7 +1889,17 @@ impl DefaultRequestHandler {
                 "task {task_id} has already reached a terminal state"
             )));
         }
-        Ok(subscription.into_stream(Start::Snapshot(Box::new(task)), policy, None))
+        // §3.1.6: a hint. A caller at the task's generation missed nothing;
+        // one behind gets what it missed if the channel kept it all; any
+        // other, or one whose task ended, gets the task.
+        let current = task.generation.unwrap_or(0);
+        let start = match (seen, missed) {
+            _ if task.status.state.is_terminal() => Start::Snapshot(Box::new(task)),
+            (Some(seen), _) if seen == current => Start::After(seen),
+            (Some(seen), Some(missed)) if seen < current => Start::Replay(missed),
+            _ => Start::Snapshot(Box::new(task)),
+        };
+        Ok(subscription.into_stream(start, policy, None))
     }
 }
 
@@ -1829,6 +1995,13 @@ impl RequestHandler for DefaultRequestHandler {
     async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
         self.authorize(&ctx.service_params, Some(&req.id))?;
         let mut task = self.load_task(&req.id).await?;
+        // A 1.0 request has no `currentGeneration`.
+        let awaited = req
+            .current_generation
+            .filter(|_| compat::holds_get_task_on_generation(ctx.version));
+        if let Some(awaited) = awaited {
+            task = self.long_poll(task, awaited, ctx.deadline).await?;
+        }
         // `historyLength` still caps the history a full view returns.
         apply_history_length(&mut task, req.history_length);
         compat::apply_view(&mut task, compat::task_view(req.view, ctx.version));
@@ -2041,7 +2214,11 @@ impl RequestHandler for DefaultRequestHandler {
         self.authorize(&ctx.service_params, Some(&req.id))?;
         self.require_streaming()?;
         let policy = ClosePolicy::for_version(ctx.version);
-        let events = self.subscription(&req.id, policy).await?;
+        // A 1.0 request has no `lastSeenGeneration`.
+        let seen = req
+            .last_seen_generation
+            .filter(|_| compat::resumes_after_generation(ctx.version));
+        let events = self.subscription(&req.id, policy, seen).await?;
         Ok(for_version(events, ctx.version))
     }
 
@@ -3079,6 +3256,122 @@ mod tests {
             }
             assert!(channels.is_empty());
         }
+    }
+
+    fn working_at(generation: i64) -> StreamResponse {
+        let update = TaskStatusUpdateEvent::new("t", "c", TaskStatus::new(TaskState::Working));
+        StreamResponse::StatusUpdate(update.with_generation(generation))
+    }
+
+    fn generations(events: &[StreamResponse]) -> Vec<i64> {
+        events.iter().filter_map(generation_of).collect()
+    }
+
+    // A channel keeps its latest task events, heard or not, and nothing
+    // else. A stream that resumes gets the kept events after its generation,
+    // then, live, only what is sent after them.
+    #[test]
+    fn a_channel_keeps_its_latest_task_events_for_a_resume() {
+        let channels = Arc::new(TaskChannels::default());
+        let hold = channels.hold("t");
+        for generation in 1..=70 {
+            hold.send(ChannelEvent::Item(Ok(working_at(generation))));
+        }
+        hold.send(ChannelEvent::TurnEnded);
+        hold.send(ChannelEvent::Item(Err(A2AError::internal("failed"))));
+        let answer = StreamResponse::Message(make_message());
+        hold.send(ChannelEvent::Item(Ok(answer)));
+
+        // 64 kept: 7 to 70.
+        let missed = hold.resume(6).1.unwrap();
+        assert_eq!(generations(&missed), (7..=70).collect::<Vec<_>>());
+        assert_eq!(missed.len(), REPLAY_CAPACITY);
+        for seen in [5, 70, 99] {
+            assert!(hold.resume(seen).1.is_none(), "{seen}");
+        }
+
+        let (mut receiver, missed) = hold.resume(68);
+        assert_eq!(generations(&missed.unwrap()), [69, 70]);
+        hold.send(ChannelEvent::Item(Ok(working_at(71))));
+        let ChannelEvent::Item(Ok(live)) = receiver.try_recv().unwrap() else {
+            panic!("expected a task event");
+        };
+        assert_eq!(generation_of(&live), Some(71));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    // A resume needs every generation after the caller's, with no gap.
+    #[test]
+    fn a_resume_needs_every_generation_since() {
+        let kept: VecDeque<_> = [3, 4, 6, 7].into_iter().map(working_at).collect();
+        assert_eq!(
+            missed(&kept, 5).as_deref().map(generations),
+            Some(vec![6, 7])
+        );
+        assert_eq!(missed(&kept, 6).as_deref().map(generations), Some(vec![7]));
+        for seen in [1, 2, 3, 4, 7, i64::MAX] {
+            assert!(missed(&kept, seen).is_none(), "{seen}");
+        }
+    }
+
+    // The kept events live with the channel: its last hold dropped, they go.
+    #[test]
+    fn the_kept_events_go_with_the_channel() {
+        let channels = Arc::new(TaskChannels::default());
+        let hold = channels.hold("t");
+        hold.send(ChannelEvent::Item(Ok(working_at(2))));
+        assert!(hold.resume(1).1.is_some());
+        drop(hold);
+        assert!(channels.is_empty());
+        assert!(channels.hold("t").resume(1).1.is_none());
+    }
+
+    // Once the turn is over and nothing listens, the task's channel is
+    // closed: a stream that resumes one generation behind opens with the
+    // task, as the events it missed went with the channel.
+    #[tokio::test]
+    async fn a_resume_after_the_channel_closed_opens_with_the_task() {
+        let handler = make_input_required_handler();
+        let task = task_awaiting_input(&handler).await;
+        let channels = &handler.execution_manager.channels;
+        within(async {
+            while !channels.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let v1_1 = context(A2AVersion::V1_1);
+        let resume = SubscribeToTaskRequest::new(&task.id).with_last_seen_generation(1);
+        let mut stream = handler.subscribe_to_task(&v1_1, resume).await.unwrap();
+        let first = within(stream.next()).await.unwrap().unwrap();
+        assert!(
+            matches!(&first, StreamResponse::Task(task) if task.generation == Some(2)),
+            "{first:?}"
+        );
+    }
+
+    // A long-poll's watch goes with it, whether it timed out or was dropped
+    // while it waited.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_poll_leaves_no_watch_behind() {
+        let handler = make_input_required_handler();
+        let task = task_awaiting_input(&handler).await;
+        let v1_1 = context(A2AVersion::V1_1);
+        let poll = GetTaskRequest::new(&task.id).with_current_generation(2);
+        let polled = handler.get_task(&v1_1, poll.clone()).await.unwrap();
+        assert_eq!(polled.generation, Some(2));
+        assert_eq!(handler.writer.watchers(&task.id), 0);
+
+        let mut waiting = Box::pin(handler.get_task(&v1_1, poll));
+        within(async {
+            while handler.writer.watchers(&task.id) == 0 {
+                assert!(futures::poll!(&mut waiting).is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        drop(waiting);
+        assert_eq!(handler.writer.watchers(&task.id), 0);
     }
 
     async fn snapshot_id(active: &ActiveExecution) -> TaskId {
@@ -8414,7 +8707,9 @@ mod lag_coverage_tests {
         let channel = manager.channels.hold("t");
         for _ in 0..=EXECUTION_BUFFER_CAPACITY {
             let working = TaskStatusUpdateEvent::new("t", "c", TaskStatus::new(TaskState::Working));
-            channel.send(|| ChannelEvent::Item(Ok(StreamResponse::StatusUpdate(working))));
+            channel.send(ChannelEvent::Item(Ok(StreamResponse::StatusUpdate(
+                working,
+            ))));
         }
 
         let mut stream = subscription.into_stream(Start::After(0), ClosePolicy::Terminal, None);
