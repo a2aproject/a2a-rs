@@ -27,6 +27,10 @@ test:
 test-verbose:
     cargo test --workspace --exclude itk-rust-current-agent -- --nocapture
 
+# Check the crates that support the MSRV on that toolchain (see scripts/check_msrv.sh)
+check-msrv: cargo-hack
+    scripts/check_msrv.sh check
+
 # Run clippy lints
 lint: cargo-hack
     cargo hack clippy --workspace --exclude itk-rust-current-agent --all-targets --each-feature -- -D warnings

@@ -67,6 +67,17 @@ fn validate_response_id(response: &JsonRpcResponse, expected: &JsonRpcId) -> Res
     ))
 }
 
+/// Whether `data` is a JSON object with a JSON-RPC envelope member.
+fn is_envelope_like(data: &str) -> bool {
+    matches!(
+        serde_json::from_str::<Value>(data),
+        Ok(Value::Object(object))
+            if ["jsonrpc", "id", "result", "error"]
+                .iter()
+                .any(|key| object.contains_key(*key))
+    )
+}
+
 /// JSON-RPC transport implementation.
 ///
 /// Sends all requests as JSON-RPC 2.0 POSTs to a single endpoint.
@@ -479,12 +490,7 @@ fn parse_sse_stream_with_id(
                     }
                 }
                 Err(_) => {
-                    if event_id.is_some()
-                        && let Ok(Value::Object(object)) = serde_json::from_str::<Value>(&data)
-                        && ["jsonrpc", "id", "result", "error"]
-                            .iter()
-                            .any(|key| object.contains_key(*key))
-                    {
+                    if event_id.is_some() && is_envelope_like(&data) {
                         return Some(ParsedEvent::terminal(A2AError::new(
                             error_code::INVALID_AGENT_RESPONSE,
                             "malformed JSON-RPC response envelope",
@@ -799,14 +805,15 @@ mod tests {
             let sse_body = sse_body
                 .lines()
                 .map(|line| {
-                    if matches!(response_id, ResponseId::EchoRequest)
-                        && let Some(data) = line.strip_prefix("data: ")
+                    let data = line
+                        .strip_prefix("data: ")
+                        .filter(|_| matches!(response_id, ResponseId::EchoRequest));
+                    if let Some(mut value) =
+                        data.and_then(|d| serde_json::from_str::<Value>(d).ok())
                     {
-                        if let Ok(mut value) = serde_json::from_str::<Value>(data) {
-                            if value.get("id").is_some() {
-                                value["id"] = request_id.clone();
-                                return format!("data: {value}");
-                            }
+                        if value.get("id").is_some() {
+                            value["id"] = request_id.clone();
+                            return format!("data: {value}");
                         }
                     }
                     line.to_owned()
@@ -1496,6 +1503,15 @@ mod tests {
     #[test]
     fn test_find_event_boundary_crlf() {
         assert_eq!(find_event_boundary(b"foo\r\n\r\nbar"), Some((3, 7)));
+    }
+
+    #[test]
+    fn test_is_envelope_like() {
+        assert!(is_envelope_like(r#"{"jsonrpc":"2.0","id":1}"#));
+        assert!(is_envelope_like(r#"{"result":{}}"#));
+        assert!(!is_envelope_like(r#"{"task":{"id":"t"}}"#));
+        assert!(!is_envelope_like(r#"["jsonrpc"]"#));
+        assert!(!is_envelope_like("not json"));
     }
 
     #[test]
