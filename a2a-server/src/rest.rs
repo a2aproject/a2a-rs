@@ -167,6 +167,8 @@ pub fn rest_router<H: RequestHandler>(handler: Arc<H>) -> axum::Router {
             "/{tenant}/extendedAgentCard",
             axum::routing::get(handle_get_extended_agent_card::<H>),
         )
+        .fallback(handle_not_found)
+        .method_not_allowed_fallback(handle_method_not_allowed)
         .route_layer(axum::middleware::from_fn(validate_protocol_version))
         .layer(axum::extract::DefaultBodyLimit::max(
             crate::jsonrpc::MAX_REQUEST_BODY_BYTES,
@@ -675,7 +677,14 @@ fn parse_create_push_config_request(
 /// extractor rejects is an invalid request body like an undecodable one.
 fn json_rejection_response(rejection: JsonRejection) -> axum::response::Response {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        return rejection.into_response();
+        let (_, body) = rest_error_envelope(A2AError::new(
+            error_code::INVALID_PARAMS,
+            "request body too large",
+        ));
+        return with_content_type(
+            (StatusCode::PAYLOAD_TOO_LARGE, Json(body)).into_response(),
+            "application/a2a+json",
+        );
     }
     rest_payload_error_response(rejection.body_text())
 }
@@ -2463,6 +2472,78 @@ mod tests {
             "tenant in the body (body) does not match the tenant in the path (acme)"
         );
     }
+    #[tokio::test]
+    async fn test_fallback_errors_are_a2a_json() {
+        install_crypto_provider();
+        let cases: &[(&str, &str, u16, &str)] = &[
+            ("GET", "/no/such/route", 404, "NOT_FOUND"),
+            ("PUT", "/tasks", 405, "UNIMPLEMENTED"),
+        ];
+        for (method, uri, expected_status, expected_grpc) in cases {
+            let req = Request::builder()
+                .header("a2a-version", "1.0")
+                .method(*method)
+                .uri(*uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = make_app().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status().as_u16(),
+                *expected_status,
+                "{method} {uri}: status"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/a2a+json"),
+                "{method} {uri}: content-type"
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["error"]["status"].as_str().unwrap_or(""),
+                *expected_grpc,
+                "{method} {uri}: grpc"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_413_is_a2a_json() {
+        install_crypto_provider();
+        let big = vec![b'x'; crate::jsonrpc::MAX_REQUEST_BODY_BYTES + 1];
+        let req = Request::builder()
+            .header("a2a-version", "1.0")
+            .header("content-type", "application/json")
+            .method("POST")
+            .uri("/message:send")
+            .body(axum::body::Body::from(big))
+            .unwrap();
+        let resp = make_app().oneshot(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 413);
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/a2a+json")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["status"].as_str(), Some("INVALID_ARGUMENT"));
+    }
+}
+
+async fn handle_not_found() -> axum::response::Response {
+    rest_error_response(A2AError::task_not_found("route"))
+}
+
+async fn handle_method_not_allowed() -> axum::response::Response {
+    let (_, body) = rest_error_envelope(A2AError::method_not_found("method"));
+    with_content_type(
+        (StatusCode::METHOD_NOT_ALLOWED, Json(body)).into_response(),
+        "application/a2a+json",
+    )
 }
 
 #[cfg(test)]
