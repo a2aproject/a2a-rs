@@ -27,7 +27,6 @@ function Install-SlimrpcPlugin {
     $repo = 'a2aproject/a2a-rs'
     $prefix = 'a2acli-transport-slimrpc-v'
     $binary = 'a2a-transport-slimrpc'
-    $target = 'x86_64-pc-windows-msvc'
 
     # Windows PowerShell 5.1 has no $IsWindows and is always Windows.
     $onWindows = ($PSVersionTable.PSEdition -ne 'Core') -or $IsWindows
@@ -37,6 +36,14 @@ function Install-SlimrpcPlugin {
     if (-not [Environment]::Is64BitOperatingSystem) {
         throw 'a 64-bit version of Windows is required'
     }
+
+    # The machine's architecture, not this process's: x64 PowerShell running
+    # under emulation on Arm reports AMD64 in its own environment. Arm falls
+    # back to the x64 build, which Windows runs under emulation, for releases
+    # that have no arm64 build.
+    $machineArch = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
+    $targets = @('x86_64-pc-windows-msvc')
+    if ($machineArch -eq 'ARM64') { $targets = @('aarch64-pc-windows-msvc') + $targets }
 
     # Windows PowerShell 5.1 does not negotiate TLS 1.2 by default.
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -73,8 +80,6 @@ function Install-SlimrpcPlugin {
     }
 
     $tag = "$prefix$version"
-    $stem = "$binary-v$version-$target"
-    $archiveName = "$stem.zip"
     $baseUrl = $env:A2A_SLIMRPC_PLUGIN_RELEASE_DOWNLOAD_BASE_URL
     if ($baseUrl) { $baseUrl = $baseUrl.TrimEnd('/') } else { $baseUrl = "https://github.com/$repo/releases/download" }
 
@@ -86,12 +91,22 @@ function Install-SlimrpcPlugin {
     $work = Join-Path ([IO.Path]::GetTempPath()) ('a2a-slimrpc-' + [guid]::NewGuid())
     New-Item -ItemType Directory -Path $work | Out-Null
     try {
-        $archive = Join-Path $work $archiveName
-        $checksumFile = "$archive.sha256"
+        foreach ($target in $targets) {
+            $stem = "$binary-v$version-$target"
+            $archiveName = "$stem.zip"
+            $archive = Join-Path $work $archiveName
+            $checksumFile = "$archive.sha256"
+            try {
+                Get-Url "$baseUrl/$tag/$archiveName.sha256" $checksumFile
+                break
+            } catch {
+                if ($target -eq $targets[-1]) { throw }
+                Write-Host "==> $tag has no Arm64 build; installing the x64 one"
+            }
+        }
 
         Write-Host "==> downloading $archiveName"
         Get-Url "$baseUrl/$tag/$archiveName" $archive
-        Get-Url "$baseUrl/$tag/$archiveName.sha256" $checksumFile
 
         $expected = ((Get-Content -Raw -Path $checksumFile).Trim() -split '\s+')[0].ToLowerInvariant()
         if (-not $expected) { throw "checksum file $archiveName.sha256 did not contain a SHA-256 value" }
