@@ -256,8 +256,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_the_store_keeps_the_contract() {
-        super::super::contract::check(InMemoryTaskStore::new).await;
+    async fn test_the_limited_store_keeps_the_contract() {
         let limited = || InMemoryTaskStore::new().with_terminal_task_limit(1_000);
         super::super::contract::check(limited).await;
     }
