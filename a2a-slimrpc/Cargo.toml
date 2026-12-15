@@ -32,8 +32,8 @@ tracing = { workspace = true }
 [features]
 fuzzing = []
 
-# Serving A2A 1.1, unstable until 1.1 is declared.
-unstable-1-1 = ["a2a-server/unstable-1-1"]
+# Serving and speaking A2A 1.1, unstable until 1.1 is declared.
+unstable-1-1 = ["a2a-server/unstable-1-1", "a2a-client/unstable-1-1"]
 
 [dev-dependencies]
 base64 = { workspace = true }

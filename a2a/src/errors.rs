@@ -139,6 +139,18 @@ pub fn a2a_error_from_details(code: i32, message: String, details: Vec<TypedDeta
     }
 }
 
+/// The generations a `TaskGenerationMismatchError` reports (spec §3.2.2).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskGenerationMismatch {
+    /// The task the request named, when the error carries it.
+    pub task_id: Option<String>,
+    /// The generation the request named in `ifGenerationMatch`.
+    pub expected: i64,
+    /// The task's generation when the request was refused.
+    pub current: i64,
+}
+
 /// An A2A protocol error.
 #[non_exhaustive]
 #[derive(Debug, Clone, thiserror::Error)]
@@ -248,6 +260,31 @@ impl A2AError {
             errordetails::PROTOCOL_DOMAIN,
             Some(metadata),
         )])
+    }
+
+    /// The generations of a task generation mismatch, read from the
+    /// `ErrorInfo` metadata every binding but SLIM RPC carries. `None` for any
+    /// other error, and for a mismatch that arrived without them.
+    pub fn generation_mismatch(&self) -> Option<TaskGenerationMismatch> {
+        if self.code != error_code::TASK_GENERATION_MISMATCH {
+            return None;
+        }
+        self.details
+            .as_deref()?
+            .iter()
+            .filter(|detail| detail.type_url == errordetails::ERROR_INFO_TYPE)
+            .find_map(|detail| {
+                let metadata = detail.value.get("metadata")?.as_object()?;
+                let generation = |key: &str| metadata.get(key)?.as_str()?.parse().ok();
+                Some(TaskGenerationMismatch {
+                    task_id: metadata
+                        .get("taskId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    expected: generation("expectedGeneration")?,
+                    current: generation("currentGeneration")?,
+                })
+            })
     }
 
     pub fn internal(msg: impl Into<String>) -> Self {
@@ -412,6 +449,48 @@ mod tests {
         assert_eq!(info["metadata"]["taskId"], "t1");
         assert_eq!(info["metadata"]["expectedGeneration"], "3");
         assert_eq!(info["metadata"]["currentGeneration"], "5");
+    }
+
+    /// The accessor reads what the constructor wrote, also after a JSON-RPC
+    /// round trip, and says nothing for an error without both generations.
+    #[test]
+    fn test_generation_mismatch_accessor() {
+        let sent = A2AError::task_generation_mismatch("t1", 3, 5);
+        let expected = TaskGenerationMismatch {
+            task_id: Some("t1".to_string()),
+            expected: 3,
+            current: 5,
+        };
+        assert_eq!(sent.generation_mismatch(), Some(expected.clone()));
+
+        let wire = sent.to_jsonrpc_error();
+        let details = wire.data.unwrap();
+        let details = details
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|detail| serde_json::from_value(detail.clone()).unwrap())
+            .collect();
+        let received = A2AError::new(wire.code, wire.message).with_details(details);
+        assert_eq!(received.generation_mismatch(), Some(expected));
+
+        let code_only = A2AError::new(error_code::TASK_GENERATION_MISMATCH, "mismatch");
+        assert_eq!(code_only.generation_mismatch(), None);
+        let other = A2AError::task_not_found("t1");
+        assert_eq!(other.generation_mismatch(), None);
+        let mut renamed = A2AError::task_generation_mismatch("t1", 3, 5);
+        renamed.code = error_code::TASK_NOT_FOUND;
+        assert_eq!(renamed.generation_mismatch(), None);
+        let mut unparsable = A2AError::task_generation_mismatch("t1", 3, 5);
+        unparsable.details = Some(vec![TypedDetail::error_info(
+            "TASK_GENERATION_MISMATCH",
+            errordetails::PROTOCOL_DOMAIN,
+            Some(HashMap::from([(
+                "currentGeneration".to_string(),
+                "five".to_string(),
+            )])),
+        )]);
+        assert_eq!(unparsable.generation_mismatch(), None);
     }
 
     #[test]

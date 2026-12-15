@@ -9,9 +9,82 @@ use a2a_pb::proto::a2a_service_client::A2aServiceClient;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use std::time::Duration;
+
 use tonic::transport::{Channel, Endpoint};
 
 use crate::errors::status_to_a2a_error;
+
+/// How a [`GrpcTransport`] notices that its connection is gone, as a NAT or a
+/// firewall can drop one without telling either end.
+///
+/// The default sends TCP keepalive probes after 15 s of silence, as the
+/// JSON-RPC and REST clients do, and no HTTP/2 PING. A PING is for a proxy
+/// that cuts a quiet connection, and a server may refuse it: Go's gRPC server
+/// by default answers a client that pings more often than every 5 minutes with
+/// GOAWAY `too_many_pings`. Turn it on with
+/// [`with_ping_interval`](Self::with_ping_interval) only for a server that
+/// allows it, and keep it at 5 minutes or more when unsure. A PING is sent
+/// only while a call or stream is open. A channel from
+/// [`GrpcTransport::from_channel`] keeps the settings it was built with.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepAlive {
+    /// The silence after which TCP probes start, repeated at that interval,
+    /// three in all. `None` sends none.
+    pub tcp: Option<Duration>,
+    /// The silence on a connection with an open call after which an HTTP/2
+    /// PING is sent. `None` sends none.
+    pub ping_interval: Option<Duration>,
+    /// How long a PING may go unanswered before the connection is dropped.
+    pub ping_timeout: Duration,
+}
+
+impl KeepAlive {
+    /// Cut the TCP probes' silence to `silence`, or turn them off with `None`.
+    pub fn with_tcp(mut self, silence: Option<Duration>) -> Self {
+        self.tcp = silence;
+        self
+    }
+
+    /// Send an HTTP/2 PING after `interval` of silence on a connection with
+    /// an open call or stream.
+    pub fn with_ping_interval(mut self, interval: Duration) -> Self {
+        self.ping_interval = Some(interval);
+        self
+    }
+
+    /// Drop the connection when a PING is not answered within `timeout`.
+    pub fn with_ping_timeout(mut self, timeout: Duration) -> Self {
+        self.ping_timeout = timeout;
+        self
+    }
+
+    fn apply(&self, endpoint: Endpoint) -> Endpoint {
+        let endpoint = endpoint
+            .tcp_keepalive(self.tcp)
+            .tcp_keepalive_interval(self.tcp)
+            .tcp_keepalive_retries(self.tcp.map(|_| 3));
+        match self.ping_interval {
+            Some(interval) => endpoint
+                .http2_keep_alive_interval(interval)
+                .keep_alive_timeout(self.ping_timeout)
+                .keep_alive_while_idle(false),
+            None => endpoint,
+        }
+    }
+}
+
+impl Default for KeepAlive {
+    /// TCP probes after 15 s, no PING, and 20 s to answer one if enabled.
+    fn default() -> Self {
+        KeepAlive {
+            tcp: Some(Duration::from_secs(15)),
+            ping_interval: None,
+            ping_timeout: Duration::from_secs(20),
+        }
+    }
+}
 
 /// gRPC transport — implements the `Transport` trait using tonic gRPC client.
 ///
@@ -29,11 +102,24 @@ fn normalize_grpc_endpoint(endpoint: &str) -> String {
     }
 }
 
+fn endpoint_for(url: &str, keep_alive: &KeepAlive) -> Result<Endpoint, A2AError> {
+    Endpoint::from_shared(normalize_grpc_endpoint(url))
+        .map(|endpoint| keep_alive.apply(endpoint))
+        .map_err(|e| A2AError::internal(format!("gRPC endpoint error: {e}")))
+}
+
 impl GrpcTransport {
+    /// Connects with the default [`KeepAlive`].
     pub async fn connect(endpoint: impl Into<String>) -> Result<Self, A2AError> {
-        let endpoint_str = normalize_grpc_endpoint(&endpoint.into());
-        let channel = Endpoint::from_shared(endpoint_str)
-            .map_err(|e| A2AError::internal(format!("gRPC endpoint error: {e}")))?
+        Self::connect_with(endpoint, KeepAlive::default()).await
+    }
+
+    /// Connects, and watches the connection as `keep_alive` says.
+    pub async fn connect_with(
+        endpoint: impl Into<String>,
+        keep_alive: KeepAlive,
+    ) -> Result<Self, A2AError> {
+        let channel = endpoint_for(&endpoint.into(), &keep_alive)?
             .connect()
             .await
             .map_err(|e| A2AError::internal(format!("gRPC connect error: {e}")))?;
@@ -259,6 +345,7 @@ impl Transport for GrpcTransport {
 pub struct GrpcTransportFactory {
     #[cfg(feature = "rustls-tls")]
     tls_config: Option<std::sync::Arc<rustls::ClientConfig>>,
+    keep_alive: KeepAlive,
 }
 
 impl GrpcTransportFactory {
@@ -266,13 +353,21 @@ impl GrpcTransportFactory {
         GrpcTransportFactory {
             #[cfg(feature = "rustls-tls")]
             tls_config: None,
+            keep_alive: KeepAlive::default(),
         }
+    }
+
+    /// Watch each connection as `keep_alive` says.
+    pub fn with_keep_alive(mut self, keep_alive: KeepAlive) -> Self {
+        self.keep_alive = keep_alive;
+        self
     }
 
     #[cfg(feature = "rustls-tls")]
     pub fn with_rustls_config(config: std::sync::Arc<rustls::ClientConfig>) -> Self {
         GrpcTransportFactory {
             tls_config: Some(config),
+            keep_alive: KeepAlive::default(),
         }
     }
 }
@@ -301,11 +396,11 @@ impl GrpcTransportFactory {
     async fn connect_tls(
         url: &str,
         tls_config: &std::sync::Arc<rustls::ClientConfig>,
+        keep_alive: &KeepAlive,
     ) -> Result<GrpcTransport, A2AError> {
         let url = normalize_grpc_endpoint(url);
         let server_name = server_name_from_url(&url)?;
-        let ep = Endpoint::from_shared(url)
-            .map_err(|e| A2AError::internal(format!("invalid endpoint: {e}")))?;
+        let ep = endpoint_for(&url, keep_alive)?;
         let transport = tonic_tls::TcpTransport::from_endpoint(&ep);
         let connector =
             tonic_tls::rustls::TlsConnector::new(transport, tls_config.clone(), server_name);
@@ -330,10 +425,13 @@ impl TransportFactory for GrpcTransportFactory {
     ) -> Result<Box<dyn Transport>, A2AError> {
         #[cfg(feature = "rustls-tls")]
         if let Some(tls_config) = &self.tls_config {
-            return Ok(Box::new(Self::connect_tls(&iface.url, tls_config).await?));
+            let keep_alive = &self.keep_alive;
+            return Ok(Box::new(
+                Self::connect_tls(&iface.url, tls_config, keep_alive).await?,
+            ));
         }
 
-        let transport = GrpcTransport::connect(&iface.url).await?;
+        let transport = GrpcTransport::connect_with(&iface.url, self.keep_alive).await?;
         Ok(Box::new(transport))
     }
 }
@@ -411,6 +509,27 @@ mod tests {
             matches!(items.as_slice(), [Err(error)] if error.message.contains("boom")),
             "{items:?}"
         );
+    }
+
+    /// The default probes TCP like the JSON-RPC and REST clients do, with no
+    /// PING for a server that does not allow one.
+    #[test]
+    fn test_the_default_keep_alive_probes_tcp_and_sends_no_ping() {
+        let keep_alive = KeepAlive::default();
+        assert_eq!(keep_alive.ping_interval, None);
+        let endpoint = endpoint_for("127.0.0.1:50051", &keep_alive).unwrap();
+        let fifteen = Some(Duration::from_secs(15));
+        assert_eq!(endpoint.get_tcp_keepalive(), fifteen);
+        assert_eq!(endpoint.get_tcp_keepalive_interval(), fifteen);
+        assert_eq!(endpoint.get_tcp_keepalive_retries(), Some(3));
+    }
+
+    #[test]
+    fn test_tcp_probes_can_be_turned_off() {
+        let keep_alive = KeepAlive::default().with_tcp(None);
+        let endpoint = endpoint_for("127.0.0.1:50051", &keep_alive).unwrap();
+        assert_eq!(endpoint.get_tcp_keepalive(), None);
+        assert_eq!(endpoint.get_tcp_keepalive_retries(), None);
     }
 
     #[test]

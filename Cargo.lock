@@ -35,6 +35,7 @@ version = "0.3.0"
 dependencies = [
  "a2a-lf",
  "a2a-pb",
+ "async-stream",
  "async-trait",
  "auto_impl",
  "bytes",
@@ -48,6 +49,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",

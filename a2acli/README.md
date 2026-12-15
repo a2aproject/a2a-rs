@@ -197,6 +197,10 @@ agent's selected card interface declare, bounded to 1.x and never below 1.0 —
 A2A reads an empty or pre-1.0 value as 0.3, so a version outside 1.x is
 refused as a usage error rather than downgraded, and any effective version
 other than the tool's own is named on stderr rather than applied silently.
+The interface is picked under the same limit, the pinned version or else the
+tool's own: of a binding the card lists at 1.0 and 1.1, `a2acli` uses the 1.0
+interface. When no interface at or below the limit is on a binding named with
+`--transport`, or the card has none, the card's own order applies.
 
 `--bearer`/`--api-key` (env `A2ACLI_BEARER`/`A2ACLI_API_KEY`) supply credentials;
 `--svc-param` is a separate, general-purpose transport-level key-value pair,

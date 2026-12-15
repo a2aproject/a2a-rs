@@ -2242,6 +2242,23 @@ fn supported_protocol_version() -> (u32, u32) {
     parse_protocol_version(VERSION).unwrap_or((1, 0))
 }
 
+/// The newest A2A version the client factory names that is not above `limit`.
+fn newest_a2a_version_up_to(limit: (u32, u32)) -> A2AVersion {
+    A2AVersion::ALL
+        .iter()
+        .rev()
+        .copied()
+        .find(|version| {
+            parse_protocol_version(version.as_str()).is_some_and(|parsed| parsed <= limit)
+        })
+        .unwrap_or(A2AVersion::V1_0)
+}
+
+/// The newest A2A version this build speaks, as the client factory names it.
+fn supported_a2a_version() -> A2AVersion {
+    newest_a2a_version_up_to(supported_protocol_version())
+}
+
 /// What the negotiation settled on, and why — kept together so the caller
 /// can report a downgrade rather than applying one silently (§13.2).
 struct NegotiatedVersion {
@@ -2455,8 +2472,36 @@ async fn resolve_client(cli: &Cli, matches: &ArgMatches) -> Result<ResolvedClien
         interceptors.push(Arc::new(a2a_client::middleware::LoggingInterceptor));
     }
 
-    let factory = builder.build();
-    let (client, interface) = factory.create_from_card_with_interface(&card).await?;
+    // Prefer an interface of the version in use: the one named with
+    // `--a2a-version`, else the one this build speaks. The version signaled
+    // below is negotiated against the interface selected, so one newer must
+    // not outrank an older one that is listed. When no interface of that
+    // version is on a binding the caller named with `--transport`, or none at
+    // all, the card is used as it was before and the version held (§13.2).
+    let limit = cli
+        .a2a_version
+        .as_deref()
+        .and_then(parse_protocol_version)
+        .map_or_else(supported_a2a_version, newest_a2a_version_up_to);
+    let named: Vec<&str> = cli
+        .transport
+        .iter()
+        .map(|binding| binding.protocol())
+        .collect();
+    let capped = builder.clone().maximum_version(limit);
+    let selected = match capped.build().create_from_card_with_interface(&card).await {
+        Ok((client, interface))
+            if named.is_empty() || named.contains(&interface.protocol_binding.as_str()) =>
+        {
+            Ok((client, interface))
+        }
+        Ok(_) => builder.build().create_from_card_with_interface(&card).await,
+        Err(error) if error.code == a2a::error_code::VERSION_NOT_SUPPORTED => {
+            builder.build().create_from_card_with_interface(&card).await
+        }
+        Err(error) => Err(error),
+    };
+    let (client, interface) = selected?;
 
     let negotiated = negotiate_a2a_version(
         cli.a2a_version.as_deref(),
@@ -5932,6 +5977,27 @@ mod tests {
         // No card was read, so nothing is advertised.
         assert_eq!(card.capabilities.streaming, None);
         assert!(card.skills.is_empty());
+    }
+
+    /// The factory's limit is the version this build negotiates with, named
+    /// from the same source.
+    #[test]
+    fn test_supported_a2a_version_is_the_one_this_build_speaks() {
+        let version = supported_a2a_version();
+        assert_eq!(
+            parse_protocol_version(version.as_str()),
+            Some(supported_protocol_version())
+        );
+    }
+
+    /// An explicit version limits the interface chosen to that version, and
+    /// one above any this client knows reads as the newest it knows.
+    #[test]
+    fn test_newest_a2a_version_up_to() {
+        assert_eq!(newest_a2a_version_up_to((1, 0)), A2AVersion::V1_0);
+        assert_eq!(newest_a2a_version_up_to((1, 1)), A2AVersion::V1_1);
+        assert_eq!(newest_a2a_version_up_to((1, 7)), A2AVersion::V1_1);
+        assert_eq!(newest_a2a_version_up_to((0, 3)), A2AVersion::V1_0);
     }
 
     #[test]

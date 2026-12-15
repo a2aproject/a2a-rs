@@ -20,6 +20,7 @@ JSON-RPC and REST bindings.
 | `rustls-tls` | yes | TLS with `rustls` and its default crypto provider. Also re-exports `rustls`. |
 | `rustls-no-provider` | no | TLS with `rustls` and no crypto provider; the application installs one. Also re-exports `rustls`. |
 | `native-tls` | no | TLS with the platform's native stack. |
+| `unstable-1-1` | no | Speaks A2A 1.1: the client picks the newest version an interface declares, and gains `wait_for_change`, `subscribe_resuming`, `RetryPolicy` and the factory's `minimum_version` and `maximum_version`. Unstable until 1.1 is declared; without it the client speaks 1.0. |
 | `fuzzing` | no | Exposes helpers for the fuzz targets. Not meant for applications. |
 
 See [TLS features](../../install.md#tls-features) for how to switch between them.

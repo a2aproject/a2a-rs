@@ -17,7 +17,8 @@ path = "src/main.rs"
 
 [dependencies]
 a2a = { workspace = true }
-a2a-client = { workspace = true }
+# The CLI speaks the A2A version the agent's card declares.
+a2a-client = { workspace = true, features = ["unstable-1-1"] }
 async-trait = { workspace = true }
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4.5"
