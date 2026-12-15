@@ -75,6 +75,8 @@ pub mod factory;
 #[cfg(feature = "unstable-1-1")]
 mod generation;
 pub mod jsonrpc;
+#[cfg(feature = "unstable-1-1")]
+mod live;
 pub mod middleware;
 mod push_config_compat;
 pub mod rest;
@@ -88,6 +90,8 @@ pub use factory::A2AClientFactory;
 pub use futures::stream::BoxStream;
 #[cfg(feature = "unstable-1-1")]
 pub use generation::RetryPolicy;
+#[cfg(feature = "unstable-1-1")]
+pub use live::LiveSession;
 #[cfg(feature = "unstable-1-1")]
 pub use tokio_util::sync::CancellationToken;
 pub use transport::{ServiceParams, Transport, TransportFactory};

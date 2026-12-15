@@ -52,6 +52,18 @@ impl Since1_1 for SendMessageRequest {
     }
 }
 
+impl Since1_1 for StreamRequest {
+    fn uses_1_1(&self) -> bool {
+        true
+    }
+
+    fn downgrade(&mut self) -> Result<(), A2AError> {
+        Err(A2AError::unsupported_operation(
+            "SendLiveMessage needs A2A 1.1, but this call goes out as 1.0",
+        ))
+    }
+}
+
 impl Since1_1 for TaskPushNotificationConfig {
     fn uses_1_1(&self) -> bool {
         self.protocol_version.is_some()

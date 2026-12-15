@@ -623,6 +623,14 @@ impl a2a_server::RequestHandler for ItkHandler {
         self.inner.send_streaming_message(ctx, req).await
     }
 
+    async fn send_live(
+        &self,
+        ctx: &a2a_server::CallContext,
+        uplink: BoxStream<'static, Result<StreamRequest, A2AError>>,
+    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
+        self.inner.send_live(ctx, uplink).await
+    }
+
     async fn get_task(
         &self,
         ctx: &a2a_server::CallContext,

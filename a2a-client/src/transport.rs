@@ -7,6 +7,9 @@ use auto_impl::auto_impl;
 use futures::stream::BoxStream;
 use std::collections::HashMap;
 
+#[cfg(feature = "unstable-1-1")]
+use crate::live::LiveSession;
+
 pub type ServiceParams = HashMap<String, Vec<String>>;
 
 /// The extension point for all protocol bindings.
@@ -30,6 +33,24 @@ pub trait Transport: Send + Sync {
         params: &ServiceParams,
         req: &SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError>;
+
+    /// Opens a live exchange (A2A 1.1 `SendLiveMessage`) with `first`. Only a
+    /// transport with a duplex stream serves it: the default refuses.
+    ///
+    /// A binding without one (HTTP) can serve it as an uplink of calls plus a
+    /// `subscribe` for the downlink: a first `request` that names a task has
+    /// no downlink of its own.
+    #[cfg(feature = "unstable-1-1")]
+    async fn send_live_message(
+        &self,
+        params: &ServiceParams,
+        first: &StreamRequest,
+    ) -> Result<LiveSession, A2AError> {
+        let _ = (params, first);
+        Err(A2AError::unsupported_operation(
+            "this transport does not support live messaging",
+        ))
+    }
 
     async fn get_task(
         &self,

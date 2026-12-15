@@ -108,6 +108,50 @@ fn map_proto_stream_item(
     }
 }
 
+/// One request of a live exchange. One that does not convert is an error of
+/// its own, which the exchange rejects without ending.
+fn read_stream_request(request: &proto::StreamRequest) -> Result<a2a::StreamRequest, A2AError> {
+    match pbconv::from_proto_stream_request(request) {
+        Ok(Some(request)) => Ok(request),
+        Ok(None) => Err(A2AError::invalid_params(
+            "unrecognised stream request payload",
+        )),
+        Err(violation) => Err(pbconv::invalid_request(violation)),
+    }
+}
+
+/// `events`, until `failure` brings a status: the call ends with it.
+fn until_failure(
+    events: BoxStreamResult<proto::StreamResponse>,
+    failure: tokio::sync::oneshot::Receiver<tonic::Status>,
+) -> BoxStreamResult<proto::StreamResponse> {
+    let state = (events, Some(failure), false);
+    Box::pin(futures::stream::unfold(
+        state,
+        |(mut events, failure, ended)| async move {
+            if ended {
+                return None;
+            }
+            let Some(mut waiting) = failure else {
+                let item = events.next().await?;
+                return Some((item, (events, None, false)));
+            };
+            tokio::select! {
+                biased;
+                status = &mut waiting => match status {
+                    Ok(status) => Some((Err(status), (events, None, true))),
+                    // The uplink ended without failing.
+                    Err(_) => {
+                        let item = events.next().await?;
+                        Some((item, (events, None, false)))
+                    }
+                },
+                item = events.next() => item.map(|item| (item, (events, Some(waiting), false))),
+            }
+        },
+    ))
+}
+
 /// A request that fails conversion is the caller's: `INVALID_ARGUMENT`.
 fn send_message_request(
     request: &proto::SendMessageRequest,
@@ -214,14 +258,39 @@ impl<H: RequestHandler> A2aService for GrpcHandler<H> {
 
     type SendLiveMessageStream = BoxStreamResult<proto::StreamResponse>;
 
-    /// A 1.1 method; it is served with live messaging (#658).
+    /// A 1.1 method, served by [`RequestHandler::send_live`]. The call ends
+    /// with status OK when the downlink does, at a terminal state; the
+    /// client's half-close ends the uplink only (A2A#2592).
     async fn send_live_message(
         &self,
-        _request: tonic::Request<tonic::Streaming<proto::StreamRequest>>,
+        request: tonic::Request<tonic::Streaming<proto::StreamRequest>>,
     ) -> Result<tonic::Response<Self::SendLiveMessageStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "SendLiveMessage is not supported",
-        ))
+        let ctx = self.call_context(request.metadata(), methods::SEND_LIVE_MESSAGE)?;
+        // A request that does not decode leaves the stream out of step, so
+        // the call ends with its status; the requests that follow would
+        // only be misread.
+        let (broken, failure) = tokio::sync::oneshot::channel();
+        let uplink = request
+            .into_inner()
+            .scan(Some(broken), |broken, item| {
+                futures::future::ready(match item {
+                    Ok(request) => Some(read_stream_request(&request)),
+                    Err(status) => {
+                        if let Some(broken) = broken.take() {
+                            let _ = broken.send(status);
+                        }
+                        None
+                    }
+                })
+            })
+            .boxed();
+        let downlink = self
+            .handler
+            .send_live(&ctx, uplink)
+            .await
+            .map_err(|e| a2a_error_to_status(&e))?;
+        let downlink = Box::pin(downlink.map(map_proto_stream_item));
+        Ok(tonic::Response::new(until_failure(downlink, failure)))
     }
 
     async fn create_task_push_notification_config(

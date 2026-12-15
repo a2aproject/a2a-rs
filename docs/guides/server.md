@@ -216,6 +216,48 @@ needs the `unstable-1-1` feature and `DefaultRequestHandler::with_protocol_versi
   accepted update keeps the artifact's `role`. A snapshot from the executor
   replaces the agent's artifacts, not the client's.
 
+### Live messaging
+
+`RequestHandler::send_live` serves `SendLiveMessage` (A2A 1.1, section 3.1.12):
+one exchange that the caller writes to and reads from at once. The gRPC binding
+serves it when the handler does, and `DefaultRequestHandler` does, for a 1.1
+caller. It is refused when the card declares `streaming: false`: unlike section
+3.3.4, which asks for the capability to be declared true, an undeclared one is
+served, as it is for every other streaming operation. A 1.0 caller is refused
+with `VersionNotSupportedError`.
+
+- **The first request binds the exchange to one task.** A `request` sends a
+  message, and the downlink opens with a snapshot that covers it. A `subscribe`
+  attaches to a task. The call fails only for what is wrong with the call: a
+  task that does not exist, an operation or a version the server does not
+  serve. A first request that the agent declines, or that a guard such as
+  `ifGenerationMatch` refuses, is one `StreamError`, and the call then ends with
+  status OK. One that cannot be read, or is of a kind the server does not know,
+  is a `StreamError` too, and the call waits for a request that binds it.
+- **The downlink follows the task** as a subscription does, across its turns,
+  and the call ends with status OK when the task is terminal. A client's
+  half-close ends only what it sends, so the downlink goes on to that point; a
+  half-close before any request ends the call at once. A request sent just
+  before the task ends may not be applied.
+- **A later request goes to the task, the executor's `admit` decides on it**,
+  and `ExecutorContext::inputs` carries it to the running turn. Its
+  configuration applies to it alone, and `returnImmediately` is ignored. The
+  requests after the first are read once the downlink has yielded its first
+  event, which is when the task exists, so the caller must read the downlink. A
+  caller that sends faster than it reads is slowed down: a request waits for
+  room in what the downlink holds, instead of the exchange being cut off.
+- **A request the agent declines is a `StreamError`**, not the end of the call:
+  a `subscribe` after the first request, a request naming another task, a
+  payload kind the server does not know, and any request `admit` or the store
+  refuses. Its `code` is the `google.rpc.Code` of the equivalent unary error, its
+  `referenceId` the message's `messageId` (or the first artifact's id), and the
+  task does not change. It reaches the caller of that request alone: it is
+  queued in the exchange, so no other stream and no webhook sees it. Sixteen
+  unread are kept; the next is answered once with `RESOURCE_EXHAUSTED`, and
+  those after it are dropped until the caller has read the queue empty.
+
+A `Message` that answers a later request is not delivered on the downlink.
+
 ## The store
 
 Every task the server keeps lives in a

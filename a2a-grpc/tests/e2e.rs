@@ -866,13 +866,17 @@ async fn grpc_transport_reports_a_part_without_content_in_a_response_as_internal
     handle.abort();
 }
 
-/// SendLiveMessage is in the 1.1 service but not served yet (#658).
+/// A handler that does not implement `send_live` answers SendLiveMessage
+/// UNIMPLEMENTED; `live_message.rs` has the one that does.
 #[tokio::test]
 async fn grpc_server_answers_send_live_message_unimplemented() {
     let (endpoint, handle) = spawn_grpc_server().await;
     let mut client = A2aServiceClient::connect(endpoint).await.unwrap();
-    let requests = stream::iter([proto::StreamRequest::default()]);
-    let status = client.send_live_message(requests).await.unwrap_err();
+    let mut request = tonic::Request::new(stream::iter([proto::StreamRequest::default()]));
+    request
+        .metadata_mut()
+        .insert("a2a-version", VERSION.parse().unwrap());
+    let status = client.send_live_message(request).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unimplemented);
     handle.abort();
 }
