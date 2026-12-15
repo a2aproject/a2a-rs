@@ -63,7 +63,7 @@ jobs:
 
       - name: Install just
         if: steps.changes.outputs.code == 'true'
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: just
 
