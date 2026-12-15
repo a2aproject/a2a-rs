@@ -5122,3 +5122,963 @@ mod unix_socket {
         assert!(!server.state.hosts.lock().unwrap().is_empty());
     }
 }
+
+/// The A2A 1.1 flags, against an agent served by the real handler.
+mod generations {
+    use super::*;
+    use a2a_server::{AgentExecutor, DefaultRequestHandler, ExecutorContext, InMemoryTaskStore};
+    use std::process::Output;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    /// "start" writes an artifact and asks a question, "answer" finishes the
+    /// task, "hold" works until `release` and then finishes, and anything
+    /// else, artifacts alone included, is acknowledged.
+    struct Turns {
+        release: Arc<Notify>,
+    }
+
+    impl AgentExecutor for Turns {
+        fn execute(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            let received: Vec<_> = ctx
+                .artifact_updates
+                .iter()
+                .map(|update| update.artifact.artifact_id.clone())
+                .collect();
+            let (task_id, context_id) = (ctx.task_id, ctx.context_id);
+            let mut events = Vec::new();
+            let held = ctx.message.as_ref().and_then(|m| m.text()) == Some("hold");
+            if held {
+                let working = TaskStatusUpdateEvent::new(
+                    task_id.clone(),
+                    context_id.clone(),
+                    TaskStatus::new(TaskState::Working),
+                );
+                let release = self.release.clone();
+                let finished = TaskStatusUpdateEvent::new(
+                    task_id,
+                    context_id,
+                    TaskStatus::new(TaskState::Completed),
+                );
+                return Box::pin(
+                    stream::once(async { Ok(StreamResponse::StatusUpdate(working)) }).chain(
+                        stream::once(async move {
+                            release.notified().await;
+                            Ok(StreamResponse::StatusUpdate(finished))
+                        }),
+                    ),
+                );
+            }
+            let (state, reply) = match ctx.message.as_ref().and_then(|m| m.text()) {
+                Some("start") => {
+                    let report = Artifact::new("report", vec![Part::text("draft")]);
+                    let update = TaskArtifactUpdateEvent::new(&task_id, &context_id, report);
+                    events.push(StreamResponse::ArtifactUpdate(update));
+                    (TaskState::InputRequired, "which one?".to_string())
+                }
+                Some("answer") => (TaskState::Completed, "done".to_string()),
+                _ => (
+                    TaskState::InputRequired,
+                    format!("received:{}", received.join(",")),
+                ),
+            };
+            let status = TaskStatus::new(state)
+                .with_message(Message::new(Role::Agent, vec![Part::text(reply)]));
+            let update = TaskStatusUpdateEvent::new(task_id, context_id, status);
+            events.push(StreamResponse::StatusUpdate(update));
+            Box::pin(stream::iter(events.into_iter().map(Ok)))
+        }
+
+        fn cancel(
+            &self,
+            _ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            Box::pin(stream::empty())
+        }
+    }
+
+    /// What reached the agent over HTTP: the JSON-RPC method and params, or
+    /// the URI of a REST call.
+    struct Call {
+        name: String,
+        version: Option<String>,
+        params: Value,
+    }
+
+    #[derive(Default)]
+    struct Wire {
+        calls: Mutex<Vec<Call>>,
+        arrived: Notify,
+    }
+
+    impl Wire {
+        fn clear(&self) {
+            self.calls.lock().unwrap().clear();
+        }
+
+        /// The params of each call to the JSON-RPC `method`.
+        fn params(&self, method: &str) -> Vec<Value> {
+            let calls = self.calls.lock().unwrap();
+            let named = calls.iter().filter(|call| call.name == method);
+            named.map(|call| call.params.clone()).collect()
+        }
+
+        /// The URI of each REST call whose URI contains `part`.
+        fn names(&self, part: &str) -> Vec<Value> {
+            let calls = self.calls.lock().unwrap();
+            let named = calls.iter().filter(|call| call.name.contains(part));
+            named.map(|call| Value::from(call.name.clone())).collect()
+        }
+
+        fn versions(&self) -> Vec<Option<String>> {
+            let calls = self.calls.lock().unwrap();
+            calls.iter().map(|call| call.version.clone()).collect()
+        }
+
+        /// Waits for a call whose name `matches`, and gives it with its params.
+        async fn arrival(&self, matches: impl Fn(&str) -> bool) -> (String, Value) {
+            let found = async {
+                loop {
+                    let hit = {
+                        let calls = self.calls.lock().unwrap();
+                        let found = calls.iter().find(|call| matches(&call.name));
+                        found.map(|call| (call.name.clone(), call.params.clone()))
+                    };
+                    if let Some(hit) = hit {
+                        return hit;
+                    }
+                    self.arrived.notified().await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), found)
+                .await
+                .expect("the call never arrived")
+        }
+    }
+
+    async fn record(
+        wire: Arc<Wire>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        let (parts, body) = request.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let rpc: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let (name, params) = match rpc["method"].as_str() {
+            Some(method) => (method.to_string(), rpc["params"].clone()),
+            None => (parts.uri.to_string(), Value::Null),
+        };
+        wire.calls.lock().unwrap().push(Call {
+            name,
+            version: header_value(&parts.headers, "a2a-version"),
+            params,
+        });
+        wire.arrived.notify_one();
+        let request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+        next.run(request).await
+    }
+
+    struct Agent {
+        base_url: String,
+        handler: Arc<DefaultRequestHandler>,
+        wire: Arc<Wire>,
+        release: Arc<Notify>,
+        version: A2AVersion,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Agent {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    /// The card of an agent at `base_url`, its interfaces declaring `version`.
+    fn card(base_url: &str, version: &str) -> AgentCard {
+        let interface = |path: &str, binding| {
+            AgentInterface::new(format!("{base_url}/{path}"), binding)
+                .with_protocol_version(version)
+        };
+        AgentCard::new("Generations", "A2A 1.1 fixture", VERSION.to_string())
+            .with_supported_interfaces(vec![
+                interface("jsonrpc", TRANSPORT_PROTOCOL_JSONRPC),
+                interface("rest", TRANSPORT_PROTOCOL_HTTP_JSON),
+            ])
+            .with_capabilities(
+                AgentCapabilities::default()
+                    .with_streaming(true)
+                    .with_user_artifacts(true),
+            )
+    }
+
+    impl Agent {
+        /// An agent serving `versions`, its card declaring the newest.
+        async fn spawn(versions: &[A2AVersion]) -> Agent {
+            let version = *versions.iter().max().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let card = card(&base_url, version.as_str());
+            let capabilities = card.capabilities.clone();
+            let release = Arc::new(Notify::new());
+            let turns = Turns {
+                release: release.clone(),
+            };
+            let handler = Arc::new(
+                DefaultRequestHandler::new(turns, InMemoryTaskStore::new())
+                    .with_capabilities(capabilities)
+                    .with_protocol_versions(versions.iter().copied()),
+            );
+            let wire = Arc::new(Wire::default());
+            let recording = {
+                let wire = wire.clone();
+                axum::middleware::from_fn(
+                    move |request: axum::extract::Request, next: axum::middleware::Next| {
+                        record(wire.clone(), request, next)
+                    },
+                )
+            };
+            let app = Router::new()
+                .route(
+                    WELL_KNOWN_AGENT_CARD_PATH,
+                    get(move || {
+                        let card = card.clone();
+                        async move { Json(card) }
+                    }),
+                )
+                .nest(
+                    "/jsonrpc",
+                    jsonrpc_router(handler.clone()).layer(recording.clone()),
+                )
+                .nest("/rest", rest_router(handler.clone()).layer(recording));
+            let handle = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Agent {
+                base_url,
+                handler,
+                wire,
+                release,
+                version,
+                handle,
+            }
+        }
+
+        fn context(&self) -> CallContext {
+            CallContext::default().with_version(self.version)
+        }
+
+        /// Sends `text` to the agent in process, to `task_id` or to a new task.
+        async fn send(&self, text: &str, task_id: Option<&str>) -> Task {
+            let mut message = Message::new(Role::User, vec![Part::text(text)]);
+            message.task_id = task_id.map(str::to_owned);
+            let request = SendMessageRequest::new(message);
+            match self.handler.send_message(&self.context(), request).await {
+                Ok(SendMessageResponse::Task(task)) => task,
+                other => panic!("not a task: {other:?}"),
+            }
+        }
+
+        /// A task with an artifact, waiting for an answer.
+        async fn start(&self) -> Task {
+            let task = self.send("start", None).await;
+            assert_eq!(task.status.state, TaskState::InputRequired);
+            task
+        }
+
+        fn command(&self) -> StdCommand {
+            let mut command = StdCommand::cargo_bin("a2acli").unwrap();
+            command.args(["--agent-card", self.base_url.as_str()]);
+            command
+        }
+
+        fn run(&self, args: &[&str]) -> Output {
+            self.command()
+                .args(["-o", "json"])
+                .args(args)
+                .output()
+                .unwrap()
+        }
+
+        /// The JSON `args` print, which they must do successfully.
+        fn json(&self, args: &[&str]) -> Value {
+            let output = self.run(args);
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            serde_json::from_slice(&output.stdout).unwrap()
+        }
+    }
+
+    fn generation(value: &Value) -> i64 {
+        value["generation"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// The error object, the last line of stderr after any warnings.
+    fn envelope(output: &Output) -> Value {
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+        parse_error_envelope(stderr.lines().last().unwrap())
+    }
+
+    const BINDINGS: [&str; 2] = ["jsonrpc", "rest"];
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn view_selects_the_fields_of_the_task() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        let task = agent.start().await;
+        for binding in BINDINGS {
+            let base = ["--transport", binding];
+            let get = |view: &str| {
+                agent.json(&[&base[..], &["task", "get", &task.id, "--view", view]].concat())
+            };
+            let (summary, full) = (get("summary"), get("full"));
+            assert!(summary.get("artifacts").is_none() && summary.get("history").is_none());
+            assert_eq!(full["artifacts"][0]["artifactId"], "report", "{binding}");
+            assert!(!full["history"].as_array().unwrap().is_empty());
+
+            // A listed task has neither artifacts nor timeline unless asked.
+            let list = |args: &[&str]| agent.json(&[&base[..], &["task", "list"], args].concat());
+            assert!(list(&[])["tasks"][0].get("timeline").is_none());
+            assert!(
+                list(&["--view", "full"])["tasks"][0]
+                    .get("timeline")
+                    .is_some()
+            );
+            assert!(
+                list(&["--view", "summary", "--include-artifacts"])["tasks"][0]
+                    .get("artifacts")
+                    .is_none()
+            );
+
+            // The view of what a send returns.
+            let send = |view: &str| {
+                let args = ["send", "--task-id", &task.id, "more", "--view", view];
+                agent.json(&[&base[..], &args].concat())
+            };
+            assert!(send("summary")["task"].get("artifacts").is_none());
+            assert!(send("full")["task"].get("artifacts").is_some());
+        }
+        let views: Vec<_> = agent
+            .wire
+            .params("GetTask")
+            .iter()
+            .map(|p| p["view"].clone())
+            .collect();
+        assert_eq!(views, ["TASK_VIEW_SUMMARY", "TASK_VIEW_FULL"]);
+        let sent = agent.wire.params("SendMessage");
+        assert_eq!(sent[0]["configuration"]["taskView"], "TASK_VIEW_SUMMARY");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_send_that_waits_for_the_task_reads_it_in_the_view_asked_for() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        for binding in BINDINGS {
+            agent.wire.clear();
+            let mut command = agent.command();
+            command.args([
+                "-o",
+                "json",
+                "--transport",
+                binding,
+                "--poll-interval",
+                "20ms",
+            ]);
+            command.args(["send", "--return-immediately", "--view", "summary", "hold"]);
+            let sending = tokio::task::spawn_blocking(move || command.output().unwrap());
+
+            // The task is working when the send comes back, so it is polled.
+            let polled = |name: &str| name == "GetTask" || name.contains("/tasks/");
+            agent.wire.arrival(polled).await;
+            agent.release.notify_one();
+            let output = sending.await.unwrap();
+            assert!(output.status.success(), "{binding}: {output:?}");
+            let sent: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(sent["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+
+            let views: Vec<Value> = match binding {
+                "jsonrpc" => agent.wire.params("GetTask"),
+                _ => agent.wire.names("/tasks/"),
+            }
+            .into_iter()
+            .map(|polled| match binding {
+                "jsonrpc" => polled["view"].clone(),
+                _ => Value::from(polled.as_str().unwrap().contains("view=TASK_VIEW_SUMMARY")),
+            })
+            .collect();
+            assert!(!views.is_empty(), "{binding}: the task was never polled");
+            let summary = match binding {
+                "jsonrpc" => Value::from("TASK_VIEW_SUMMARY"),
+                _ => Value::from(true),
+            };
+            assert!(
+                views.iter().all(|view| *view == summary),
+                "{binding}: {views:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_generation_is_in_the_text_output() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        let task = agent.start().await;
+        let output = agent
+            .command()
+            .args(["--a2a-version", "1.1", "task", "get", &task.id])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let line = format!("Generation: {}", task.generation.unwrap());
+        assert!(text.lines().any(|l| l == line), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn if_generation_match_sends_only_while_the_task_is_at_that_generation() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        let mut guarded = Vec::new();
+        for binding in BINDINGS {
+            let task = agent.start().await;
+            let current = task.generation.unwrap();
+            if binding == "jsonrpc" {
+                guarded.extend([current + 1, current]);
+            }
+            let send = |expected: i64| {
+                let expected = expected.to_string();
+                let args = ["--transport", binding, "send", "--task-id", &task.id];
+                agent.run(&[&args[..], &["more", "--if-generation-match", &expected]].concat())
+            };
+
+            let stale = send(current + 1);
+            assert_eq!(stale.status.code(), Some(1), "{binding}: {stale:?}");
+            let error = envelope(&stale);
+            assert_eq!(error["error"]["code"], "TASK_GENERATION_MISMATCH");
+            assert_eq!(error["error"]["a2aCode"], -32010);
+            let hint = error["error"]["hint"].as_str().unwrap();
+            let both = format!(
+                "is at generation {current}, but the request expected {}",
+                current + 1
+            );
+            assert!(hint.contains(&both), "{binding}: {hint}");
+            let read = [
+                "--a2a-version",
+                "1.1",
+                "--transport",
+                binding,
+                "task",
+                "get",
+            ];
+            let unchanged = agent.json(&[&read[..], &[&task.id]].concat());
+            assert_eq!(
+                generation(&unchanged),
+                current,
+                "{binding}: nothing was sent"
+            );
+
+            let accepted = send(current);
+            assert!(accepted.status.success(), "{binding}: {accepted:?}");
+            let sent: Value = serde_json::from_slice(&accepted.stdout).unwrap();
+            assert!(generation(&sent["task"]) > current);
+        }
+        let wired: Vec<i64> = agent
+            .wire
+            .params("SendMessage")
+            .iter()
+            .map(|p| {
+                p["configuration"]["ifGenerationMatch"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(wired, guarded);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_generation_returns_the_task_once_it_moves_past_that_generation() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        for (binding, view) in [("jsonrpc", Some("summary")), ("rest", None)] {
+            let task = agent.start().await;
+            let held = task.generation.unwrap().to_string();
+            agent.wire.clear();
+            let mut command = agent.command();
+            command.args([
+                "-o",
+                "json",
+                "--transport",
+                binding,
+                "task",
+                "get",
+                &task.id,
+            ]);
+            command.args(["--wait-generation", &held]);
+            if let Some(view) = view {
+                command.args(["--view", view]);
+            }
+            let waiting = tokio::task::spawn_blocking(move || command.output().unwrap());
+
+            // The poll is at the agent, which holds it: the task moves after.
+            let polled = |name: &str| name == "GetTask" || name.contains("currentGeneration=");
+            let (name, params) = agent.wire.arrival(polled).await;
+            match binding {
+                "jsonrpc" => assert_eq!(params["currentGeneration"], held),
+                _ => assert!(
+                    name.contains(&format!("currentGeneration={held}")),
+                    "{name}"
+                ),
+            }
+            agent.send("answer", Some(&task.id)).await;
+            let output = waiting.await.unwrap();
+            assert!(output.status.success(), "{binding}: {output:?}");
+            let moved: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(
+                generation(&moved) > held.parse::<i64>().unwrap(),
+                "{binding}"
+            );
+            assert_eq!(
+                moved.get("artifacts").is_none(),
+                view.is_some(),
+                "{binding}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_generation_gives_up_at_the_timeout() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        let task = agent.start().await;
+        let held = task.generation.unwrap().to_string();
+        let output = agent.run(&[
+            "--timeout",
+            "300ms",
+            "task",
+            "get",
+            &task.id,
+            "--wait-generation",
+            &held,
+        ]);
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
+        assert_eq!(envelope(&output)["error"]["code"], "A2ACLI_ERR_TIMEOUT");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_writes_artifacts_on_the_task() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        let dir = scratch_dir("artifact-file");
+        let file = write_card_file(&dir, "notes.txt", "from a file");
+        for binding in BINDINGS {
+            let task = agent.start().await;
+            let send = |args: &[&str]| {
+                let base = ["--transport", binding, "send", "--task-id", &task.id];
+                agent.json(&[&base[..], args].concat())
+            };
+            let path = file.to_str().unwrap();
+            let acknowledged = send(&[
+                "more",
+                "--artifact-id",
+                "notes",
+                "--artifact-name",
+                "Notes",
+                "--artifact-text",
+                "hello",
+                "--artifact-file",
+                path,
+            ]);
+            let status = &acknowledged["task"]["status"]["message"]["parts"][0];
+            assert_eq!(status["text"], "received:notes", "{binding}");
+            // More parts on the artifact, then one alone, with no message.
+            send(&[
+                "more",
+                "--artifact-id",
+                "notes",
+                "--artifact-append",
+                "--artifact-last-chunk",
+                "--artifact-text",
+                "again",
+            ]);
+            let alone = send(&["--artifact-id", "solo", "--artifact-text", "x"]);
+            let status = &alone["task"]["status"]["message"]["parts"][0];
+            assert_eq!(status["text"], "received:solo", "{binding}");
+
+            let read = [
+                "--a2a-version",
+                "1.1",
+                "--transport",
+                binding,
+                "task",
+                "get",
+            ];
+            let task = agent.json(&[&read[..], &[&task.id]].concat());
+            let artifacts = task["artifacts"].as_array().unwrap();
+            let notes = artifacts
+                .iter()
+                .find(|a| a["artifactId"] == "notes")
+                .unwrap();
+            assert_eq!(
+                (&notes["name"], &notes["role"]),
+                (&Value::from("Notes"), &Value::from("ROLE_USER"))
+            );
+            let parts = notes["parts"].as_array().unwrap();
+            assert_eq!(parts[0]["text"], "hello");
+            assert_eq!(parts[1]["filename"], "notes.txt");
+            assert_eq!(parts[2]["text"], "again", "{binding}: appended");
+            assert!(artifacts.iter().any(|a| a["artifactId"] == "solo"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let sent = agent.wire.params("SendMessage");
+        let chunk = &sent[1]["artifactUpdates"][0];
+        assert_eq!(
+            (&chunk["append"], &chunk["lastChunk"]),
+            (&Value::Bool(true), &Value::Bool(true))
+        );
+        assert_eq!(chunk["artifact"]["role"], "ROLE_USER");
+        assert!(
+            sent[2].get("message").is_none(),
+            "an artifact alone: {sent:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_artifact_needs_a_part_and_a_task_when_it_goes_alone() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        let task = agent.start().await;
+        let cases: [&[&str]; 3] = [
+            &["send", "--task-id", &task.id, "hi", "--artifact-id", "a"],
+            &["send", "--artifact-id", "a", "--artifact-text", "x"],
+            &["send", "hi", "--artifact-text", "x"],
+        ];
+        for args in cases {
+            let output = agent.run(args);
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+            assert_eq!(envelope(&output)["error"]["code"], "A2ACLI_ERR_USAGE");
+        }
+        assert!(agent.wire.params("SendMessage").is_empty());
+    }
+
+    /// The card is the contract: an agent that does not declare
+    /// `userArtifacts` is not sent artifacts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn artifacts_are_not_sent_to_a_card_that_does_not_declare_them() {
+        // Nothing listens at the interface: only the check can answer.
+        let card =
+            card("http://unused.invalid", "1.1").with_capabilities(AgentCapabilities::default());
+        let dir = scratch_dir("no-user-artifacts");
+        let path = write_card_file(&dir, "card.json", &serde_json::to_string(&card).unwrap());
+        let output = StdCommand::cargo_bin("a2acli")
+            .unwrap()
+            .args([
+                "--agent-card",
+                path.to_str().unwrap(),
+                "-o",
+                "json",
+                "send",
+                "--task-id",
+                "t",
+                "hi",
+            ])
+            .args(["--artifact-id", "a", "--artifact-text", "x"])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let error = envelope(&output);
+        assert_eq!(error["error"]["code"], "UNSUPPORTED_OPERATION", "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("userArtifacts")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_1_0_agent_is_sent_no_1_1_field_and_refuses_a_flag_that_needs_one() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0]).await;
+        let task = agent.send("start", None).await;
+
+        // A hint is left off, and said so.
+        let output = agent.run(&["task", "get", &task.id, "--view", "summary"]);
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+        assert!(stderr.contains("--view needs A2A 1.1"), "{stderr}");
+        let shown: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(shown.get("artifacts").is_some(), "the whole task came back");
+        assert!(agent.wire.params("GetTask")[0].get("view").is_none());
+        assert_eq!(agent.wire.versions(), [Some("1.0".to_string())]);
+
+        // The others would change what the call does.
+        agent.wire.clear();
+        let refused: [(&str, &[&str]); 3] = [
+            (
+                "--if-generation-match",
+                &[
+                    "send",
+                    "--task-id",
+                    &task.id,
+                    "hi",
+                    "--if-generation-match",
+                    "1",
+                ],
+            ),
+            (
+                "--wait-generation",
+                &["task", "get", &task.id, "--wait-generation", "1"],
+            ),
+            (
+                "--artifact-id",
+                &[
+                    "send",
+                    "--task-id",
+                    &task.id,
+                    "hi",
+                    "--artifact-id",
+                    "a",
+                    "--artifact-text",
+                    "x",
+                ],
+            ),
+        ];
+        for (flag, args) in refused {
+            let output = agent.run(args);
+            assert_eq!(output.status.code(), Some(2), "{flag}: {output:?}");
+            let message = envelope(&output)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(
+                message.contains(&format!("{flag} needs A2A 1.1")),
+                "{message}"
+            );
+        }
+        assert!(
+            agent.wire.versions().is_empty(),
+            "nothing reached the agent"
+        );
+    }
+
+    /// A flag that needs 1.1 reads the card at 1.1, though a2acli speaks 1.0
+    /// without one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flag_that_needs_1_1_signals_1_1_to_an_agent_that_serves_it() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        let task = agent.start().await;
+        let interface = |version: &str| {
+            AgentInterface::new(
+                format!("{}/jsonrpc", agent.base_url),
+                TRANSPORT_PROTOCOL_JSONRPC,
+            )
+            .with_protocol_version(version)
+        };
+        let card = card(&agent.base_url, "1.1")
+            .with_supported_interfaces(vec![interface("1.0"), interface("1.1")]);
+        let dir = scratch_dir("flag-reads-1-1");
+        let path = write_card_file(&dir, "card.json", &serde_json::to_string(&card).unwrap());
+        let run = |args: &[&str]| {
+            let base = ["--agent-card", path.to_str().unwrap(), "-o", "json"];
+            let output = StdCommand::cargo_bin("a2acli")
+                .unwrap()
+                .args(base)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            agent.wire.versions().pop().unwrap()
+        };
+        assert_eq!(run(&["task", "get", &task.id]).as_deref(), Some("1.0"));
+        assert_eq!(
+            run(&["task", "get", &task.id, "--view", "summary"]).as_deref(),
+            Some("1.1")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An endpoint has no card to say it serves 1.1, so the version is named.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_endpoint_is_read_as_1_1_only_when_the_version_is_named() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        let task = agent.start().await;
+        let behind = (task.generation.unwrap() - 1).to_string();
+        let endpoint = format!("{}/jsonrpc", agent.base_url);
+        let get = |named: &[&str], flag: &[&str]| {
+            agent.wire.clear();
+            StdCommand::cargo_bin("a2acli")
+                .unwrap()
+                .args(["--endpoint", endpoint.as_str(), "--transport", "jsonrpc"])
+                .args(named)
+                .args(["-o", "json", "task", "get", &task.id])
+                .args(flag)
+                .output()
+                .unwrap()
+        };
+        let sent = || {
+            let params = agent.wire.params("GetTask");
+            (params[0].clone(), agent.wire.versions().pop().unwrap())
+        };
+
+        // A hint is left off, a flag that changes the call is refused.
+        let hint = ["--view", "summary"];
+        assert!(get(&[], &hint).status.success());
+        let (params, version) = sent();
+        assert_eq!(version.as_deref(), Some("1.0"));
+        assert!(params.get("view").is_none(), "{params}");
+        let wait = ["--wait-generation", behind.as_str()];
+        let refused = get(&[], &wait);
+        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("needs A2A 1.1"));
+
+        let named = ["--a2a-version", "1.1"];
+        assert!(get(&named, &hint).status.success());
+        let (params, version) = sent();
+        assert_eq!(version.as_deref(), Some("1.1"));
+        assert_eq!(params["view"], "TASK_VIEW_SUMMARY");
+        let waited = get(&named, &wait);
+        assert!(waited.status.success(), "{waited:?}");
+        assert_eq!(sent().0["currentGeneration"], behind);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn subscribe_resumes_after_the_generation_given() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::process::Stdio;
+
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        let task = agent.start().await;
+        // One behind the task: the stream has something to open with.
+        let seen = task.generation.unwrap() - 1;
+        agent.wire.clear();
+        let mut command = agent.command();
+        command.args(["-o", "json", "task", "subscribe", &task.id]);
+        command.args(["--last-seen-generation", &seen.to_string()]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+
+        // The first event is the subscription: the task ends only after it.
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let (mut stdout, first) = tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            (stdout, line)
+        })
+        .await
+        .unwrap();
+        let (_, params) = agent.wire.arrival(|name| name == "SubscribeToTask").await;
+        assert_eq!(params["lastSeenGeneration"], seen.to_string());
+        agent.send("answer", Some(&task.id)).await;
+        let (status, rest) = tokio::task::spawn_blocking(move || {
+            let mut rest = String::new();
+            stdout.read_to_string(&mut rest).unwrap();
+            (child.wait().unwrap(), rest)
+        })
+        .await
+        .unwrap();
+        assert!(status.success(), "{status:?}");
+
+        let events = parse_json_lines(&format!("{first}{rest}"));
+        let carried: Vec<_> = events
+            .iter()
+            .map(|e| generation(e.as_object().unwrap().values().next().unwrap()))
+            .collect();
+        assert!(
+            carried.iter().all(|generation| *generation > seen),
+            "{carried:?}"
+        );
+        assert!(
+            events
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("TASK_STATE_COMPLETED")
+        );
+    }
+
+    /// An agent that cuts the first subscription after two events, and
+    /// continues in the second. Each request's params are kept.
+    async fn cutting_agent() -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let kept = requests.clone();
+        let update = |state: TaskState, generation: i64| {
+            let mut update = TaskStatusUpdateEvent::new("t", "c", TaskStatus::new(state));
+            update.generation = Some(generation);
+            StreamResponse::StatusUpdate(update)
+        };
+        let handle_request = move |Json(rpc): Json<Value>| {
+            let kept = kept.clone();
+            async move {
+                let call = {
+                    let mut kept = kept.lock().unwrap();
+                    kept.push(rpc["params"].clone());
+                    kept.len()
+                };
+                let events = match call {
+                    1 => vec![update(TaskState::Working, 3), update(TaskState::Working, 4)],
+                    // The same state as before the cut, which is new.
+                    _ => vec![
+                        update(TaskState::Working, 5),
+                        update(TaskState::Completed, 6),
+                    ],
+                };
+                let body: String = events
+                    .iter()
+                    .map(|event| {
+                        let message =
+                            serde_json::json!({"jsonrpc": "2.0", "id": rpc["id"], "result": event});
+                        format!("data: {message}\n\n")
+                    })
+                    .collect();
+                axum::response::Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        };
+        let card = card(&base_url, "1.1");
+        let app = Router::new()
+            .route(
+                WELL_KNOWN_AGENT_CARD_PATH,
+                get(move || {
+                    let card = card.clone();
+                    async move { Json(card) }
+                }),
+            )
+            .route("/jsonrpc", axum::routing::post(handle_request));
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base_url, requests, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_subscription_resumes_after_the_last_generation_delivered() {
+        let (base_url, requests, handle) = cutting_agent().await;
+        let output = StdCommand::cargo_bin("a2acli")
+            .unwrap()
+            .args([
+                "--agent-card",
+                &base_url,
+                "-o",
+                "json",
+                "--poll-interval",
+                "10ms",
+            ])
+            .args(["task", "subscribe", "t", "--last-seen-generation", "2"])
+            .output()
+            .unwrap();
+        handle.abort();
+        assert!(output.status.success(), "{output:?}");
+        let asked: Vec<_> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p["lastSeenGeneration"].clone())
+            .collect();
+        assert_eq!(asked, ["2", "4"]);
+        // The event after the cut is printed though it says what the last one did.
+        let events = parse_json_lines(&String::from_utf8(output.stdout).unwrap());
+        let carried: Vec<_> = events
+            .iter()
+            .map(|e| generation(&e["statusUpdate"]))
+            .collect();
+        assert_eq!(carried, [3, 4, 5, 6]);
+    }
+}
