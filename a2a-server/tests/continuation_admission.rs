@@ -13,8 +13,8 @@
 
 use a2a::{
     A2AError, CancelTaskRequest, GetTaskRequest, ListTasksRequest, ListTasksResponse, Message,
-    Part, Role, SendMessageRequest, SendMessageResponse, StreamResponse,
-    Task, TaskState, TaskStatus, TaskStatusUpdateEvent,
+    Part, Role, SendMessageRequest, SendMessageResponse, StreamResponse, Task, TaskState,
+    TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_server::task_store::TaskVersion;
 use a2a_server::{

@@ -1891,12 +1891,10 @@ mod tests {
         time::{Duration, timeout},
     };
 
-    fn task_id_for_event(event: &StreamResponse) -> Option<&str> {
+    fn status_update_task_id(event: &StreamResponse) -> Option<&str> {
         match event {
-            StreamResponse::Task(task) => Some(&task.id),
             StreamResponse::StatusUpdate(update) => Some(&update.task_id),
-            StreamResponse::ArtifactUpdate(update) => Some(&update.task_id),
-            StreamResponse::Message(_) => None,
+            _ => None,
         }
     }
 
@@ -3182,8 +3180,11 @@ mod tests {
             .collect()
             .await;
         assert!(matches!(events.last(), Some(Err(error)) if error.message == "executor exploded"));
-        let task_id = task_id_for_event(events[0].as_ref().unwrap())
-            .unwrap()
+        let task_id = events
+            .iter()
+            .flatten()
+            .find_map(status_update_task_id)
+            .expect("working status has a task ID")
             .to_owned();
 
         let task = handler
@@ -6316,13 +6317,18 @@ mod tests {
 
         // The snapshot is the task as of the subscription: still SUBMITTED,
         // or already WORKING if the executor's first event got there first.
-        loop {
-            match subscription.next().await.unwrap().unwrap() {
-                StreamResponse::Task(task) if task.status.state == TaskState::Working => break,
-                StreamResponse::Task(task) => assert_eq!(task.status.state, TaskState::Submitted),
-                other => panic!("expected a task, got {other:?}"),
-            }
+        let mut snapshot = subscription.next().await.unwrap().unwrap();
+        while matches!(&snapshot, StreamResponse::Task(task) if task.status.state == TaskState::Submitted)
+        {
+            snapshot = subscription.next().await.unwrap().unwrap();
         }
+        assert!(
+            matches!(
+                &snapshot,
+                StreamResponse::Task(task) if task.status.state == TaskState::Working
+            ),
+            "expected the working task, got {snapshot:?}"
+        );
 
         // The executor may not wait on `release` yet: keep the permit.
         release.notify_one();
@@ -7626,7 +7632,7 @@ mod tests {
             ),
             "expected working status, got {working:?}"
         );
-        let task_id = task_id_for_event(&working)
+        let task_id = status_update_task_id(&working)
             .expect("working status has a task ID")
             .to_owned();
         let canceled = handler
