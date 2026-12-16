@@ -25,6 +25,7 @@ pub fn a2a_error_to_rpc_error(err: &A2AError) -> slim_rpc::RpcError {
             slim_rpc::RpcError::internal(err.message.clone())
         }
         error_code::TASK_GENERATION_MISMATCH => slim_rpc::RpcError::aborted(err.message.clone()),
+        error_code::METHOD_NOT_FOUND => slim_rpc::RpcError::unimplemented(err.message.clone()),
         _ => slim_rpc::RpcError::unknown(err.message.clone()),
     }
 }
@@ -79,6 +80,7 @@ mod tests {
             (error_code::INVALID_PARAMS, RpcCode::InvalidArgument),
             (error_code::INTERNAL_ERROR, RpcCode::Internal),
             (error_code::TASK_GENERATION_MISMATCH, RpcCode::Aborted),
+            (error_code::METHOD_NOT_FOUND, RpcCode::Unimplemented),
         ];
 
         for (code, expected) in cases {

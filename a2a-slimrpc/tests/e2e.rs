@@ -269,10 +269,20 @@ struct TestHandler {
     /// The `did:key` of the client that sends `identity-required`: its token's subject and
     /// issuer must both be this value.
     caller_did_key: Option<String>,
+    /// Whether it serves A2A 1.1 as well as 1.0.
+    serves_1_1: bool,
 }
 
 #[async_trait]
 impl RequestHandler for TestHandler {
+    fn supported_versions(&self) -> &[A2AVersion] {
+        if self.serves_1_1 {
+            &[A2AVersion::V1_0, A2AVersion::V1_1]
+        } else {
+            &[A2AVersion::V1_0]
+        }
+    }
+
     async fn send_message(
         &self,
         ctx: &CallContext,
@@ -478,6 +488,7 @@ async fn slimrpc_transport_end_to_end() {
     let handler = Arc::new(TestHandler {
         target: env.target(),
         caller_did_key: Some(client_did_key),
+        serves_1_1: false,
     });
     SlimRpcHandler::new(handler).register(&env.server);
     env.start().await;
@@ -607,6 +618,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
     let handler = Arc::new(TestHandler {
         target: env.target(),
         caller_did_key: None,
+        serves_1_1: false,
     });
     SlimRpcHandler::new(handler).register(&env.server);
     env.start().await;
@@ -790,6 +802,7 @@ async fn slimrpc_server_rejects_an_unsupported_version() {
     let handler = Arc::new(TestHandler {
         target: env.target(),
         caller_did_key: None,
+        serves_1_1: false,
     });
     SlimRpcHandler::new(handler).register(&env.server);
     env.start().await;
@@ -821,6 +834,7 @@ async fn slimrpc_server_rejects_a_missing_message_and_a_part_without_content() {
     let handler = Arc::new(TestHandler {
         target: env.target(),
         caller_did_key: None,
+        serves_1_1: false,
     });
     SlimRpcHandler::new(handler).register(&env.server);
     env.start().await;
@@ -1739,6 +1753,32 @@ mod live_1_1 {
 
         let old = A2AClient::new(env.transport_from_channel("old").await);
         let refused = old.send_live_message(&say("hello")).await.err().unwrap();
+        assert_eq!(refused.code, error_code::UNSUPPORTED_OPERATION);
+        env.shutdown().await;
+    }
+
+    /// A handler that does not serve `SendLiveMessage` leaves the method
+    /// unimplemented, as an unregistered one is, and as gRPC answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slimrpc_live_unserved_by_the_handler_is_unimplemented() {
+        let env = TestEnv::new("live-unserved").await;
+        let handler = TestHandler {
+            target: env.target(),
+            caller_did_key: None,
+            serves_1_1: true,
+        };
+        SlimRpcHandler::new(Arc::new(handler)).register(&env.server);
+        env.start().await;
+
+        let (uplink, requests) = mpsc::unbounded_channel();
+        let mut call = raw_call(&env, "1.1", requests).await;
+        uplink.send(encoded(&say("hello"))).unwrap();
+        let refused = next(&mut call).await.unwrap_err();
+        assert_eq!(refused.code(), RpcCode::Unimplemented, "{refused}");
+
+        let client = client(&env, "live").await;
+        let mut session = client.send_live_message(&say("hello")).await.unwrap();
+        let refused = next(&mut session).await.unwrap_err();
         assert_eq!(refused.code, error_code::UNSUPPORTED_OPERATION);
         env.shutdown().await;
     }
