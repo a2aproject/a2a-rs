@@ -13,32 +13,22 @@ Corpus: `scenarios/acts` of a2aproject/a2a-itk@15574694c7e1, a mirror of
 
 ## Live messages
 
-The server does not serve `SendLiveMessage`, the client cannot send one, and
-the agent does not declare `tck-live-echo` or `tck-live-reject`.
+gRPC serves `SendLiveMessage` and its client opens one (#658). The JSON-RPC and
+REST bindings do not yet (#660).
 
 | Test | A2A | Bindings | Level | Reason | Fixed by |
 | --- | --- | --- | --- | --- | --- |
-| `STREAM-LIVE-001` | 1.1 | all | must | no live exchange | #658, #660 |
-| `STREAM-LIVE-002` | 1.1 | all | must | no live exchange | #658, #660 |
+| `STREAM-LIVE-001` | 1.1 | jsonrpc, rest | must | no live exchange | #660 |
+| `STREAM-LIVE-002` | 1.1 | jsonrpc, rest | must | no live exchange | #660 |
 | `STREAM-LIVE-003` | 1.1 | jsonrpc, rest | should | no live exchange | #660 |
-| `STREAM-LIVE-004` | 1.1 | all | must | no live exchange | #658, #660 |
-| `STREAM-LIVE-005` | 1.1 | grpc | must | no live exchange | #658 |
-| `STREAM-LIVE-006` | 1.1 | grpc | must | no live exchange | #658 |
-| `STREAM-LIVE-007` | 1.1 | grpc | must | no live exchange | #658 |
-| `STREAM-LIVE-008` | 1.1 | grpc | should | no live exchange | #658 |
-| `STREAM-LIVE-009` | 1.1 | all | must | method not found instead of UnsupportedOperationError | #658, #660 |
-| `STREAM-LIVE-010` | 1.1 | all | must | method not found instead of TaskNotFoundError | #658, #660 |
-| `STREAM-LIVE-011` | 1.1 | all | should | no live exchange | #658, #660 |
-| `STREAM-LIVE-012` | 1.1 | grpc | should | no live exchange | #658 |
-| `STREAM-LIVE-013` | 1.1 | all | must | no live exchange | #658, #660 |
-| `STREAM-LIVE-014` | 1.1 | all | should | no live exchange | #658, #660 |
-| `STREAM-LIVE-015` | 1.1 | grpc | must | no live exchange | #658 |
-| `STREAM-LIVE-016` | 1.1 | grpc | must | no live exchange | #658 |
-| `STREAM-LIVE-017` | 1.1 | all | must | no live exchange | #658, #660 |
-| `STREAM-LIVE-018` | 1.1 | grpc | must | no live exchange | #658 |
-| `STREAM-LIVE-019` | 1.1 | grpc | should | no live exchange | #658 |
-| `PUSH-DELIV-004` | 1.1 | grpc | must | needs `tck-live-reject` | #658 |
-| `CLIENT-PARSE-011` | 1.1 | all | must | the client cannot send a live message | #658, #660 |
+| `STREAM-LIVE-004` | 1.1 | jsonrpc, rest | must | no live exchange | #660 |
+| `STREAM-LIVE-009` | 1.1 | jsonrpc, rest | must | method not found instead of UnsupportedOperationError | #660 |
+| `STREAM-LIVE-010` | 1.1 | jsonrpc, rest | must | method not found instead of TaskNotFoundError | #660 |
+| `STREAM-LIVE-011` | 1.1 | all | should | grpc: the snapshot that opens a new task lacks the client's artifacts, which follow as events; jsonrpc, rest: no live exchange | #660, a follow-up |
+| `STREAM-LIVE-013` | 1.1 | jsonrpc, rest | must | no live exchange | #660 |
+| `STREAM-LIVE-014` | 1.1 | jsonrpc, rest | should | no live exchange | #660 |
+| `STREAM-LIVE-017` | 1.1 | jsonrpc, rest | must | no live exchange | #660 |
+| `CLIENT-PARSE-011` | 1.1 | all | must | the fixture is a JSON-RPC stream, which the client cannot send a live message over yet | #660 |
 
 ## User artifacts
 
@@ -48,19 +38,15 @@ the agent does not declare `tck-live-echo` or `tck-live-reject`.
 
 ## Counts
 
-Passed of run, local runs on 2026-12-12 and 2026-12-13 with
-`ITK_ACTS_TRANSPORTS=jsonrpc,grpc,rest`. "Before" for 1.0 is the base commit
-(4cf5dc7) against a2a-itk main. "Before" for 1.1 is the agent serving 1.1 with
-its 1.1 card but none of the new behaviours. "After" is this change on top of
-the long-poll change (#716), which fixes `CORE-POLL-002` and `CORE-POLL-003`,
-and the 1.1 ITK behaviours (#719); it fixes `STREAM-MSGUPD-001`,
-`STREAM-MSGUPD-002`, `STREAM-SUB-005`, `STREAM-SUB-006`, `STREAM-TS-002` and
-`CORE-USERART-011`. `PUSH-VER-003` failed on REST in that run, as it did one
-run in four on JSON-RPC, until the push worker sent a push again after a
-closed connection. No test was skipped.
+Passed of run, local runs with `ITK_ACTS_TRANSPORTS=jsonrpc,grpc,rest` and
+`ITK_ACTS_SPEC_VERSIONS=1.0,1.1`. "Before" is `dev-1.1` at aa6dc9f, from the
+runs of 2026-12-12 and 2026-12-13; "after" is #658, run on 2026-12-16. It fixes
+18 tests on gRPC: `STREAM-LIVE-001`, `-002`, `-004` to `-010` and `-012` to
+`-019`, and `PUSH-DELIV-004`. `PUSH-VER-003`, which failed on REST in the
+earlier run, passed on all three. No test was skipped.
 
 | Binding | 1.0 before | 1.0 after | 1.1 before | 1.1 after |
 | --- | --- | --- | --- | --- |
-| jsonrpc | 101/101 | 102/102 | 155/186 | 175/186 |
-| grpc | 88/88 | 89/89 | 141/181 | 160/181 |
-| rest | 94/94 | 95/95 | 146/178 | 165/178 |
+| jsonrpc | 102/102 | 102/102 | 175/186 | 175/186 |
+| grpc | 89/89 | 89/89 | 160/181 | 178/181 |
+| rest | 95/95 | 95/95 | 165/178 | 166/178 |

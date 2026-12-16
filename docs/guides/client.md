@@ -156,6 +156,30 @@ let transport = GrpcTransport::connect_with(url, keep_alive).await?;
 A ping is sent only while a call or stream is open. A channel passed to
 `GrpcTransport::from_channel` keeps the settings it was built with.
 
+## Live messaging
+
+`A2AClient::send_live_message` opens an exchange on a transport with a duplex
+stream (gRPC) and returns a `LiveSession`. The session is a `Stream` of the
+downlink: the task's events, and a `StreamError` for each later request the
+agent declined. It ends when the server ends the call, at a terminal state.
+
+```rust
+let first = StreamRequest::new(StreamRequestPayload::Request(request));
+let mut session = client.send_live_message(&first).await?;
+session.send(StreamRequest::new(StreamRequestPayload::Request(more))).await?;
+session.close_uplink(); // half-close: the downlink goes on
+while let Some(event) = session.next().await {
+    println!("{:?}", event?);
+}
+```
+
+A later request that names no task goes to the task the first request bound.
+A first request that the agent declines arrives as one `StreamError`, and the
+session then ends. The tenant of the interface the client selected replaces the
+tenant of every request. A client that speaks 1.0 is refused with
+`UnsupportedOperationError`, and a transport without a duplex stream refuses it
+too. It needs the `unstable-1-1` feature.
+
 ## A refused guard
 
 A message with `if_generation_match` at the wrong generation fails with
@@ -177,8 +201,9 @@ alone, so `generation_mismatch` returns `None` there; match
 
 | Type | Crate | Reference |
 | --- | --- | --- |
-| `A2AClient::wait_for_change`, `subscribe_resuming`, `with_version` | `a2a-client-lf` (`unstable-1-1`) | [`a2a_client::client`](https://docs.rs/a2a-client-lf/latest/a2a_client/client/index.html) |
+| `A2AClient::wait_for_change`, `subscribe_resuming`, `send_live_message`, `with_version` | `a2a-client-lf` (`unstable-1-1`) | [`a2a_client::client`](https://docs.rs/a2a-client-lf/latest/a2a_client/client/index.html) |
 | `A2AClientFactory::builder().minimum_version` | `a2a-client-lf` (`unstable-1-1`) | [`a2a_client::factory`](https://docs.rs/a2a-client-lf/latest/a2a_client/factory/index.html) |
+| `LiveSession` | `a2a-client-lf` | [`a2a_client`](https://docs.rs/a2a-client-lf/latest/a2a_client/index.html) |
 | `RetryPolicy`, `CancellationToken` | `a2a-client-lf` (`unstable-1-1`) | [`a2a_client`](https://docs.rs/a2a-client-lf/latest/a2a_client/index.html) |
 | `TaskGenerationMismatch` | `a2a-lf` | [`a2a::errors`](https://docs.rs/a2a-lf/latest/a2a/errors/index.html) |
 | `KeepAlive` | `a2a-grpc` | [`a2a_grpc::client`](https://docs.rs/a2a-grpc/latest/a2a_grpc/client/index.html) |

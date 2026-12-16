@@ -12,6 +12,8 @@ use std::sync::Arc;
 use crate::compat::Since1_1;
 #[cfg(feature = "unstable-1-1")]
 use crate::generation::RetryPolicy;
+#[cfg(feature = "unstable-1-1")]
+use crate::live::LiveSession;
 use crate::middleware::CallInterceptor;
 use crate::transport::{ServiceParams, Transport};
 
@@ -218,6 +220,30 @@ impl<T: Transport> A2AClient<T> {
         };
         self.finish_call(methods::SEND_STREAMING_MESSAGE, result)
             .await
+    }
+
+    /// Opens a live exchange (`SendLiveMessage`, A2A 1.1, §3.1.12) with
+    /// `first`, which binds it to a task: a `request` sends a message, a
+    /// `subscribe` attaches to a task. Needs a transport with a duplex
+    /// stream, and a client that speaks 1.1: a call that goes out as 1.0 is
+    /// refused with `UnsupportedOperationError`.
+    ///
+    /// A binding without a duplex stream (HTTP) can serve it as an uplink of
+    /// calls plus a `subscribe`, for a first `request` that names a task has
+    /// no downlink of its own.
+    #[cfg(feature = "unstable-1-1")]
+    pub async fn send_live_message(&self, first: &StreamRequest) -> Result<LiveSession, A2AError> {
+        let params = self.apply_before(methods::SEND_LIVE_MESSAGE).await?;
+        let first = match &self.tenant {
+            Some(tenant) => Cow::Owned(crate::live::for_tenant(first.clone(), tenant)),
+            None => Cow::Borrowed(first),
+        };
+        let result = match self.for_version(first, &params) {
+            Ok(first) => self.transport.send_live_message(&params, &first).await,
+            Err(error) => Err(error),
+        };
+        let session = self.finish_call(methods::SEND_LIVE_MESSAGE, result).await?;
+        Ok(session.with_tenant(self.tenant.clone()))
     }
 
     pub async fn get_task(&self, req: &GetTaskRequest) -> Result<Task, A2AError> {
@@ -792,6 +818,20 @@ mod tests {
             vec![Some("caller-chosen".to_string()), None]
         );
     }
+    /// A transport with no duplex stream does not serve a live exchange: the
+    /// default refuses, and the refusal is the call's.
+    #[cfg(feature = "unstable-1-1")]
+    #[tokio::test]
+    async fn test_a_transport_without_live_messaging_refuses_it() {
+        let (transport, state) = MockTransport::new();
+        let client = A2AClient::new(transport).with_version(A2AVersion::V1_1);
+        let first = StreamRequest::new(StreamRequestPayload::Request(send_request()));
+        let refused = client.send_live_message(&first).await;
+        let error = refused.err().expect("the call is refused");
+        assert_eq!(error.code, a2a::error_code::UNSUPPORTED_OPERATION);
+        assert!(state.calls.lock().unwrap().is_empty());
+    }
+
     /// A call goes out with the 1.1 fields only as 1.1, and says which it is.
     #[cfg(feature = "unstable-1-1")]
     #[tokio::test]

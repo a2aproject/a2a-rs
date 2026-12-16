@@ -53,6 +53,13 @@ pub fn admits_input_while_running(version: A2AVersion) -> bool {
     version >= A2AVersion::V1_1
 }
 
+/// Whether the caller may open a live exchange (`SendLiveMessage`). A 1.0
+/// caller is refused, before anything happens: unlike the other 1.1 features,
+/// which a 1.0 call gets in a reduced form, a live exchange has no 1.0 form.
+pub fn serves_live_messages(version: A2AVersion) -> bool {
+    version >= A2AVersion::V1_1
+}
+
 /// The order of a `ListTasks` page.
 pub fn list_tasks_order(version: A2AVersion) -> TaskOrder {
     if version >= A2AVersion::V1_1 {

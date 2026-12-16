@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 use a2a::event::StreamResponse;
 use a2a::*;
+#[cfg(feature = "unstable-1-1")]
+use a2a_client::LiveSession;
 use a2a_client::transport::{ServiceParams, Transport, TransportFactory};
 use a2a_pb::pbconv;
 use a2a_pb::proto::a2a_service_client::A2aServiceClient;
@@ -11,6 +13,10 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use std::time::Duration;
 
+#[cfg(feature = "unstable-1-1")]
+use tokio::sync::mpsc;
+#[cfg(feature = "unstable-1-1")]
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 
 use crate::errors::status_to_a2a_error;
@@ -135,6 +141,10 @@ impl GrpcTransport {
     }
 }
 
+/// How many requests of a live exchange wait to be sent.
+#[cfg(feature = "unstable-1-1")]
+const LIVE_UPLINK_BUFFER: usize = 16;
+
 /// Convert `ServiceParams` to gRPC metadata.
 fn service_params_to_metadata(params: &ServiceParams) -> tonic::metadata::MetadataMap {
     let mut metadata = tonic::metadata::MetadataMap::new();
@@ -191,6 +201,28 @@ impl Transport for GrpcTransport {
             .await
             .map_err(|s| status_to_a2a_error(&s))?;
         Ok(decode_stream(response.into_inner()))
+    }
+
+    #[cfg(feature = "unstable-1-1")]
+    async fn send_live_message(
+        &self,
+        params: &ServiceParams,
+        first: &StreamRequest,
+    ) -> Result<LiveSession, A2AError> {
+        let (uplink, requests) = mpsc::channel(LIVE_UPLINK_BUFFER);
+        // The first request leads the others, and the server opens the call
+        // on reading it.
+        let requests = futures::stream::iter([first.clone()]).chain(ReceiverStream::new(requests));
+        let requests = requests.map(|r| pbconv::to_proto_stream_request(&r));
+        let mut client = self.client();
+        let response = client
+            .send_live_message(make_request(params, requests))
+            .await
+            .map_err(|s| status_to_a2a_error(&s))?;
+        Ok(LiveSession::new(
+            uplink,
+            decode_stream(response.into_inner()),
+        ))
     }
 
     async fn get_task(

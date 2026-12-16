@@ -158,6 +158,9 @@ impl From<i64> for JsonRpcId {
 pub mod methods {
     pub const SEND_MESSAGE: &str = "SendMessage";
     pub const SEND_STREAMING_MESSAGE: &str = "SendStreamingMessage";
+    /// A 1.1 method (live messaging, §3.1.12). Not in [`is_valid`] or
+    /// [`is_streaming`]: the JSON-RPC and REST bindings serve it later.
+    pub const SEND_LIVE_MESSAGE: &str = "SendLiveMessage";
     pub const GET_TASK: &str = "GetTask";
     pub const LIST_TASKS: &str = "ListTasks";
     pub const CANCEL_TASK: &str = "CancelTask";

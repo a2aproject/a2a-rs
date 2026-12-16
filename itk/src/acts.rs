@@ -131,13 +131,21 @@ fn opened_with(task: &Task) -> Option<&str> {
 }
 
 /// What this agent takes of an input to a task it works on, as
-/// `AgentExecutor::admit`: a message while `tck-hold-working` holds, and an
-/// update to the artifact `tck-artifact-shared` wrote. The rest is the
-/// default's.
+/// `AgentExecutor::admit`: a message while `tck-hold-working` holds, any input
+/// while a live exchange runs (`tck-live-reject` declines a message that
+/// starts with `reject`), and an update to the artifact `tck-artifact-shared`
+/// wrote. The rest is the default's.
 pub fn admit(input: &InputView<'_>) -> Admission {
     let behavior = opened_with(input.task()).and_then(behavior_in);
     match behavior.as_deref() {
         Some("tck-hold-working") if input.turn_running() && input.message().is_some() => {
+            Admission::Accept(Delivery::Live)
+        }
+        Some("tck-live-echo" | "tck-live-reject") if input.turn_running() => {
+            let text = input.message().and_then(Message::text).unwrap_or_default();
+            if behavior.as_deref() == Some("tck-live-reject") && text.starts_with("reject") {
+                return Admission::Decline(A2AError::invalid_params("this message is rejected"));
+            }
             Admission::Accept(Delivery::Live)
         }
         Some("tck-artifact-shared") if input.crosses_roles() => {
@@ -163,10 +171,15 @@ fn hold(ctx: &ExecutorContext) -> Duration {
         .unwrap_or(HOLD_DEFAULT)
 }
 
-/// Whether the client said `done`, which ends a multi-turn behaviour.
-fn said_done(ctx: &ExecutorContext) -> bool {
-    let said = ctx.message.as_ref().and_then(Message::text);
+/// Whether the message is `done`, which ends a multi-turn behaviour.
+fn is_done(message: &Message) -> bool {
+    let said = message.text();
     said.is_some_and(|text| text.trim().eq_ignore_ascii_case(MULTI_TURN_DONE))
+}
+
+/// Whether the client said `done`.
+fn said_done(ctx: &ExecutorContext) -> bool {
+    ctx.message.as_ref().is_some_and(is_done)
 }
 
 /// `artifact-received:<text>` for the last artifact the request carried,
@@ -340,6 +353,30 @@ pub fn run(
                 };
                 if !canceled {
                     yield status(&ctx, TaskState::Completed, Some("tck-hold-working ok"));
+                }
+            }
+
+            // A2A 1.1, live messaging: stays WORKING and answers each message
+            // the exchange sends with `live-echo:<n>` until `done`. A declined
+            // message (`admit`) never gets here.
+            "tck-live-echo" | "tck-live-reject" => {
+                let cancel = ctx.cancel.clone();
+                let mut inputs = std::mem::take(&mut ctx.inputs);
+                let mut echoed = 0;
+                loop {
+                    let input = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        input = inputs.recv() => input,
+                    };
+                    let Some(input) = input else { break };
+                    // An artifact the client wrote alone gets no answer.
+                    let Some(message) = input.message else { continue };
+                    if is_done(&message) {
+                        yield status(&ctx, TaskState::Completed, Some("live exchange complete"));
+                        break;
+                    }
+                    echoed += 1;
+                    yield status(&ctx, TaskState::Working, Some(&format!("live-echo:{echoed}")));
                 }
             }
 
@@ -700,6 +737,61 @@ mod tests {
         let owned = with_artifact("tck-artifact-owned core-userart-011-agent");
         let admission = admit(&InputView::of_artifact_update(&owned, false, &edit));
         assert!(matches!(admission, Admission::Decline(_)));
+    }
+
+    #[test]
+    fn admit_takes_any_input_to_a_live_exchange_and_declines_what_reject_names() {
+        let message = user_says("reject this one");
+        let echo = working("tck-live-echo declines nothing");
+        let reject = working("tck-live-reject declines one");
+        let admission =
+            |task, text: &Message, running| admit(&InputView::of_message(task, running, text));
+        assert!(matches!(
+            admission(&echo, &message, true),
+            Admission::Accept(Delivery::Live)
+        ));
+        assert!(matches!(
+            admission(&reject, &message, true),
+            Admission::Decline(_)
+        ));
+        let fine = user_says("a message");
+        assert!(matches!(
+            admission(&reject, &fine, true),
+            Admission::Accept(Delivery::Live)
+        ));
+        let artifact = client_artifact("x", "mine");
+        let input = InputView::of_artifact_update(&echo, true, &artifact);
+        assert!(matches!(admit(&input), Admission::Accept(Delivery::Live)));
+    }
+
+    #[tokio::test]
+    async fn live_echo_answers_each_message_in_turn_and_completes_on_done() {
+        use futures::StreamExt;
+        let (sender, inputs) = a2a_server::executor::input_channel();
+        let mut ctx = context(Some("tck-live-echo count"));
+        ctx.inputs = inputs;
+        for text in ["one", "", "two", "done", "never read"] {
+            let mut input = a2a_server::Input::new(user_says(text));
+            if text.is_empty() {
+                // An artifact the client wrote alone.
+                input.message = None;
+            }
+            sender.send(input);
+        }
+        let events: Vec<_> = run("tck-live-echo".to_string(), ctx).collect().await;
+        let states = events.into_iter().filter_map(|event| match event.unwrap() {
+            StreamResponse::StatusUpdate(update) => {
+                let text = update.status.message.as_ref().and_then(Message::text);
+                Some((update.status.state.clone(), text.map(str::to_owned)))
+            }
+            _ => None,
+        });
+        let echoed = |n: &str| (TaskState::Working, Some(format!("live-echo:{n}")));
+        let states: Vec<_> = states.collect();
+        assert_eq!(states[0], (TaskState::Working, None));
+        assert_eq!(states[1..3], [echoed("1"), echoed("2")]);
+        assert_eq!(states[3].0, TaskState::Completed);
+        assert_eq!(states.len(), 4, "the run ends with the terminal state");
     }
 
     #[tokio::test]

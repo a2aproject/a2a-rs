@@ -29,6 +29,8 @@ use crate::writer::{
     Committed, Mutation, Precondition, TaskLock, TaskLocks, TaskWriter, check_generation,
 };
 
+mod live;
+
 const EXECUTION_BUFFER_CAPACITY: usize = 32;
 
 /// How many of its latest task events a task's channel keeps for the streams
@@ -1711,6 +1713,36 @@ pub trait RequestHandler: Send + Sync + 'static {
         req: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError>;
 
+    /// `SendLiveMessage` (A2A 1.1, §3.1.12): an exchange the caller writes to
+    /// and reads from at once, for transports with a duplex stream.
+    ///
+    /// `uplink` is what the caller sends. The first request that can bind
+    /// the exchange (a message or a subscribe) binds it to one task, and the
+    /// stream returned is the downlink: a subscription to that task, with
+    /// the `StreamError` of each later request the agent declines, which only
+    /// this caller sees. The downlink ends at a terminal state. An uplink
+    /// that ends is a half-close: it stops the caller's input and leaves the
+    /// downlink open. An `Err` item is a request that could not be read: it
+    /// is rejected, and the exchange goes on, as it does for a request of a
+    /// kind it does not know.
+    ///
+    /// The call fails for a caller below 1.1 (`VersionNotSupportedError`),
+    /// for an agent that declares no streaming, and when the first request
+    /// that binds is refused, such as a subscribe to a task that does not
+    /// exist. The first two are told once the first request, or the end of
+    /// the uplink, has been read. Requests after the first are read once the
+    /// downlink has yielded its first event, so the caller must read it.
+    ///
+    /// The default is `MethodNotFound`: a handler opts in by implementing it.
+    async fn send_live(
+        &self,
+        ctx: &CallContext,
+        uplink: BoxStream<'static, Result<StreamRequest, A2AError>>,
+    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
+        let _ = (ctx, uplink);
+        Err(A2AError::method_not_found(a2a::methods::SEND_LIVE_MESSAGE))
+    }
+
     async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError>;
 
     async fn list_tasks(
@@ -1790,6 +1822,9 @@ where
 /// 1.1 caller resumes it with `lastSeenGeneration`. A 1.1 `GetTask` with
 /// `currentGeneration` waits for the task to change: see
 /// [`DefaultRequestHandler::with_long_poll_timeout`].
+///
+/// A clone shares the executor, the stores and the running executions.
+#[derive(Clone)]
 pub struct DefaultRequestHandler {
     executor: Arc<dyn crate::AgentExecutor>,
     task_store: Arc<dyn crate::TaskStore>,
@@ -2342,12 +2377,15 @@ impl DefaultRequestHandler {
         Ok(Some((task_id, task, events)))
     }
 
+    /// `opens_with_task`: the stream of a task that exists leads with it,
+    /// as saved with the request, instead of with the executor's first event.
     async fn start_execution(
         &self,
         ctx: &CallContext,
         req: SendMessageRequest,
         include_task_snapshot_in_context: bool,
         policy: ClosePolicy,
+        opens_with_task: bool,
     ) -> Result<StartedExecution, A2AError> {
         // Client-written artifacts: refused unless the card declares them.
         user_artifacts::check(&req, ctx.version, self.capabilities.user_artifacts)?;
@@ -2495,6 +2533,7 @@ impl DefaultRequestHandler {
             }
         };
         let snapshot = stored_task.is_some().then(|| task.clone());
+        let continues = snapshot.is_some();
         let active = self
             .execution_manager
             .start(task_id.clone(), snapshot)
@@ -2558,22 +2597,63 @@ impl DefaultRequestHandler {
 
         // The response opens with `task`, which covers the message.
         let from = task.generation.unwrap_or(0);
+        let start = if opens_with_task && continues {
+            Start::Snapshot(Box::new(task.clone()))
+        } else {
+            Start::After(from)
+        };
         Ok((
             task_id,
             task,
-            events.into_stream(Start::After(from), policy, Some(active.id)),
+            events.into_stream(start, policy, Some(active.id)),
         ))
+    }
+
+    /// A streaming request's stream, and the task it runs. See
+    /// [`start_execution`](Self::start_execution) for `opens_with_task`.
+    async fn stream_message(
+        &self,
+        ctx: &CallContext,
+        req: SendMessageRequest,
+        opens_with_task: bool,
+    ) -> Result<(TaskId, BoxStream<'static, Result<StreamResponse, A2AError>>), A2AError> {
+        self.authorize(&ctx.service_params, user_artifacts::task_id(&req))?;
+        self.require_streaming()?;
+        // The history cap binds every Task in the response, streamed ones too.
+        let history_length = req
+            .configuration
+            .as_ref()
+            .and_then(|configuration| configuration.history_length);
+        let view = req.configuration.as_ref().and_then(|c| c.task_view);
+        let view = compat::task_view(view, ctx.version);
+        let policy = ClosePolicy::for_version(ctx.version);
+        let started = self
+            .start_execution(ctx, req, false, policy, opens_with_task)
+            .await?;
+        let (task_id, initial_task, stream) = started;
+        let stream = open_with_task(stream, initial_task);
+        let stream = stream.map(move |item| {
+            item.map(|mut event| {
+                if let StreamResponse::Task(task) = &mut event {
+                    apply_history_length(task, history_length);
+                    compat::apply_view(task, view);
+                }
+                event
+            })
+        });
+        Ok((task_id, for_version(stream.boxed(), ctx.version)))
     }
 
     /// The events of `task_id` from now on, opening with the task as stored
     /// (§3.1.6), between turns as during one. A stream that resumes after
     /// `seen` opens instead with the events since, when it has all of them.
+    /// The flag tells whether it opens with the task.
     async fn subscription(
         &self,
         task_id: &str,
         policy: ClosePolicy,
         seen: Option<i64>,
-    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
+    ) -> Result<(BoxStream<'static, Result<StreamResponse, A2AError>>, bool), A2AError> {
         // Before the store is read: the stream gets every event published
         // after the read, and drops those the read covers.
         let (subscription, missed) = match seen {
@@ -2599,7 +2679,29 @@ impl DefaultRequestHandler {
             (Some(seen), Some(missed)) if seen < current => Start::Replay(missed),
             _ => Start::Snapshot(Box::new(task)),
         };
-        Ok(subscription.into_stream(start, policy, None))
+        let opens_with_task = matches!(start, Start::Snapshot(_));
+        Ok((
+            subscription.into_stream(start, policy, None),
+            opens_with_task,
+        ))
+    }
+
+    /// A subscription as its caller's version has it, and whether it opens
+    /// with the task.
+    async fn subscribe_events(
+        &self,
+        ctx: &CallContext,
+        req: SubscribeToTaskRequest,
+    ) -> Result<(BoxStream<'static, Result<StreamResponse, A2AError>>, bool), A2AError> {
+        self.authorize(&ctx.service_params, Some(&req.id))?;
+        self.require_streaming()?;
+        let policy = ClosePolicy::for_version(ctx.version);
+        // A 1.0 request has no `lastSeenGeneration`.
+        let seen = req
+            .last_seen_generation
+            .filter(|_| compat::resumes_after_generation(ctx.version));
+        let (events, opens_with_task) = self.subscription(&req.id, policy, seen).await?;
+        Ok((for_version(events, ctx.version), opens_with_task))
     }
 }
 
@@ -2630,7 +2732,7 @@ impl RequestHandler for DefaultRequestHandler {
             SendMessageResponse::Task(compat::task(task, ctx.version))
         };
         let (task_id, _, mut stream) = self
-            .start_execution(ctx, req.clone(), true, ClosePolicy::Turn)
+            .start_execution(ctx, req.clone(), true, ClosePolicy::Turn, false)
             .await?;
         let mut last_event = None;
 
@@ -2668,28 +2770,15 @@ impl RequestHandler for DefaultRequestHandler {
         ctx: &CallContext,
         req: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-        self.authorize(&ctx.service_params, user_artifacts::task_id(&req))?;
-        self.require_streaming()?;
-        // The history cap binds every Task in the response, streamed ones too.
-        let history_length = req
-            .configuration
-            .as_ref()
-            .and_then(|configuration| configuration.history_length);
-        let view = req.configuration.as_ref().and_then(|c| c.task_view);
-        let view = compat::task_view(view, ctx.version);
-        let policy = ClosePolicy::for_version(ctx.version);
-        let (_, initial_task, stream) = self.start_execution(ctx, req, false, policy).await?;
-        let stream = open_with_task(stream, initial_task);
-        let stream = stream.map(move |item| {
-            item.map(|mut event| {
-                if let StreamResponse::Task(task) = &mut event {
-                    apply_history_length(task, history_length);
-                    compat::apply_view(task, view);
-                }
-                event
-            })
-        });
-        Ok(for_version(stream.boxed(), ctx.version))
+        Ok(self.stream_message(ctx, req, false).await?.1)
+    }
+
+    async fn send_live(
+        &self,
+        ctx: &CallContext,
+        uplink: BoxStream<'static, Result<StreamRequest, A2AError>>,
+    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
+        self.live(ctx, uplink).await
     }
 
     async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
@@ -2913,15 +3002,7 @@ impl RequestHandler for DefaultRequestHandler {
         ctx: &CallContext,
         req: SubscribeToTaskRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-        self.authorize(&ctx.service_params, Some(&req.id))?;
-        self.require_streaming()?;
-        let policy = ClosePolicy::for_version(ctx.version);
-        // A 1.0 request has no `lastSeenGeneration`.
-        let seen = req
-            .last_seen_generation
-            .filter(|_| compat::resumes_after_generation(ctx.version));
-        let events = self.subscription(&req.id, policy, seen).await?;
-        Ok(for_version(events, ctx.version))
+        Ok(self.subscribe_events(ctx, req).await?.0)
     }
 
     async fn create_push_config(

@@ -141,3 +141,15 @@ behaviors:
     description: "As tck-artifact-owned, but accept a client update to the artifact, keep its role as the agent's, and stay in INPUT_REQUIRED with the status message artifact-received:<text>"
     response_type: task
     terminal_state: TASK_STATE_COMPLETED
+
+  - prefix: "tck-live-echo"
+    description: "On a live exchange, stay WORKING and answer each client message after the opening one with live-echo:<n>; complete on 'done'"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+    streaming: true
+
+  - prefix: "tck-live-reject"
+    description: "As tck-live-echo, but reject each message that starts with 'reject' with a StreamError that names its messageId, and keep the exchange open"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+    streaming: true
