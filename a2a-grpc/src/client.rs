@@ -210,10 +210,10 @@ impl Transport for GrpcTransport {
         first: &StreamRequest,
     ) -> Result<LiveSession, A2AError> {
         let (uplink, requests) = mpsc::channel(LIVE_UPLINK_BUFFER);
-        // Queued before the call, which the server opens on reading it.
-        let closed = |_| A2AError::internal("the live uplink closed before the call opened");
-        uplink.send(first.clone()).await.map_err(closed)?;
-        let requests = ReceiverStream::new(requests).map(|r| pbconv::to_proto_stream_request(&r));
+        // The first request leads the others, and the server opens the call
+        // on reading it.
+        let requests = futures::stream::iter([first.clone()]).chain(ReceiverStream::new(requests));
+        let requests = requests.map(|r| pbconv::to_proto_stream_request(&r));
         let mut client = self.client();
         let response = client
             .send_live_message(make_request(params, requests))

@@ -48,13 +48,20 @@ pub(super) struct Bound {
 
 /// How a first request that cannot open the exchange is answered: a failure
 /// of the whole call, which a binding reports as it reports any other
-/// (§5.9); or a `StreamError`, after which the call ends. A binding with no
-/// stream to put it on, such as one answering a single HTTP request, answers
-/// the second with a response of its own.
+/// (§5.9); or a `StreamError`, after which the call ends, or after which the
+/// exchange waits for a request that can bind it. A binding with no stream to
+/// put it on, such as one answering a single HTTP request, answers the last
+/// two with a response of its own.
 pub(super) enum Refusal {
     Call(A2AError),
     Stream(Box<StreamError>),
+    /// A request that could not be read, or of a kind this server does not
+    /// know, so it cannot bind the exchange.
+    Unbound(Box<StreamError>),
 }
+
+/// What a request of a kind this server does not know is rejected for.
+const UNKNOWN_KIND: &str = "unrecognised stream request kind";
 
 /// Classifies the `error` that refused the first request, which names the
 /// task `task_id` and carries the message `reference`. Only what is wrong
@@ -145,14 +152,14 @@ impl LiveExchange {
         let _ = self.rejections.try_send(error);
     }
 
-    /// Rejects a first request that cannot bind the exchange: one that could
-    /// not be read, or of a kind this server does not know.
-    fn reject_unbound(&mut self, request: Result<StreamRequest, A2AError>) {
-        let error = match request {
-            Ok(_) => A2AError::invalid_params("unrecognised stream request kind"),
-            Err(error) => error,
-        };
-        self.reject(rejection(None, None, error));
+    /// Ends the call with `error`, once the caller has read what is queued.
+    /// Nothing is left to end if the downlink is over.
+    async fn fail(&self, error: A2AError) {
+        let outbox = self.outbox.clone();
+        let outbox = outbox.or_else(|| self.pace.as_ref()?.upgrade());
+        if let Some(outbox) = outbox {
+            let _ = outbox.send(Err(error)).await;
+        }
     }
 
     /// Serves the exchange, and ends the downlink with an error if it stops
@@ -164,11 +171,7 @@ impl LiveExchange {
             .await;
         if served.is_err() {
             let error = crate::sanitized_internal_error("a live exchange stopped on a panic");
-            let outbox = self.outbox.clone();
-            let outbox = outbox.or_else(|| self.pace.as_ref()?.upgrade());
-            if let Some(outbox) = outbox {
-                let _ = outbox.send(Err(error)).await;
-            }
+            self.fail(error).await;
         }
     }
 
@@ -180,24 +183,20 @@ impl LiveExchange {
         while self.task_id.is_none() {
             match self.read(&mut uplink).await {
                 None => return,
-                Some(Ok(request)) if binds(&request) => {
-                    match handler.open_live(&self.ctx, request).await {
-                        Ok(bound) => self.bind(bound),
-                        // The call ends with the error the opening failed with.
-                        Err(Refusal::Call(error)) => {
-                            if let Some(outbox) = &self.outbox {
-                                let _ = outbox.send(Err(error)).await;
-                            }
-                            return;
-                        }
-                        // Or with the rejection, which the caller reads first.
-                        Err(Refusal::Stream(error)) => {
-                            self.reject(*error);
-                            return;
-                        }
+                Some(first) => match handler.open_live(&self.ctx, first).await {
+                    Ok(bound) => self.bind(bound),
+                    // The call ends with the error the opening failed with.
+                    Err(Refusal::Call(error)) => {
+                        self.fail(error).await;
+                        return;
                     }
-                }
-                Some(other) => self.reject_unbound(other),
+                    // Or with the rejection, which the caller reads first.
+                    Err(Refusal::Stream(error)) => {
+                        self.reject(*error);
+                        return;
+                    }
+                    Err(Refusal::Unbound(error)) => self.reject(*error),
+                },
             }
         }
         // The task exists once its downlink has opened: a request before
@@ -209,9 +208,7 @@ impl LiveExchange {
                 opened = opened => if opened.is_err() { return },
             }
         }
-        let Some(task_id) = self.task_id.clone() else {
-            return;
-        };
+        let task_id = self.task_id.clone().expect("the exchange is bound");
         while self.room().await {
             match self.read(&mut uplink).await {
                 None => return,
@@ -255,22 +252,14 @@ impl LiveExchange {
 async fn pump(mut events: Downlink, outbox: mpsc::Sender<Item>) {
     loop {
         let item = tokio::select! {
+            biased;
             _ = outbox.closed() => return,
             item = events.next() => item,
         };
         let Some(item) = item else { return };
-        if outbox.send(item).await.is_err() {
-            return;
-        }
+        // A send that fails is a caller that has left, which the next turn sees.
+        let _ = outbox.send(item).await;
     }
-}
-
-/// Whether a request can bind an exchange to a task.
-fn binds(request: &StreamRequest) -> bool {
-    matches!(
-        request.payload,
-        StreamRequestPayload::Request(_) | StreamRequestPayload::Subscribe(_)
-    )
 }
 
 impl DefaultRequestHandler {
@@ -290,17 +279,16 @@ impl DefaultRequestHandler {
             return Ok(stream::empty().boxed());
         };
         let (mut exchange, downlink) = LiveExchange::new(ctx);
-        match first {
-            Ok(request) if binds(&request) => match self.open_live(ctx, request).await {
-                Ok(bound) => exchange.bind(bound),
-                Err(Refusal::Call(error)) => return Err(error),
-                // The call has the rejection to read, and then ends.
-                Err(Refusal::Stream(error)) => {
-                    exchange.reject(*error);
-                    return Ok(downlink);
-                }
-            },
-            other => exchange.reject_unbound(other),
+        match self.open_live(ctx, first).await {
+            Ok(bound) => exchange.bind(bound),
+            Err(Refusal::Call(error)) => return Err(error),
+            // The call has the rejection to read, and then ends.
+            Err(Refusal::Stream(error)) => {
+                exchange.reject(*error);
+                return Ok(downlink);
+            }
+            // The exchange waits for a request that binds it.
+            Err(Refusal::Unbound(error)) => exchange.reject(*error),
         }
         tokio::spawn(exchange.run(self.clone(), uplink));
         Ok(downlink)
@@ -323,57 +311,68 @@ impl DefaultRequestHandler {
     /// Opens an exchange with its first request: the task it binds, and the
     /// downlink. A `request` is committed first, so the downlink opens with
     /// a snapshot that covers it (§3.1.12); a `subscribe` opens with the task
-    /// as stored, or, when it resumes, with the events it missed.
+    /// as stored, or, when it resumes, with the events it missed. A `first`
+    /// that could not be read, or of a kind this server does not know, binds
+    /// nothing.
     ///
     /// The error says what the refusal does to the call: see [`Refusal`].
     pub(super) async fn open_live(
         &self,
         ctx: &CallContext,
-        first: StreamRequest,
+        first: Result<StreamRequest, A2AError>,
     ) -> Result<Bound, Refusal> {
-        let StreamRequest {
-            tenant, payload, ..
-        } = first;
-        let named = match &payload {
-            StreamRequestPayload::Request(req) => user_artifacts::task_id(req).map(str::to_owned),
-            StreamRequestPayload::Subscribe(req) => Some(req.id.clone()),
-            _ => None,
-        };
-        let reference = payload_reference(&payload);
-        let refused = |error| refusal(named.as_deref(), reference.clone(), error);
-        // A caller that may not use the task, or the server, fails the call.
-        self.guard_live(ctx).map_err(Refusal::Call)?;
-        self.authorize(&ctx.service_params, named.as_deref())
-            .map_err(Refusal::Call)?;
-        match payload {
-            StreamRequestPayload::Request(mut req) => {
+        match first {
+            Ok(StreamRequest {
+                tenant,
+                payload: StreamRequestPayload::Request(mut req),
+                ..
+            }) => {
                 req.tenant = req.tenant.or(tenant);
+                let named = user_artifacts::task_id(&req).map(str::to_owned);
+                let reference = reference_id(&req);
+                self.may_open(ctx, named.as_deref())?;
+                let opened = self.stream_message(ctx, req, true).await;
                 let (task_id, events) =
-                    self.stream_message(ctx, req, true).await.map_err(refused)?;
+                    opened.map_err(|error| refusal(named.as_deref(), reference, error))?;
                 Ok(Bound {
                     task_id,
                     events,
                     opens_with_task: true,
                 })
             }
-            StreamRequestPayload::Subscribe(mut req) => {
+            Ok(StreamRequest {
+                tenant,
+                payload: StreamRequestPayload::Subscribe(mut req),
+                ..
+            }) => {
                 req.tenant = req.tenant.or(tenant);
                 let task_id = req.id.clone();
+                self.may_open(ctx, Some(&task_id))?;
+                let opened = self.subscribe_events(ctx, req).await;
                 let (events, opens_with_task) =
-                    self.subscribe_events(ctx, req).await.map_err(refused)?;
+                    opened.map_err(|error| refusal(Some(&task_id), None, error))?;
                 Ok(Bound {
                     task_id,
                     events,
                     opens_with_task,
                 })
             }
-            _ => {
-                let error = A2AError::invalid_params(
-                    "the first request of a stream is of a kind this server does not know",
-                );
-                Err(refused(error))
+            // One that could not be read, or of a kind this server does not know.
+            other => {
+                let error = other
+                    .err()
+                    .unwrap_or_else(|| A2AError::invalid_params(UNKNOWN_KIND));
+                Err(Refusal::Unbound(Box::new(rejection(None, None, error))))
             }
         }
+    }
+
+    /// A caller that may not use the task `named`, or the server, fails the
+    /// call.
+    fn may_open(&self, ctx: &CallContext, named: Option<&str>) -> Result<(), Refusal> {
+        self.guard_live(ctx).map_err(Refusal::Call)?;
+        self.authorize(&ctx.service_params, named)
+            .map_err(Refusal::Call)
     }
 
     /// A request after the first, to the task `task_id` the exchange is bound
@@ -399,12 +398,12 @@ impl DefaultRequestHandler {
         } = request;
         let mut req = match payload {
             StreamRequestPayload::Request(req) => req,
-            StreamRequestPayload::Subscribe(_) => {
+            // A subscribe, or a kind this server does not know.
+            _ => {
                 return Err(A2AError::invalid_params(
-                    "subscribe is only valid as the first request of a stream",
+                    "only a message can follow the first request of a stream",
                 ));
             }
-            _ => return Err(A2AError::invalid_params("unrecognised stream request kind")),
         };
         req.tenant = req.tenant.or(tenant);
         bind_to_task(&mut req, task_id)?;
@@ -546,19 +545,23 @@ mod tests {
     use super::*;
     use crate::task_store::InMemoryTaskStore;
 
-    /// Works, and takes every input live.
+    /// Works, until canceled, and takes every input live.
     struct Idle;
+
+    fn status(ctx: crate::ExecutorContext, state: TaskState) -> Item {
+        let update =
+            TaskStatusUpdateEvent::new(ctx.task_id, ctx.context_id, TaskStatus::new(state));
+        Ok(StreamResponse::StatusUpdate(update))
+    }
 
     impl crate::AgentExecutor for Idle {
         fn execute(&self, ctx: crate::ExecutorContext) -> Downlink {
-            let status = TaskStatus::new(TaskState::Working);
-            let update = TaskStatusUpdateEvent::new(ctx.task_id, ctx.context_id, status);
-            let working = Ok(StreamResponse::StatusUpdate(update));
+            let working = status(ctx, TaskState::Working);
             stream::iter([working]).chain(stream::pending()).boxed()
         }
 
-        fn cancel(&self, _: crate::ExecutorContext) -> Downlink {
-            stream::empty().boxed()
+        fn cancel(&self, ctx: crate::ExecutorContext) -> Downlink {
+            stream::iter([status(ctx, TaskState::Canceled)]).boxed()
         }
 
         fn admit(&self, _: &InputView<'_>) -> Admission {
@@ -582,11 +585,11 @@ mod tests {
             .with_capabilities(capabilities);
         let started = SendMessageConfiguration::default().with_return_immediately(true);
         let request = SendMessageRequest::new(user("start")).with_configuration(started);
-        let answer = handler.send_message(&v1_1(), request).await.unwrap();
-        let SendMessageResponse::Task(task) = answer else {
-            panic!("not a task");
-        };
-        (handler, task)
+        handler.send_message(&v1_1(), request).await.unwrap();
+        let listed = handler
+            .list_tasks(&v1_1(), ListTasksRequest::default())
+            .await;
+        (handler, listed.unwrap().tasks.remove(0))
     }
 
     fn say(text: &str, configuration: SendMessageConfiguration) -> StreamRequest {
@@ -646,5 +649,125 @@ mod tests {
             answer.unwrap().history.map(|history| history.len()),
             Some(4)
         );
+    }
+
+    /// A request goes to the task of the exchange, and never starts another:
+    /// a task that is over refuses it.
+    #[tokio::test]
+    async fn live_input_goes_to_the_task_of_the_exchange_even_when_it_is_over() {
+        let (handler, task) = handler_with_task(true).await;
+        let cancel = CancelTaskRequest::new(&task.id);
+        handler.cancel_task(&v1_1(), cancel).await.unwrap();
+        let request = say("late", SendMessageConfiguration::default());
+        let refused = handler.live_input(&v1_1(), &task.id, request).await;
+        assert!(refused.is_err());
+        let listed = handler
+            .list_tasks(&v1_1(), ListTasksRequest::default())
+            .await;
+        assert_eq!(listed.unwrap().tasks.len(), 1);
+    }
+
+    /// A message with no task is the exchange's, one that names the exchange's
+    /// task keeps it, and one that names another is refused.
+    #[test]
+    fn a_message_is_bound_to_the_task_of_the_exchange() {
+        let mut unnamed = SendMessageRequest::new(user("one"));
+        bind_to_task(&mut unnamed, "t").unwrap();
+        assert_eq!(unnamed.message.unwrap().task_id.as_deref(), Some("t"));
+
+        let mut named = SendMessageRequest::new(user("two").with_task_id("t"));
+        bind_to_task(&mut named, "t").unwrap();
+        assert_eq!(named.message.unwrap().task_id.as_deref(), Some("t"));
+
+        let mut other = SendMessageRequest::new(user("three").with_task_id("u"));
+        let error = bind_to_task(&mut other, "t").unwrap_err();
+        assert_eq!(error.code, a2a::error_code::INVALID_PARAMS);
+    }
+
+    /// The same holds for each artifact update of a request with no message.
+    #[test]
+    fn an_artifact_update_is_bound_to_the_task_of_the_exchange() {
+        let update = |task_id: &str| {
+            let artifact = Artifact::new("a", vec![Part::text("data")]);
+            TaskArtifactUpdateEvent::new(task_id, "c", artifact)
+        };
+        let updates = vec![update(""), update("t")];
+        let mut request = SendMessageRequest::from_artifact_updates(updates);
+        bind_to_task(&mut request, "t").unwrap();
+        let bound = request.artifact_updates.unwrap();
+        assert_eq!(bound[0].task_id, "t");
+        assert_eq!(bound[1].task_id, "t");
+
+        let mut other = SendMessageRequest::from_artifact_updates(vec![update("u")]);
+        let error = bind_to_task(&mut other, "t").unwrap_err();
+        assert_eq!(error.code, a2a::error_code::INVALID_PARAMS);
+    }
+
+    /// A rejection has the `google.rpc.Code` of the unary error, as the gRPC
+    /// binding maps it, and names the task and the message it is for.
+    #[test]
+    fn a_rejection_has_the_status_code_of_the_unary_error() {
+        use a2a::error_code::*;
+        let codes = [
+            (TASK_NOT_FOUND, "NOT_FOUND"),
+            (TASK_NOT_CANCELABLE, "FAILED_PRECONDITION"),
+            (PUSH_NOTIFICATION_NOT_SUPPORTED, "FAILED_PRECONDITION"),
+            (UNSUPPORTED_OPERATION, "FAILED_PRECONDITION"),
+            (EXTENDED_CARD_NOT_CONFIGURED, "FAILED_PRECONDITION"),
+            (EXTENSION_SUPPORT_REQUIRED, "FAILED_PRECONDITION"),
+            (VERSION_NOT_SUPPORTED, "FAILED_PRECONDITION"),
+            (CONTENT_TYPE_NOT_SUPPORTED, "INVALID_ARGUMENT"),
+            (PARSE_ERROR, "INVALID_ARGUMENT"),
+            (INVALID_REQUEST, "INVALID_ARGUMENT"),
+            (INVALID_PARAMS, "INVALID_ARGUMENT"),
+            (INVALID_AGENT_RESPONSE, "INTERNAL"),
+            (INTERNAL_ERROR, "INTERNAL"),
+            (TASK_GENERATION_MISMATCH, "ABORTED"),
+            (METHOD_NOT_FOUND, "UNIMPLEMENTED"),
+            (-1, "UNKNOWN"),
+        ];
+        for (code, expected) in codes {
+            let rejected = rejection(Some("t"), Some("m".to_owned()), A2AError::new(code, "why"));
+            assert_eq!(rejected.code, expected, "error code {code}");
+            assert_eq!(rejected.task_id.as_deref(), Some("t"));
+            assert_eq!(rejected.reference_id.as_deref(), Some("m"));
+            assert_eq!(rejected.message.as_deref(), Some("why"));
+        }
+    }
+
+    /// An exchange ends its call with an error while its downlink is there to
+    /// read it, bound or not, and has nothing to end once it is over.
+    #[tokio::test]
+    async fn an_exchange_fails_its_call_only_while_its_downlink_is_there() {
+        let (exchange, mut downlink) = LiveExchange::new(&v1_1());
+        exchange.fail(A2AError::internal("unbound")).await;
+        let failed = downlink.next().await.unwrap();
+        assert_eq!(failed.unwrap_err().message, "unbound");
+        assert!(downlink.next().await.is_none());
+
+        let (mut exchange, mut downlink) = LiveExchange::new(&v1_1());
+        let events = stream::empty().boxed();
+        let task_id = "t".to_owned();
+        exchange.bind(Bound {
+            task_id,
+            events,
+            opens_with_task: false,
+        });
+        exchange.fail(A2AError::internal("bound")).await;
+        assert_eq!(downlink.next().await.unwrap().unwrap_err().message, "bound");
+
+        // The task's events are over, and the downlink with them.
+        let (mut exchange, downlink) = LiveExchange::new(&v1_1());
+        let events = stream::empty().boxed();
+        let task_id = "t".to_owned();
+        exchange.bind(Bound {
+            task_id,
+            events,
+            opens_with_task: false,
+        });
+        let mut downlink = downlink.fuse();
+        assert!(downlink.next().await.is_none());
+        exchange.fail(A2AError::internal("late")).await;
+        assert!(downlink.next().await.is_none());
     }
 }

@@ -415,6 +415,22 @@ mod tests {
         );
     }
 
+    /// A call that a status breaks ends with it, and with nothing after.
+    #[tokio::test]
+    async fn a_call_ends_with_the_status_that_broke_it() {
+        let (broken, failure) = tokio::sync::oneshot::channel();
+        let events = Box::pin(futures::stream::pending());
+        let mut call = until_failure(events, failure);
+        broken.send(tonic::Status::out_of_range("too big")).unwrap();
+        let ended = call.next().await.unwrap();
+        assert_eq!(ended.unwrap_err().code(), tonic::Code::OutOfRange);
+        let after = futures::FutureExt::now_or_never(call.next());
+        assert!(
+            matches!(after, Some(None)),
+            "the call goes on after its end"
+        );
+    }
+
     /// Leaves each task WORKING, so it exists and can be canceled.
     struct WorkingExecutor;
     impl a2a_server::AgentExecutor for WorkingExecutor {

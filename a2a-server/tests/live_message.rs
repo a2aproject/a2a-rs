@@ -860,6 +860,53 @@ async fn an_exchange_that_never_binds_ends_the_call() {
     assert!(exchange.next().await.is_none());
 }
 
+/// An exchange that has not bound keeps the rejections as a bound one does:
+/// sixteen, and a marker for the rest, which names no task.
+#[tokio::test(start_paused = true)]
+async fn an_exchange_that_has_not_bound_keeps_sixteen_rejections_and_a_marker() {
+    let fixture = Fixture::new();
+    let unreadable = A2AError::invalid_params("unrecognised stream request payload");
+    let mut exchange = fixture.open_with(Err(unreadable.clone())).await;
+    let uplink = exchange.uplink.as_ref().unwrap();
+    for _ in 0..20 {
+        uplink.send(Err(unreadable.clone())).unwrap();
+    }
+    // The exchange answers them all before the caller reads any.
+    tokio::task::yield_now().await;
+    for _ in 0..16 {
+        assert_eq!(exchange.rejection().await.code, "INVALID_ARGUMENT");
+    }
+    let marker = exchange.rejection().await;
+    assert_eq!(marker.code, "RESOURCE_EXHAUSTED");
+    assert_eq!(marker.task_id, None);
+    let more = tokio::time::timeout(Duration::from_secs(1), exchange.downlink.next()).await;
+    assert!(more.is_err(), "the rest were dropped, not queued");
+}
+
+/// A request that binds an exchange after an unreadable one, and is declined
+/// as it opens, is one more rejection, and the call then ends.
+#[tokio::test(start_paused = true)]
+async fn a_declined_opening_after_an_unreadable_request_ends_the_call() {
+    let mut fixture = Fixture::new();
+    let parked = fixture.park().await;
+    let unreadable = A2AError::invalid_params("unrecognised stream request payload");
+    let mut exchange = fixture.open_with(Err(unreadable)).await;
+    let declined = user("bad idea")
+        .with_task_id(&parked.id)
+        .with_message_id("opening-1");
+    exchange.request(send(declined));
+    let unread = exchange.rejection().await;
+    assert_eq!(
+        (unread.code.as_str(), unread.task_id),
+        ("INVALID_ARGUMENT", None)
+    );
+    let error = exchange.rejection().await;
+    assert_eq!(error.code, "INVALID_ARGUMENT");
+    assert_eq!(error.reference_id.as_deref(), Some("opening-1"));
+    assert_eq!(error.task_id.as_deref(), Some(parked.id.as_str()));
+    assert!(exchange.next().await.is_none());
+}
+
 /// An exchange that stops on a panic of the agent's ends its downlink with
 /// an error, instead of reading on with no requests applied.
 #[tokio::test(start_paused = true)]

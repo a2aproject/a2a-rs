@@ -398,6 +398,22 @@ async fn an_unknown_first_request_is_rejected_and_the_call_goes_on() {
     assert_eq!(error.code, "INVALID_ARGUMENT");
     assert!(error.task_id.is_empty());
 
+    // One that does not convert, here a message request with no message, is
+    // rejected the same way.
+    let no_message = proto::stream_request::Payload::Request(proto::SendMessageRequest::default());
+    let violating = proto::StreamRequest {
+        payload: Some(no_message),
+        ..Default::default()
+    };
+    uplink.send(violating).await.unwrap();
+    let second = timeout(TIMEOUT, downlink.next()).await.unwrap();
+    let Some(proto::stream_response::Payload::Error(error)) = second.unwrap().unwrap().payload
+    else {
+        panic!("the call does not answer the request that does not convert");
+    };
+    assert_eq!(error.code, "INVALID_ARGUMENT");
+    assert!(error.message.contains("message"), "{}", error.message);
+
     uplink.send(pbconv_request(&say("hello"))).await.unwrap();
     let bound = timeout(TIMEOUT, downlink.next()).await.unwrap();
     assert!(matches!(

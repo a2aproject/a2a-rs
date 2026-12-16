@@ -818,6 +818,20 @@ mod tests {
             vec![Some("caller-chosen".to_string()), None]
         );
     }
+    /// A transport with no duplex stream does not serve a live exchange: the
+    /// default refuses, and the refusal is the call's.
+    #[cfg(feature = "unstable-1-1")]
+    #[tokio::test]
+    async fn test_a_transport_without_live_messaging_refuses_it() {
+        let (transport, state) = MockTransport::new();
+        let client = A2AClient::new(transport).with_version(A2AVersion::V1_1);
+        let first = StreamRequest::new(StreamRequestPayload::Request(send_request()));
+        let refused = client.send_live_message(&first).await;
+        let error = refused.err().expect("the call is refused");
+        assert_eq!(error.code, a2a::error_code::UNSUPPORTED_OPERATION);
+        assert!(state.calls.lock().unwrap().is_empty());
+    }
+
     /// A call goes out with the 1.1 fields only as 1.1, and says which it is.
     #[cfg(feature = "unstable-1-1")]
     #[tokio::test]
