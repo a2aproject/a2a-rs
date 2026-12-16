@@ -5662,6 +5662,32 @@ mod generations {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_generation_carries_the_tenant_flag() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        let task = agent.start().await;
+        let held = task.generation.unwrap().to_string();
+        agent.wire.clear();
+        let mut command = agent.command();
+        command.args(["-o", "json", "--transport", "jsonrpc", "--tenant", "acme"]);
+        command.args(["task", "get", &task.id, "--wait-generation", &held]);
+        let waiting = tokio::task::spawn_blocking(move || command.output().unwrap());
+
+        let (_, params) = agent.wire.arrival(|name| name == "GetTask").await;
+        assert_eq!(params["tenant"], "acme");
+        agent.send("answer", Some(&task.id)).await;
+        let output = waiting.await.unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_generation_reports_a_task_that_does_not_exist() {
+        let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
+        let output = agent.run(&["task", "get", "missing", "--wait-generation", "1"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(envelope(&output)["error"]["code"], "TASK_NOT_FOUND");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn send_writes_artifacts_on_the_task() {
         let agent = Agent::spawn(&[A2AVersion::V1_0, A2AVersion::V1_1]).await;
         let dir = scratch_dir("artifact-file");

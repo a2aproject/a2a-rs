@@ -5855,6 +5855,34 @@ mod tests {
         );
     }
 
+    /// A 1.1 event shows the generation it brings the task to; a message or a
+    /// rejection carries none.
+    #[test]
+    fn test_stream_events_show_their_generation() {
+        let status = TaskStatusUpdateEvent::new("t", "c", TaskStatus::new(TaskState::Working));
+        let artifact = TaskArtifactUpdateEvent::new("t", "c", Artifact::new("a", vec![]));
+        let message = Message::new(Role::User, vec![Part::text("y")]);
+        let events = [
+            StreamResponse::StatusUpdate(status.with_generation(4)),
+            StreamResponse::ArtifactUpdate(artifact.with_generation(5)),
+            StreamResponse::MessageUpdate(
+                TaskMessageUpdateEvent::new("t", "c", message).with_generation(6),
+            ),
+        ];
+        for (event, generation) in events.iter().zip([4, 5, 6]) {
+            let text = event.render_text();
+            assert!(
+                text.contains(&format!("Generation: {generation}")),
+                "{text}"
+            );
+            assert_eq!(stream_response_generation(event), Some(generation));
+        }
+        let reply = StreamResponse::Message(Message::new(Role::Agent, vec![Part::text("z")]));
+        assert_eq!(stream_response_generation(&reply), None);
+        let rejection = StreamResponse::Error(StreamError::new("UNAVAILABLE"));
+        assert_eq!(stream_response_generation(&rejection), None);
+    }
+
     fn text_cli() -> Cli {
         parse_with_matches(&["task", "get", "unused"]).0
     }
@@ -6394,11 +6422,8 @@ mod tests {
 
     #[test]
     fn test_artifact_args_build_an_update_written_by_the_user() {
-        let command = |args: &[&str]| match parse_with_matches(args).0.command {
-            Command::Send(command) => command,
-            other => panic!("{other:?}"),
-        };
-        let given = command(&[
+        let parsed = |args: &[&str]| parse_with_matches(args).0;
+        let given_cli = parsed(&[
             "send",
             "x",
             "--artifact-id",
@@ -6412,6 +6437,7 @@ mod tests {
             "--artifact-append",
             "--artifact-last-chunk",
         ]);
+        let given = send_command(&given_cli);
         let update = given.artifact.build("t", "c").unwrap().unwrap();
         assert_eq!(
             (update.task_id.as_str(), update.context_id.as_str()),
@@ -6426,14 +6452,16 @@ mod tests {
         assert_eq!(artifact.role, Some(Role::User));
         assert_eq!(artifact.parts.len(), 2);
 
+        let plain = parsed(&["send", "x"]);
         assert!(
-            command(&["send", "x"])
+            send_command(&plain)
                 .artifact
                 .build("", "")
                 .unwrap()
                 .is_none()
         );
-        let no_part = command(&["send", "x", "--artifact-id", "a"]);
+        let no_part_cli = parsed(&["send", "x", "--artifact-id", "a"]);
+        let no_part = send_command(&no_part_cli);
         assert!(matches!(
             no_part.artifact.build("", ""),
             Err(CliError::InvalidInput(_))
@@ -6442,19 +6470,18 @@ mod tests {
 
     #[test]
     fn test_an_artifact_alone_needs_the_task_it_goes_to() {
-        let command = |args: &[&str]| match parse_with_matches(args).0.command {
-            Command::Send(command) => command,
-            other => panic!("{other:?}"),
-        };
         let artifact = ["--artifact-id", "a", "--artifact-text", "x"];
-        let alone = command(&[&["send", "--task-id", "t"][..], &artifact].concat());
+        let alone_cli =
+            parse_with_matches(&[&["send", "--task-id", "t"][..], &artifact].concat()).0;
+        let alone = send_command(&alone_cli);
         assert!(alone.has_no_message());
-        let request = build_send_message_request(&alone, Vec::new(), None).unwrap();
+        let request = build_send_message_request(alone, Vec::new(), None).unwrap();
         assert!(request.message.is_none());
         assert_eq!(request.artifact_updates.unwrap()[0].task_id, "t");
 
-        let nowhere = command(&[&["send"][..], &artifact].concat());
-        let error = build_send_message_request(&nowhere, Vec::new(), None).unwrap_err();
+        let nowhere_cli = parse_with_matches(&[&["send"][..], &artifact].concat()).0;
+        let nowhere = send_command(&nowhere_cli);
+        let error = build_send_message_request(nowhere, Vec::new(), None).unwrap_err();
         assert!(matches!(error, CliError::InvalidInput(_)));
     }
 
