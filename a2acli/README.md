@@ -58,6 +58,9 @@ the provenance do that.
   `--async` returns immediately instead
 - Inspect (optionally waiting on it with `--wait`), list, cancel, and
   subscribe to tasks
+- A2A 1.1 flags: task `--view`, `--if-generation-match`, waiting for a
+  generation with `--wait-generation`, resuming with `--last-seen-generation`,
+  and writing artifacts with `--artifact-*` (see [A2A 1.1](#a2a-11))
 - Create, fetch, list, and delete task push notification configs
 - Request an extended agent card when the server exposes one
 - Bearer token, API key, and general service-parameter authentication on
@@ -90,8 +93,12 @@ cargo run --bin a2acli -- card get --extended
 cargo run --bin a2acli -- send "hello from rust"
 cargo run --bin a2acli -- send "hello from rust" --stream
 cargo run --bin a2acli -- send "hello from rust" --async
+cargo run --bin a2acli -- send "go on" --task-id task-123 --if-generation-match 4
+cargo run --bin a2acli -- send --task-id task-123 --artifact-id notes --artifact-text "see this"
 cargo run --bin a2acli -- task get task-123
 cargo run --bin a2acli -- task get task-123 --wait
+cargo run --bin a2acli -- task get task-123 --view summary
+cargo run --bin a2acli -- task get task-123 --wait-generation 4
 cargo run --bin a2acli -- task list
 cargo run --bin a2acli -- task cancel task-123
 cargo run --bin a2acli -- task subscribe task-123
@@ -118,7 +125,13 @@ Besides the global options, some commands take options of their own:
 | `send` | `--history-length <n>` | Ask the server to include up to `n` history items in task responses. |
 | `send` | `--accept-output <mode>` | Accepted output mode, for example `text/plain` or `application/json`. |
 | `send` | `--return-immediately` | Ask the agent to return early when it supports queued work. This is a request to the agent; `--async` is the client-side "do not wait" (see [Blocking and polling](#blocking-and-polling)). |
+| `send`, `task get` | `--view <full\|summary>` | Which fields of the task the agent returns: a summary leaves out the artifacts, the history and the timeline (A2A 1.1). |
+| `send` | `--if-generation-match <n>` | Send only if the task is still at generation `n` (A2A 1.1). |
+| `send` | `--artifact-id <id>`, `--artifact-name <name>`, `--artifact-text <text>`, `--artifact-file <path\|url>`, `--artifact-append`, `--artifact-last-chunk` | Write an artifact on the task (A2A 1.1). |
 | `task get` | `--history-length <n>` | Ask the server to include up to `n` history items. |
+| `task get` | `--wait-generation <n>` | Wait until the task's generation is past `n`, then print it (A2A 1.1). |
+| `task subscribe` | `--last-seen-generation <n>` | Resume after generation `n`, the last one seen (A2A 1.1). |
+| `task list` | `--view <full\|summary>` | Which fields of each listed task the agent returns (A2A 1.1). |
 | `task list` | `--status <state>` | Filter by task state: `unspecified`, `submitted`, `working`, `completed`, `failed`, `canceled`, `input-required`, `rejected` or `auth-required`. |
 | `task list` | `--history-length <n>` | Ask the server to include up to `n` history items per task. |
 | `task list` | `--include-artifacts` | Ask the server to include artifacts in the listed tasks. |
@@ -130,9 +143,10 @@ Besides the global options, some commands take options of their own:
 
 The Agent Card is the contract, so a capability-gated operation is checked
 against it before the call goes out (§13.3): streaming for `send --stream`
-and `task subscribe`, `extendedAgentCard` for `card get --extended`, and
-`pushNotifications` for every `task push-config` subcommand. An absent field
-counts as undeclared, the same way `card get` prints it.
+and `task subscribe`, `extendedAgentCard` for `card get --extended`,
+`pushNotifications` for every `task push-config` subcommand, and
+`userArtifacts` for `send --artifact-id`. An absent field counts as
+undeclared, the same way `card get` prints it.
 
 `send --stream` against a card that does not declare streaming still returns
 a result — it sends without streaming and polls, with the reason on stderr —
@@ -201,6 +215,9 @@ The interface is picked under the same limit, the pinned version or else the
 tool's own: of a binding the card lists at 1.0 and 1.1, `a2acli` uses the 1.0
 interface. When no interface at or below the limit is on a binding named with
 `--transport`, or the card has none, the card's own order applies.
+
+A flag that only A2A 1.1 has (see [A2A 1.1](#a2a-11)) asks for 1.1 in place of
+the tool's own version, unless `--a2a-version` pins another.
 
 `--bearer`/`--api-key` (env `A2ACLI_BEARER`/`A2ACLI_API_KEY`) supply credentials;
 `--svc-param` is a separate, general-purpose transport-level key-value pair,
@@ -278,6 +295,61 @@ state the connection had already reached before the cut, it is suppressed
 rather than printed a second time — under `-o json --stream` the output is
 JSONL a consumer reads incrementally, and a duplicate `Task` line there would
 look like a second, spurious transition.
+
+### A2A 1.1
+
+The flags below need an agent that serves A2A 1.1, and a card interface that
+declares it. `a2acli` speaks 1.0 otherwise, so a command given one of them
+asks for 1.1 itself: it picks the card's 1.1 interface and signals
+`A2A-Version: 1.1`. `--a2a-version` still pins a version, and `--endpoint`, which
+has no card to read, needs `--a2a-version 1.1`. Against an agent that is
+at 1.0, a hint (`--view`, `--last-seen-generation`) is left off the request and
+named in a warning on stderr, and a flag that would change what the call does
+(`--if-generation-match`, `--wait-generation`, `--artifact-id`) stops the
+command with a usage error (exit `2`) before anything is sent.
+
+A task has a **generation**, which grows with every change. It is not in the
+output of a call that goes out as 1.0, so read it with 1.1, in `text` as
+`Generation:` and in `-o json` as `generation`:
+
+```sh
+cargo run --bin a2acli -- --a2a-version 1.1 task get task-123
+```
+
+- `--view full|summary` picks the fields of a returned task, on `send`,
+  `task get` and `task list`. A `summary` has no artifacts, history or timeline.
+  `--wait` and the polling of `send` ask for the same view.
+- `send --if-generation-match <n>` sends the message only while the task is at
+  generation `n`. Otherwise the agent refuses it, nothing is sent, and the
+  command exits `1` with the error `TASK_GENERATION_MISMATCH`, whose `hint`
+  names both generations, the one the task is at and the one you named:
+
+  ```json
+  {"error":{"code":"TASK_GENERATION_MISMATCH","message":"task generation mismatch: expected 3 but current generation is 5","hint":"t1 is at generation 5, but the request expected 3; read it again with `a2acli task get`, and send again if the message still fits","a2aCode":-32010}}
+  ```
+
+- `task get --wait-generation <n>` holds the read until the task moves past
+  generation `n` or ends, and prints it. `--timeout` bounds the wait (exit `5`);
+  with `--wait` it goes on to wait for the task to settle. A `--view` or
+  `--history-length` is applied by one more read when the wait is over.
+- `task subscribe --last-seen-generation <n>` goes on after generation `n`
+  instead of opening with the task. A connection that is cut is resumed after
+  the last generation the stream delivered; the event the agent resumes with is
+  printed, unless it is a `Task` that says what the last one did.
+
+`send` writes an artifact on the task with `--artifact-id`, to an agent whose
+card sets `userArtifacts` (the call is refused before it is sent otherwise). The
+artifact has the parts of `--artifact-text` and `--artifact-file` (a local path
+is inlined, a URL is carried by reference), texts first. It belongs to the
+user (`role` `ROLE_USER`). It goes with the message, or alone to the task
+`--task-id` names when the message is left out. `--artifact-append` adds the
+parts to the artifact of that id instead of replacing it, and
+`--artifact-last-chunk` marks the last chunk:
+
+```sh
+cargo run --bin a2acli -- send --task-id task-123 "review it" \
+  --artifact-id notes --artifact-name Notes --artifact-file notes.md
+```
 
 ### Message parts
 
