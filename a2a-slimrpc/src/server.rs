@@ -384,9 +384,8 @@ where
                         futures::future::ready(match item {
                             Ok(request) => Some(read_stream_request(&request)),
                             Err(status) => {
-                                if let Some(broken) = broken.take() {
-                                    let _ = broken.send(status);
-                                }
+                                // `None` ends the scan, so this runs once.
+                                let _ = broken.take().map(|broken| broken.send(status));
                                 None
                             }
                         })
