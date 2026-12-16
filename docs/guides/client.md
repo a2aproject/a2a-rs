@@ -159,9 +159,10 @@ A ping is sent only while a call or stream is open. A channel passed to
 ## Live messaging
 
 `A2AClient::send_live_message` opens an exchange on a transport with a duplex
-stream (gRPC) and returns a `LiveSession`. The session is a `Stream` of the
-downlink: the task's events, and a `StreamError` for each later request the
-agent declined. It ends when the server ends the call, at a terminal state.
+stream (gRPC and SLIM RPC) and returns a `LiveSession`. The session is a
+`Stream` of the downlink: the task's events, and a `StreamError` for each later
+request the agent declined. It ends when the server ends the call, at a
+terminal state.
 
 ```rust
 let first = StreamRequest::new(StreamRequestPayload::Request(request));
@@ -178,7 +179,10 @@ A first request that the agent declines arrives as one `StreamError`, and the
 session then ends. The tenant of the interface the client selected replaces the
 tenant of every request. A client that speaks 1.0 is refused with
 `UnsupportedOperationError`, and a transport without a duplex stream refuses it
-too. It needs the `unstable-1-1` feature.
+too. A call the server refuses as a whole, such as a `subscribe` to a task that
+does not exist, fails `send_live_message` on gRPC. SLIM RPC has no reply before
+the first event, so there the session opens and the failure is the one `Err` it
+yields before it ends. It needs the `unstable-1-1` feature.
 
 ## A refused guard
 

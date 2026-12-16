@@ -32,6 +32,10 @@
 //!
 //! `unstable-1-1` turns on the `a2a-server` flag that can serve A2A 1.1 and
 //! the `a2a-client` flag that can speak it, unstable until 1.1 is declared.
+//! It also adds `SendLiveMessage` (live messaging, §3.1.12) to
+//! [`SlimRpcHandler`], and to [`SlimRpcTransport`] as a
+//! `LiveSession`. A refusal of the whole call arrives as the first item of
+//! the session, since a SLIMRPC call has no reply before its first event.
 
 pub mod client;
 mod common;

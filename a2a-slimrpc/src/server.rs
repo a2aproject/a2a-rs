@@ -5,13 +5,23 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+#[cfg(feature = "unstable-1-1")]
+use a2a::StreamRequest;
 use a2a::{A2AError, Message, StreamResponse};
 use a2a_pb::pbconv;
 use a2a_pb::proto;
 use a2a_server::RequestHandler;
 use a2a_server::middleware::{CallContext, negotiate_version};
 use futures::StreamExt;
+#[cfg(feature = "unstable-1-1")]
+use futures::future::FusedFuture;
+#[cfg(feature = "unstable-1-1")]
+use futures::stream::BoxStream;
+#[cfg(feature = "unstable-1-1")]
+use tokio::sync::oneshot;
 
+#[cfg(feature = "unstable-1-1")]
+use crate::common::METHOD_SEND_LIVE_MESSAGE;
 use crate::common::{
     A2A_COLLABORATIVE_CHANNEL_SERVICE, A2A_SLIMRPC_SERVICE, METHOD_CANCEL_TASK, METHOD_COLLABORATE,
     METHOD_CREATE_PUSH_CONFIG, METHOD_DELETE_PUSH_CONFIG, METHOD_GET_EXTENDED_AGENT_CARD,
@@ -51,6 +61,9 @@ impl<H: RequestHandler> SlimRpcHandler<H> {
         );
 
         register_unary_stream_send_message(server, self.handler.clone());
+
+        #[cfg(feature = "unstable-1-1")]
+        register_stream_stream_send_live_message(server, self.handler.clone());
 
         register_unary_unary::<H, proto::GetTaskRequest, _, _, _, _>(
             server,
@@ -343,6 +356,97 @@ where
     );
 }
 
+/// `SendLiveMessage` (A2A 1.1), served by [`RequestHandler::send_live`]. The
+/// call ends with status OK when the downlink does, at a terminal state; the
+/// client's half-close ends the uplink only (A2A#2592).
+#[cfg(feature = "unstable-1-1")]
+fn register_stream_stream_send_live_message<H>(server: &slim_rpc::Server, handler: Arc<H>)
+where
+    H: RequestHandler,
+{
+    server.register_stream_stream::<_, Vec<u8>, Vec<u8>, _, _>(
+        A2A_SLIMRPC_SERVICE,
+        METHOD_SEND_LIVE_MESSAGE,
+        move |requests: slim_rpc::DecodedStream<Vec<u8>>, context: slim_rpc::Context| {
+            let handler = handler.clone();
+
+            async move {
+                let ctx = call_context(handler.as_ref(), &context, METHOD_SEND_LIVE_MESSAGE)?;
+                // A request that does not decode leaves the stream out of
+                // step, so the call ends with its status; the requests that
+                // follow would only be misread.
+                let (broken, failure) = oneshot::channel();
+                let uplink = requests
+                    .scan(Some(broken), |broken, item| {
+                        let item = item.and_then(|bytes| {
+                            decode_proto_request::<proto::StreamRequest>(bytes, "StreamRequest")
+                        });
+                        futures::future::ready(match item {
+                            Ok(request) => Some(read_stream_request(&request)),
+                            Err(status) => {
+                                // `None` ends the scan, so this runs once.
+                                let _ = broken.take().map(|broken| broken.send(status));
+                                None
+                            }
+                        })
+                    })
+                    .boxed();
+                let downlink = handler
+                    .send_live(&ctx, uplink)
+                    .await
+                    .map_err(|error| a2a_error_to_rpc_error(&error))?;
+                Ok(until_failure(
+                    downlink.map(map_stream_response).boxed(),
+                    failure,
+                ))
+            }
+        },
+    );
+}
+
+/// One request of a live exchange. One that does not convert is an error of
+/// its own, which the exchange rejects without ending.
+#[cfg(feature = "unstable-1-1")]
+fn read_stream_request(request: &proto::StreamRequest) -> Result<StreamRequest, A2AError> {
+    match pbconv::from_proto_stream_request(request) {
+        Ok(Some(request)) => Ok(request),
+        Ok(None) => Err(A2AError::invalid_params(
+            "unrecognised stream request payload",
+        )),
+        Err(violation) => Err(pbconv::invalid_request(violation)),
+    }
+}
+
+/// `events`, until `failure` brings a status: the call ends with it. A
+/// `failure` that is dropped, the uplink having ended without failing, leaves
+/// the events to go on alone.
+#[cfg(feature = "unstable-1-1")]
+fn until_failure(
+    events: BoxStream<'static, Result<Vec<u8>, slim_rpc::RpcError>>,
+    failure: oneshot::Receiver<slim_rpc::RpcError>,
+) -> BoxStream<'static, Result<Vec<u8>, slim_rpc::RpcError>> {
+    let state = (events, futures::FutureExt::fuse(failure), false);
+    futures::stream::unfold(state, |(mut events, mut failure, ended)| async move {
+        if ended {
+            return None;
+        }
+        loop {
+            tokio::select! {
+                biased;
+                status = &mut failure, if !failure.is_terminated() => {
+                    if let Ok(status) = status {
+                        return Some((Err(status), (events, failure, true)));
+                    }
+                }
+                item = events.next() => {
+                    return item.map(|item| (item, (events, failure, false)));
+                }
+            }
+        }
+    })
+    .boxed()
+}
+
 fn map_stream_response(
     response: Result<StreamResponse, A2AError>,
 ) -> Result<Vec<u8>, slim_rpc::RpcError> {
@@ -388,6 +492,36 @@ mod tests {
         let long = "\u{e9}".repeat(MAX_LOGGED_REASON_CHARS + 1);
         assert_eq!(capped(&long).chars().count(), MAX_LOGGED_REASON_CHARS);
         assert_eq!(capped("short"), "short");
+    }
+
+    /// A call that a status breaks ends with it, and with nothing after.
+    #[cfg(feature = "unstable-1-1")]
+    #[tokio::test]
+    async fn a_call_ends_with_the_status_that_broke_it() {
+        let (broken, failure) = oneshot::channel();
+        let events = futures::stream::pending().boxed();
+        let mut call = until_failure(events, failure);
+        broken
+            .send(slim_rpc::RpcError::out_of_range("too big"))
+            .unwrap();
+        let ended = call.next().await.unwrap();
+        assert_eq!(ended.unwrap_err().code(), slim_rpc::RpcCode::OutOfRange);
+        let after = futures::FutureExt::now_or_never(call.next());
+        assert!(
+            matches!(after, Some(None)),
+            "the call goes on after its end"
+        );
+    }
+
+    /// An uplink that ends without failing leaves the events to go on.
+    #[cfg(feature = "unstable-1-1")]
+    #[tokio::test]
+    async fn a_call_goes_on_when_the_uplink_ends_without_failing() {
+        let (broken, failure) = oneshot::channel();
+        drop(broken);
+        let events = futures::stream::iter([Ok(vec![1]), Ok(vec![2])]).boxed();
+        let items: Vec<_> = until_failure(events, failure).collect().await;
+        assert_eq!(items.len(), 2);
     }
 
     /// Leaves each task WORKING, so it exists and can be canceled.

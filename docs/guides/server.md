@@ -219,12 +219,12 @@ needs the `unstable-1-1` feature and `DefaultRequestHandler::with_protocol_versi
 ### Live messaging
 
 `RequestHandler::send_live` serves `SendLiveMessage` (A2A 1.1, section 3.1.12):
-one exchange that the caller writes to and reads from at once. The gRPC binding
-serves it when the handler does, and `DefaultRequestHandler` does, for a 1.1
-caller. It is refused when the card declares `streaming: false`: unlike section
-3.3.4, which asks for the capability to be declared true, an undeclared one is
-served, as it is for every other streaming operation. A 1.0 caller is refused
-with `VersionNotSupportedError`.
+one exchange that the caller writes to and reads from at once. The gRPC and SLIM
+RPC bindings serve it when the handler does, and `DefaultRequestHandler` does,
+for a 1.1 caller. It is refused when the card declares `streaming: false`:
+unlike section 3.3.4, which asks for the capability to be declared true, an
+undeclared one is served, as it is for every other streaming operation. A 1.0
+caller is refused with `VersionNotSupportedError`.
 
 - **The first request binds the exchange to one task.** A `request` sends a
   message, and the downlink opens with a snapshot that covers it. A `subscribe`

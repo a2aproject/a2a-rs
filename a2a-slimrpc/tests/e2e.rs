@@ -269,10 +269,20 @@ struct TestHandler {
     /// The `did:key` of the client that sends `identity-required`: its token's subject and
     /// issuer must both be this value.
     caller_did_key: Option<String>,
+    /// Whether it serves A2A 1.1 as well as 1.0.
+    serves_1_1: bool,
 }
 
 #[async_trait]
 impl RequestHandler for TestHandler {
+    fn supported_versions(&self) -> &[A2AVersion] {
+        if self.serves_1_1 {
+            &[A2AVersion::V1_0, A2AVersion::V1_1]
+        } else {
+            &[A2AVersion::V1_0]
+        }
+    }
+
     async fn send_message(
         &self,
         ctx: &CallContext,
@@ -478,6 +488,7 @@ async fn slimrpc_transport_end_to_end() {
     let handler = Arc::new(TestHandler {
         target: env.target(),
         caller_did_key: Some(client_did_key),
+        serves_1_1: false,
     });
     SlimRpcHandler::new(handler).register(&env.server);
     env.start().await;
@@ -607,6 +618,7 @@ async fn slimrpc_transport_streaming_and_factory_paths() {
     let handler = Arc::new(TestHandler {
         target: env.target(),
         caller_did_key: None,
+        serves_1_1: false,
     });
     SlimRpcHandler::new(handler).register(&env.server);
     env.start().await;
@@ -790,6 +802,7 @@ async fn slimrpc_server_rejects_an_unsupported_version() {
     let handler = Arc::new(TestHandler {
         target: env.target(),
         caller_did_key: None,
+        serves_1_1: false,
     });
     SlimRpcHandler::new(handler).register(&env.server);
     env.start().await;
@@ -821,6 +834,7 @@ async fn slimrpc_server_rejects_a_missing_message_and_a_part_without_content() {
     let handler = Arc::new(TestHandler {
         target: env.target(),
         caller_did_key: None,
+        serves_1_1: false,
     });
     SlimRpcHandler::new(handler).register(&env.server);
     env.start().await;
@@ -1434,5 +1448,437 @@ mod client_1_1 {
         assert!(polls[1].1.get("currentGeneration").is_none());
 
         env.shutdown().await;
+    }
+}
+
+/// `SendLiveMessage` over SLIMRPC (A2A 1.1, §3.1.12): the client's live
+/// session against the default handler, and the ends of the call. The
+/// exchange's rules are tested in `a2a-server/tests/live_message.rs`.
+#[cfg(feature = "unstable-1-1")]
+mod live_1_1 {
+    use a2a_client::{A2AClient, LiveSession};
+    use a2a_server::{
+        Admission, AgentExecutor, DefaultRequestHandler, Delivery, ExecutorContext,
+        InMemoryTaskStore, InputView,
+    };
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::timeout;
+
+    use super::*;
+
+    const SEND_LIVE_MESSAGE_METHOD: &str = "SendLiveMessage";
+
+    /// Bounds a wait, so a call that never answers fails the test.
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Works, answers each message after the first with `echo:<n>`, completes
+    /// on `done`, and declines a message that starts with `reject`.
+    struct Echo;
+
+    /// The tenant each request of a task reached the agent with.
+    static TENANTS: std::sync::Mutex<Vec<(String, Option<String>)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    impl AgentExecutor for Echo {
+        fn execute(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            let opened = (ctx.task_id.clone(), ctx.tenant.clone());
+            TENANTS.lock().unwrap().push(opened);
+            let ids = (ctx.task_id, ctx.context_id);
+            let state = (ctx.inputs, ids, 0u32, false);
+            stream::unfold(state, |(mut inputs, ids, count, started)| async move {
+                let update = |state, text: Option<String>| {
+                    let mut status = TaskStatus::new(state);
+                    status.message =
+                        text.map(|text| Message::new(Role::Agent, vec![Part::text(text)]));
+                    let update = TaskStatusUpdateEvent::new(&ids.0, &ids.1, status);
+                    Ok(StreamResponse::StatusUpdate(update))
+                };
+                if !started {
+                    let event = update(TaskState::Working, None);
+                    return Some((event, (inputs, ids, count, true)));
+                }
+                let input = inputs.recv().await?;
+                TENANTS
+                    .lock()
+                    .unwrap()
+                    .push((ids.0.clone(), input.tenant.clone()));
+                if input.message.as_ref().and_then(Message::text) == Some("done") {
+                    let event = update(TaskState::Completed, None);
+                    return Some((event, (inputs, ids, count, true)));
+                }
+                let event = update(TaskState::Working, Some(format!("echo:{}", count + 1)));
+                Some((event, (inputs, ids, count + 1, true)))
+            })
+            .boxed()
+        }
+
+        fn cancel(
+            &self,
+            _: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            stream::empty().boxed()
+        }
+
+        fn admit(&self, input: &InputView<'_>) -> Admission {
+            let text = input.message().and_then(Message::text).unwrap_or_default();
+            if text.starts_with("reject") {
+                return Admission::Decline(A2AError::invalid_params("rejected"));
+            }
+            Admission::Accept(Delivery::Live)
+        }
+    }
+
+    async fn serve(name: &str) -> TestEnv {
+        let env = TestEnv::new(name).await;
+        let handler = DefaultRequestHandler::new(Echo, InMemoryTaskStore::new())
+            .with_capabilities(AgentCapabilities::default().with_streaming(true))
+            .with_protocol_versions([A2AVersion::V1_0, A2AVersion::V1_1]);
+        SlimRpcHandler::new(Arc::new(handler)).register(&env.server);
+        env.start().await;
+        env
+    }
+
+    async fn client(env: &TestEnv, suffix: &str) -> A2AClient<SlimRpcTransport> {
+        let transport = env.transport_from_channel(suffix).await;
+        A2AClient::new(transport).with_version(A2AVersion::V1_1)
+    }
+
+    fn say(text: &str) -> StreamRequest {
+        let message = Message::new(Role::User, vec![Part::text(text)]);
+        StreamRequest::new(StreamRequestPayload::Request(SendMessageRequest::new(
+            message,
+        )))
+    }
+
+    /// The next item of `downlink`, which the test waits for.
+    async fn next<S, E>(downlink: &mut S) -> Result<StreamResponse, E>
+    where
+        S: futures::Stream<Item = Result<StreamResponse, E>> + Unpin,
+    {
+        timeout(TIMEOUT, downlink.next())
+            .await
+            .expect("timed out")
+            .expect("the downlink ended")
+    }
+
+    async fn opening(session: &mut LiveSession) -> Task {
+        let StreamResponse::Task(task) = next(session).await.unwrap() else {
+            panic!("the downlink does not open with the task");
+        };
+        task
+    }
+
+    fn echo(event: &StreamResponse) -> Option<&str> {
+        match event {
+            StreamResponse::StatusUpdate(update) => update.status.message.as_ref()?.text(),
+            _ => None,
+        }
+    }
+
+    async fn until_echo(session: &mut LiveSession, text: &str) {
+        while echo(&next(session).await.unwrap()) != Some(text) {}
+    }
+
+    fn is_state(item: Option<&Result<StreamResponse, A2AError>>, state: TaskState) -> bool {
+        matches!(item, Some(Ok(StreamResponse::StatusUpdate(u))) if u.status.state == state)
+    }
+
+    /// A session sends requests after the first and reads the downlink; a
+    /// declined request is a `StreamError` and the session goes on; the
+    /// server ends the call at the terminal state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slimrpc_live_session_exchanges_requests_until_the_task_is_terminal() {
+        let env = serve("live-exchange").await;
+        let client = client(&env, "live").await;
+        let mut session = client.send_live_message(&say("hello")).await.unwrap();
+        let task = opening(&mut session).await;
+        assert_eq!(task.history.as_ref().map(Vec::len), Some(1));
+
+        session.send(say("one")).await.unwrap();
+        until_echo(&mut session, "echo:1").await;
+
+        let rejected = say("reject this");
+        session.send(rejected).await.unwrap();
+        let StreamResponse::Error(error) = next(&mut session).await.unwrap() else {
+            panic!("not a stream error");
+        };
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+        assert_eq!(error.task_id.as_deref(), Some(task.id.as_str()));
+        session.send(say("two")).await.unwrap();
+        until_echo(&mut session, "echo:2").await;
+
+        session.send(say("done")).await.unwrap();
+        let rest: Vec<_> = timeout(TIMEOUT, session.collect()).await.unwrap();
+        assert!(is_state(rest.last(), TaskState::Completed), "{rest:?}");
+        env.shutdown().await;
+    }
+
+    /// A half-close ends the uplink only: the server goes on until the task
+    /// is terminal, and the session sends nothing more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slimrpc_live_half_close_leaves_the_downlink_open() {
+        let env = serve("live-half-close").await;
+        let client = client(&env, "live").await;
+        let mut session = client.send_live_message(&say("hello")).await.unwrap();
+        let task = opening(&mut session).await;
+        session.send(say("one")).await.unwrap();
+        session.close_uplink();
+        let error = session.send(say("two")).await.unwrap_err();
+        assert_eq!(error.code, error_code::INVALID_REQUEST);
+        until_echo(&mut session, "echo:1").await;
+
+        // The call is still open: the task's cancellation reaches the
+        // session, which then ends.
+        let cancel = client.cancel_task(&CancelTaskRequest::new(&task.id)).await;
+        assert_eq!(cancel.unwrap().status.state, TaskState::Canceled);
+        let rest: Vec<_> = timeout(TIMEOUT, session.collect()).await.unwrap();
+        assert!(is_state(rest.last(), TaskState::Canceled), "{rest:?}");
+        env.shutdown().await;
+    }
+
+    /// Once the server has ended the call, a request is refused instead of
+    /// waiting for a call that is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slimrpc_live_request_after_the_call_ended_is_refused() {
+        let env = serve("live-ended").await;
+        let client = client(&env, "live").await;
+        let mut session = client.send_live_message(&say("hello")).await.unwrap();
+        opening(&mut session).await;
+        session.send(say("done")).await.unwrap();
+        while timeout(TIMEOUT, session.next()).await.unwrap().is_some() {}
+        let refused = timeout(TIMEOUT, async {
+            loop {
+                if let Err(error) = session.send(say("late")).await {
+                    break error;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(refused.code, error_code::INVALID_REQUEST);
+        env.shutdown().await;
+    }
+
+    /// The tenant of the selected interface is the tenant of every request of
+    /// the session, whatever the caller put on the request itself (§8.3.2).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slimrpc_live_interface_tenant_replaces_the_callers_on_every_request() {
+        let env = serve("live-tenant").await;
+        let client = client(&env, "live").await.with_tenant("iface");
+        let chosen = |text: &str| {
+            let message = Message::new(Role::User, vec![Part::text(text)]);
+            let request = SendMessageRequest::new(message).with_tenant("caller-chosen");
+            StreamRequest::new(StreamRequestPayload::Request(request)).with_tenant("caller-chosen")
+        };
+        let mut session = client.send_live_message(&chosen("hello")).await.unwrap();
+        let task = opening(&mut session).await;
+        session.send(chosen("one")).await.unwrap();
+        until_echo(&mut session, "echo:1").await;
+        let seen = TENANTS.lock().unwrap().clone();
+        let seen: Vec<_> = seen.iter().filter(|(id, _)| *id == task.id).collect();
+        let iface = Some("iface".to_owned());
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen.iter().all(|(_, tenant)| *tenant == iface), "{seen:?}");
+        env.shutdown().await;
+    }
+
+    /// Dropping the session cancels the call: the server drops the downlink it
+    /// was serving.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slimrpc_live_dropping_the_session_cancels_the_call() {
+        struct Dropped(Option<oneshot::Sender<()>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.take().map(|signal| signal.send(()));
+            }
+        }
+
+        let env = TestEnv::new("live-cancel").await;
+        let (dropped, cancelled) = oneshot::channel();
+        let guard = std::sync::Mutex::new(Some(Dropped(Some(dropped))));
+        let working = TaskStatusUpdateEvent::new("t", "c", TaskStatus::new(TaskState::Working));
+        let working = StreamResponse::StatusUpdate(working);
+        let working = a2a_pb::pbconv::to_proto_stream_response(&working).encode_to_vec();
+        env.server
+            .register_stream_stream::<_, Vec<u8>, Vec<u8>, _, _>(
+                A2A_SERVICE_NAME,
+                SEND_LIVE_MESSAGE_METHOD,
+                move |requests: slim_rpc::DecodedStream<Vec<u8>>, _context: slim_rpc::Context| {
+                    let (guard, working) = (guard.lock().unwrap().take(), working.clone());
+                    async move {
+                        Ok(async_stream::stream! {
+                            let _held = (guard, requests);
+                            yield Ok::<_, RpcError>(working);
+                            futures::future::pending::<()>().await;
+                        })
+                    }
+                },
+            );
+        env.start().await;
+
+        let client = client(&env, "live").await;
+        let mut session = client.send_live_message(&say("hello")).await.unwrap();
+        next(&mut session).await.unwrap();
+        drop(session);
+        let dropped = timeout(TIMEOUT, cancelled).await;
+        dropped.expect("the call was not cancelled").unwrap();
+        env.shutdown().await;
+    }
+
+    /// What a call refused as a whole looks like: the status is the first
+    /// and last item of the downlink. A client at 1.0 does not send the call,
+    /// and a server refuses one that does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slimrpc_live_refusals_of_the_whole_call() {
+        let env = serve("live-refused").await;
+        let client = client(&env, "live").await;
+        let missing = SubscribeToTaskRequest::new("missing");
+        let missing = StreamRequest::new(StreamRequestPayload::Subscribe(missing));
+        let mut session = client.send_live_message(&missing).await.unwrap();
+        let error = next(&mut session).await.unwrap_err();
+        assert_eq!(error.code, error_code::TASK_NOT_FOUND);
+        assert!(timeout(TIMEOUT, session.next()).await.unwrap().is_none());
+
+        // A 1.0 caller is refused as on gRPC.
+        let (uplink, requests) = mpsc::unbounded_channel();
+        let mut call = raw_call(&env, "1.0", requests).await;
+        uplink.send(encoded(&say("hello"))).unwrap();
+        let refused = next(&mut call).await.unwrap_err();
+        assert_eq!(refused.code(), RpcCode::FailedPrecondition);
+        assert!(refused.message().contains("needs A2A 1.1"), "{refused}");
+        assert!(timeout(TIMEOUT, call.next()).await.unwrap().is_none());
+
+        let old = A2AClient::new(env.transport_from_channel("old").await);
+        let refused = old.send_live_message(&say("hello")).await.err().unwrap();
+        assert_eq!(refused.code, error_code::UNSUPPORTED_OPERATION);
+        env.shutdown().await;
+    }
+
+    /// A handler that does not serve `SendLiveMessage` leaves the method
+    /// unimplemented, as an unregistered one is, and as gRPC answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slimrpc_live_unserved_by_the_handler_is_unimplemented() {
+        let env = TestEnv::new("live-unserved").await;
+        let handler = TestHandler {
+            target: env.target(),
+            caller_did_key: None,
+            serves_1_1: true,
+        };
+        SlimRpcHandler::new(Arc::new(handler)).register(&env.server);
+        env.start().await;
+
+        let (uplink, requests) = mpsc::unbounded_channel();
+        let mut call = raw_call(&env, "1.1", requests).await;
+        uplink.send(encoded(&say("hello"))).unwrap();
+        let refused = next(&mut call).await.unwrap_err();
+        assert_eq!(refused.code(), RpcCode::Unimplemented, "{refused}");
+
+        let client = client(&env, "live").await;
+        let mut session = client.send_live_message(&say("hello")).await.unwrap();
+        let refused = next(&mut session).await.unwrap_err();
+        assert_eq!(refused.code, error_code::UNSUPPORTED_OPERATION);
+        env.shutdown().await;
+    }
+
+    /// A request that cannot be read, or that this server does not know, is
+    /// rejected in-band: the call stays open for one that binds it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slimrpc_live_unreadable_requests_are_rejected_and_the_call_goes_on() {
+        let env = serve("live-unreadable").await;
+        let (uplink, requests) = mpsc::unbounded_channel();
+        let mut downlink = raw_call(&env, "1.1", requests).await;
+        let unknown = proto::StreamRequest::default();
+        let no_message =
+            proto::stream_request::Payload::Request(proto::SendMessageRequest::default());
+        let no_message = proto::StreamRequest {
+            payload: Some(no_message),
+            ..Default::default()
+        };
+        for (request, expected) in [(unknown, "unrecognised"), (no_message, "message")] {
+            uplink.send(request.encode_to_vec()).unwrap();
+            let StreamResponse::Error(error) = next(&mut downlink).await.unwrap() else {
+                panic!("not a stream error");
+            };
+            assert_eq!(error.code, "INVALID_ARGUMENT");
+            assert!(error.task_id.is_none());
+            let message = error.message.as_deref().unwrap_or_default();
+            assert!(message.contains(expected), "{message}");
+        }
+        uplink.send(encoded(&say("hello"))).unwrap();
+        assert!(matches!(
+            next(&mut downlink).await,
+            Ok(StreamResponse::Task(_))
+        ));
+        env.shutdown().await;
+    }
+
+    /// A request that does not decode leaves the stream out of step: the call
+    /// ends with that status, and the requests after it are not read as
+    /// requests of their own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slimrpc_live_request_that_does_not_decode_ends_the_call() {
+        let env = serve("live-undecodable").await;
+        let (uplink, requests) = mpsc::unbounded_channel();
+        let mut downlink = raw_call(&env, "1.1", requests).await;
+        uplink.send(encoded(&say("hello"))).unwrap();
+        assert!(matches!(
+            next(&mut downlink).await,
+            Ok(StreamResponse::Task(_))
+        ));
+
+        uplink.send(vec![0xff]).unwrap();
+        for number in 0..4 {
+            let _ = uplink.send(encoded(&say(&format!("later {number}"))));
+        }
+        let ended = loop {
+            match timeout(TIMEOUT, downlink.next()).await.unwrap() {
+                Some(Ok(StreamResponse::Error(error))) => panic!("{error:?}"),
+                Some(Ok(_)) => {}
+                Some(Err(error)) => break error,
+                None => panic!("the call ended without a status"),
+            }
+        };
+        assert_eq!(ended.code(), RpcCode::InvalidArgument);
+        assert!(ended.message().contains("invalid StreamRequest"), "{ended}");
+        assert!(timeout(TIMEOUT, downlink.next()).await.unwrap().is_none());
+        env.shutdown().await;
+    }
+
+    fn encoded(request: &StreamRequest) -> Vec<u8> {
+        a2a_pb::pbconv::to_proto_stream_request(request).encode_to_vec()
+    }
+
+    /// A live call of a caller at `version`, with the requests it sends as
+    /// bytes, and the items it reads as a client does.
+    async fn raw_call(
+        env: &TestEnv,
+        version: &str,
+        requests: mpsc::UnboundedReceiver<Vec<u8>>,
+    ) -> impl futures::Stream<Item = Result<StreamResponse, RpcError>> + Unpin {
+        let channel = Channel::new(env.new_client_app("raw").await, env.server_name.clone());
+        let version = std::collections::HashMap::from([("a2a-version".into(), version.into())]);
+        let requests = stream::unfold(requests, |mut requests| async move {
+            requests.recv().await.map(|request| (request, requests))
+        });
+        Box::pin(async_stream::stream! {
+            let call = channel.stream_stream::<Vec<u8>, Vec<u8>>(
+                A2A_SERVICE_NAME,
+                SEND_LIVE_MESSAGE_METHOD,
+                requests,
+                None,
+                Some(version),
+            );
+            futures::pin_mut!(call);
+            while let Some(item) = call.next().await {
+                yield item.map(|data| {
+                    let response = proto::StreamResponse::decode(data.as_slice()).unwrap();
+                    let decoded = a2a_pb::pbconv::from_proto_stream_response(&response);
+                    decoded.unwrap().expect("a payload")
+                });
+            }
+        })
     }
 }
