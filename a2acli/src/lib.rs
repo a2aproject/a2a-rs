@@ -253,7 +253,7 @@ pub enum Command {
         command: ConfigCommand,
     },
     /// Send a message to start or continue an interaction.
-    Send(MessageCommand),
+    Send(Box<MessageCommand>),
     /// Task operations.
     Task {
         #[command(subcommand)]
@@ -369,6 +369,54 @@ pub struct MessageCommand {
     /// size.
     #[arg(long = "save-fileparts", value_name = "DIR")]
     pub save_fileparts: Option<PathBuf>,
+
+    /// Which fields of the returned task the agent sends (A2A 1.1).
+    #[arg(long, value_enum)]
+    pub view: Option<ViewArg>,
+
+    /// Send only if the task is still at generation N, else fail with a
+    /// generation mismatch (A2A 1.1). Read the generation from `task get`.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i64).range(0..))]
+    pub if_generation_match: Option<i64>,
+
+    #[command(flatten)]
+    pub artifact: ArtifactArgs,
+}
+
+/// An artifact `send` writes on the task (A2A 1.1), sent with the message or,
+/// with `--task-id` and no message, alone. The agent's card must set
+/// `userArtifacts`.
+#[derive(Debug, Clone, Default, Args, PartialEq, Eq)]
+pub struct ArtifactArgs {
+    /// Write an artifact with this id. Give it parts with --artifact-text and
+    /// --artifact-file, listed in that order.
+    #[arg(long = "artifact-id", value_name = "ID")]
+    pub artifact_id: Option<String>,
+
+    /// A name for the artifact.
+    #[arg(long = "artifact-name", requires = "artifact_id")]
+    pub artifact_name: Option<String>,
+
+    /// Add a text part to the artifact. Repeatable.
+    #[arg(long = "artifact-text", requires = "artifact_id")]
+    pub artifact_texts: Vec<String>,
+
+    /// Add a file part to the artifact: a local path is inlined as bytes, a
+    /// URL is carried by reference. Repeatable.
+    #[arg(
+        long = "artifact-file",
+        value_name = "PATH|URL",
+        requires = "artifact_id"
+    )]
+    pub artifact_files: Vec<String>,
+
+    /// Add the parts to the artifact of that id, rather than replacing it.
+    #[arg(long = "artifact-append", requires = "artifact_id")]
+    pub artifact_append: bool,
+
+    /// Mark this as the last chunk of the artifact.
+    #[arg(long = "artifact-last-chunk", requires = "artifact_id")]
+    pub artifact_last_chunk: bool,
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -379,6 +427,15 @@ pub struct TaskLookupCommand {
     /// Ask the server to include up to this many history items.
     #[arg(long)]
     pub history_length: Option<i32>,
+
+    /// Which fields of the task the agent sends (A2A 1.1).
+    #[arg(long, value_enum)]
+    pub view: Option<ViewArg>,
+
+    /// Wait until the task's generation is past N, then print it (A2A 1.1):
+    /// a long-poll that ends at --timeout.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i64).range(0..))]
+    pub wait_generation: Option<i64>,
 
     /// Save the raw file parts of the task (artifacts and status message) as
     /// files under DIR. The output still summarises each by name, type and
@@ -412,6 +469,10 @@ pub struct ListTasksCommand {
     /// Ask the server to include artifacts in the listed tasks.
     #[arg(long)]
     pub include_artifacts: bool,
+
+    /// Which fields of each listed task the agent sends (A2A 1.1).
+    #[arg(long, value_enum)]
+    pub view: Option<ViewArg>,
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -424,6 +485,10 @@ pub struct TaskIdCommand {
 pub struct SubscribeCommand {
     /// Task identifier.
     pub id: String,
+
+    /// Resume after generation N, the last one already seen (A2A 1.1).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i64).range(0..))]
+    pub last_seen_generation: Option<i64>,
 
     /// Save the raw file parts of each event (artifacts and messages) as
     /// files under DIR. The output still summarises each by name, type and
@@ -554,6 +619,24 @@ impl From<TaskStateArg> for TaskState {
     }
 }
 
+/// Which fields of a task a read returns (A2A 1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ViewArg {
+    /// Every field.
+    Full,
+    /// Every field but the artifacts, the history and the timeline.
+    Summary,
+}
+
+impl From<ViewArg> for TaskView {
+    fn from(view: ViewArg) -> Self {
+        match view {
+            ViewArg::Full => TaskView::Full,
+            ViewArg::Summary => TaskView::Summary,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum CliError {
     #[error(transparent)]
@@ -672,7 +755,14 @@ impl CliError {
         let (code, hint, a2a_code) = match self {
             CliError::A2A(error) => (
                 error_reason(error.code).to_string(),
-                None,
+                error.generation_mismatch().map(|mismatch| {
+                    let task = mismatch.task_id.as_deref().unwrap_or("the task");
+                    format!(
+                        "{task} is at generation {}, but the request expected {}; read it \
+                         again with `a2acli task get`, and send again if the message still fits",
+                        mismatch.current, mismatch.expected
+                    )
+                }),
                 Some(error.code as i64),
             ),
             CliError::Http(error) => http_error_code_and_hint(error),
@@ -935,14 +1025,22 @@ pub async fn run(
             let send_matches = matches
                 .subcommand_matches("send")
                 .expect("send subcommand matches present when cli.command is Command::Send");
-            let parts = resolve_message_parts(send_matches, command)?;
+            // An artifact may go alone, to the task `--task-id` names.
+            let parts = if command.artifact.artifact_id.is_some() && command.has_no_message() {
+                Vec::new()
+            } else {
+                resolve_message_parts(send_matches, command)?
+            };
             let mut saver = file_part_saver(command.save_fileparts.as_deref())?;
             let ResolvedClient {
                 client,
                 tenant,
                 capabilities,
             } = resolve_client(&cli, matches).await?;
-            let request = build_send_message_request(command, parts, tenant.clone());
+            let request = build_send_message_request(command, parts, tenant.clone())?;
+            if command.artifact.artifact_id.is_some() {
+                capabilities.require(Capability::UserArtifacts)?;
+            }
 
             // §13.3 pre-flight: the card is the contract, so a card that
             // does not declare streaming settles the question without a
@@ -1028,8 +1126,17 @@ async fn send_and_maybe_wait<T: a2a_client::Transport>(
 
     match response {
         SendMessageResponse::Task(task) => {
-            let task =
-                settle_task(client, task, !async_mode, tenant, poll_interval, timeout).await?;
+            let view = request.configuration.as_ref().and_then(|c| c.task_view);
+            let task = settle_task(
+                client,
+                task,
+                !async_mode,
+                tenant,
+                view,
+                poll_interval,
+                timeout,
+            )
+            .await?;
             Ok(SendMessageResponse::Task(task))
         }
         // A Message, or a reply this a2acli does not know, has nothing to settle.
@@ -1048,11 +1155,12 @@ async fn settle_task<T: a2a_client::Transport>(
     task: Task,
     wait: bool,
     tenant: Option<String>,
+    view: Option<TaskView>,
     poll_interval: Duration,
     timeout: Duration,
 ) -> Result<Task, CliError> {
     let outcome = if wait && !is_settled(&task.status.state) {
-        wait_for_task_settled(&client, &task.id, tenant, poll_interval, timeout).await
+        wait_for_task_settled(&client, &task.id, tenant, view, poll_interval, timeout).await
     } else {
         Ok(task)
     };
@@ -1077,6 +1185,7 @@ async fn wait_for_task_settled<T: a2a_client::Transport>(
     client: &A2AClient<T>,
     task_id: &str,
     tenant: Option<String>,
+    view: Option<TaskView>,
     poll_interval: Duration,
     timeout: Duration,
 ) -> Result<Task, CliError> {
@@ -1086,6 +1195,7 @@ async fn wait_for_task_settled<T: a2a_client::Transport>(
             .get_task(&{
                 let mut request = GetTaskRequest::new(task_id.to_string());
                 request.tenant = tenant.clone();
+                request.view = view;
                 request
             })
             .await?;
@@ -1246,19 +1356,31 @@ async fn run_task_command(
         TaskCommand::Get(command) => {
             let mut saver = file_part_saver(command.save_fileparts.as_deref())?;
             let ResolvedClient { client, tenant, .. } = resolve_client(cli, matches).await?;
-            let result = client
-                .get_task(&{
-                    let mut request = GetTaskRequest::new(command.id.clone());
-                    request.history_length = command.history_length;
-                    request.tenant = tenant.clone();
-                    request
-                })
-                .await;
+            // The long-poll builds its own read, which carries only a tenant
+            // the client holds.
+            let client = match (&tenant, client.tenant()) {
+                (Some(tenant), None) => client.with_tenant(tenant.clone()),
+                _ => client,
+            };
+            let view = command.view.map(TaskView::from);
+            let request = {
+                let mut request = GetTaskRequest::new(command.id.clone());
+                request.history_length = command.history_length;
+                request.tenant = tenant.clone();
+                request.view = view;
+                request
+            };
+            let result = match command.wait_generation {
+                Some(generation) => {
+                    wait_for_generation(&client, &request, generation, cli.timeout).await
+                }
+                None => client.get_task(&request).await.map_err(CliError::from),
+            };
             let task = match result {
                 Ok(task) => task,
                 Err(error) => {
                     let _ = client.destroy().await;
-                    return Err(error.into());
+                    return Err(error);
                 }
             };
             let task = settle_task(
@@ -1266,6 +1388,7 @@ async fn run_task_command(
                 task,
                 cli.wait,
                 tenant,
+                view,
                 cli.poll_interval,
                 cli.timeout,
             )
@@ -1284,6 +1407,7 @@ async fn run_task_command(
                     request.history_length = command.history_length;
                     request.include_artifacts = command.include_artifacts.then_some(true);
                     request.tenant = tenant;
+                    request.view = command.view.map(TaskView::from);
                     request
                 })
                 .await;
@@ -1318,11 +1442,21 @@ async fn run_task_command(
                 .subscribe_to_task(&{
                     let mut request = SubscribeToTaskRequest::new(command.id.clone());
                     request.tenant = tenant.clone();
+                    request.last_seen_generation = command.last_seen_generation;
                     request
                 })
                 .await?;
-            subscribe_with_resumption(client, stream, command.id.clone(), tenant, cli, &mut saver)
-                .await?;
+            let last = command.last_seen_generation;
+            subscribe_with_resumption(
+                client,
+                stream,
+                command.id.clone(),
+                tenant,
+                last,
+                cli,
+                &mut saver,
+            )
+            .await?;
         }
         TaskCommand::PushConfig { command } => {
             run_push_config_command(cli, matches, command).await?;
@@ -1330,6 +1464,34 @@ async fn run_task_command(
     }
 
     Ok(())
+}
+
+/// `task get --wait-generation`: long-polls until the task's generation is
+/// past `generation`, for at most `timeout`. The client's wait reads the task
+/// with no view or history length, so a read that sets one follows it.
+async fn wait_for_generation<T: a2a_client::Transport>(
+    client: &A2AClient<T>,
+    request: &GetTaskRequest,
+    generation: i64,
+    timeout: Duration,
+) -> Result<Task, CliError> {
+    let cancel = a2a_client::CancellationToken::new();
+    let waited = client.wait_for_change(&request.id, Some(generation), &cancel);
+    let task = match tokio::time::timeout(timeout, waited).await {
+        Ok(Ok(Some(task))) => task,
+        Ok(Err(error)) => return Err(error.into()),
+        // Out of time: the token is never cancelled.
+        _ => {
+            return Err(CliError::Timeout {
+                task_id: request.id.clone(),
+                timeout,
+            });
+        }
+    };
+    if request.view.is_none() && request.history_length.is_none() {
+        return Ok(task);
+    }
+    Ok(client.get_task(request).await?)
 }
 
 /// Reconstruct `send`'s message parts in the order the caller typed them,
@@ -1558,11 +1720,51 @@ fn parse_duration(input: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs_f64(seconds))
 }
 
+impl MessageCommand {
+    /// Whether no flag or argument gives the message any content.
+    fn has_no_message(&self) -> bool {
+        self.text.is_none()
+            && self.text_parts.is_empty()
+            && self.file_parts.is_empty()
+            && self.data_parts.is_empty()
+            && self.media_types.is_empty()
+    }
+}
+
+impl ArtifactArgs {
+    /// The artifact update to send for `--artifact-id`, if given. The ids of
+    /// the task are left empty when the message makes the task.
+    fn build(
+        &self,
+        task_id: &str,
+        context_id: &str,
+    ) -> Result<Option<TaskArtifactUpdateEvent>, CliError> {
+        let Some(id) = &self.artifact_id else {
+            return Ok(None);
+        };
+        let mut parts: Vec<Part> = self.artifact_texts.iter().map(Part::text).collect();
+        for file in &self.artifact_files {
+            parts.push(build_file_part(file)?);
+        }
+        if parts.is_empty() {
+            return Err(CliError::InvalidInput(
+                "--artifact-id needs a part: pass --artifact-text or --artifact-file".to_string(),
+            ));
+        }
+        let mut artifact = Artifact::new(id.clone(), parts).with_role(Role::User);
+        artifact.name = self.artifact_name.clone();
+        let mut update = TaskArtifactUpdateEvent::new(task_id, context_id, artifact);
+        update.append = self.artifact_append.then_some(true);
+        update.last_chunk = self.artifact_last_chunk.then_some(true);
+        Ok(Some(update))
+    }
+}
+
 fn build_send_message_request(
     command: &MessageCommand,
     parts: Vec<Part>,
     tenant: Option<String>,
-) -> SendMessageRequest {
+) -> Result<SendMessageRequest, CliError> {
     let mut message = Message::new(Role::User, parts);
     message.context_id = command.context_id.clone();
     message.task_id = command.task_id.clone();
@@ -1570,6 +1772,8 @@ fn build_send_message_request(
     let configuration = if command.history_length.is_some()
         || !command.accepted_output_modes.is_empty()
         || command.return_immediately
+        || command.view.is_some()
+        || command.if_generation_match.is_some()
     {
         Some({
             let mut configuration = SendMessageConfiguration::default();
@@ -1577,18 +1781,32 @@ fn build_send_message_request(
                 .then_some(command.accepted_output_modes.clone());
             configuration.history_length = command.history_length;
             configuration.return_immediately = command.return_immediately.then_some(true);
+            configuration.task_view = command.view.map(TaskView::from);
+            configuration.if_generation_match = command.if_generation_match;
             configuration
         })
     } else {
         None
     };
 
-    {
-        let mut request = SendMessageRequest::new(message);
-        request.configuration = configuration;
-        request.tenant = tenant;
-        request
-    }
+    let update = command.artifact.build(
+        command.task_id.as_deref().unwrap_or_default(),
+        command.context_id.as_deref().unwrap_or_default(),
+    )?;
+    let mut request = match (message.parts.is_empty(), update) {
+        // An artifact alone continues the task it names.
+        (true, Some(update)) if update.task_id.is_empty() => {
+            return Err(CliError::InvalidInput(
+                "an artifact without a message needs --task-id".to_string(),
+            ));
+        }
+        (true, Some(update)) => SendMessageRequest::from_artifact_updates(vec![update]),
+        (_, Some(update)) => SendMessageRequest::new(message).with_artifact_updates(vec![update]),
+        (_, None) => SendMessageRequest::new(message),
+    };
+    request.configuration = configuration;
+    request.tenant = tenant;
+    Ok(request)
 }
 
 fn build_push_notification_config(
@@ -2149,6 +2367,7 @@ enum Capability {
     Streaming,
     PushNotifications,
     ExtendedCard,
+    UserArtifacts,
 }
 
 impl Capability {
@@ -2159,6 +2378,7 @@ impl Capability {
             Capability::Streaming => capabilities.streaming.unwrap_or(false),
             Capability::PushNotifications => capabilities.push_notifications.unwrap_or(false),
             Capability::ExtendedCard => capabilities.extended_agent_card.unwrap_or(false),
+            Capability::UserArtifacts => capabilities.user_artifacts.unwrap_or(false),
         }
     }
 
@@ -2168,6 +2388,7 @@ impl Capability {
             Capability::Streaming => "streaming",
             Capability::PushNotifications => "pushNotifications",
             Capability::ExtendedCard => "extendedAgentCard",
+            Capability::UserArtifacts => "userArtifacts",
         }
     }
 
@@ -2186,7 +2407,7 @@ impl Capability {
             // agent offers extended cards and this deployment has none. A
             // card that does not declare the capability is saying the agent
             // does not offer them at all, which is UNSUPPORTED_OPERATION.
-            Capability::Streaming | Capability::ExtendedCard => {
+            Capability::Streaming | Capability::ExtendedCard | Capability::UserArtifacts => {
                 A2AError::unsupported_operation(message)
             }
         }
@@ -2254,9 +2475,54 @@ fn newest_a2a_version_up_to(limit: (u32, u32)) -> A2AVersion {
         .unwrap_or(A2AVersion::V1_0)
 }
 
-/// The newest A2A version this build speaks, as the client factory names it.
-fn supported_a2a_version() -> A2AVersion {
-    newest_a2a_version_up_to(supported_protocol_version())
+impl Command {
+    /// The flags this command was given that only A2A 1.1 has: the hints,
+    /// which a call that goes out as 1.0 leaves off, and the rest, which
+    /// would change what that call does.
+    fn flags_since_1_1(&self) -> (Vec<&'static str>, Vec<&'static str>) {
+        let (mut hints, mut needed) = (Vec::new(), Vec::new());
+        match self {
+            Command::Send(command) => {
+                hints.extend(command.view.map(|_| "--view"));
+                needed.extend(command.if_generation_match.map(|_| "--if-generation-match"));
+                needed.extend(
+                    command
+                        .artifact
+                        .artifact_id
+                        .as_ref()
+                        .map(|_| "--artifact-id"),
+                );
+            }
+            Command::Task { command } => match command {
+                TaskCommand::Get(command) => {
+                    hints.extend(command.view.map(|_| "--view"));
+                    needed.extend(command.wait_generation.map(|_| "--wait-generation"));
+                }
+                TaskCommand::List(command) => hints.extend(command.view.map(|_| "--view")),
+                TaskCommand::Subscribe(command) => {
+                    let flag = command
+                        .last_seen_generation
+                        .map(|_| "--last-seen-generation");
+                    hints.extend(flag);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        (hints, needed)
+    }
+
+    /// The version this build speaks for this command: its own, or 1.1 when
+    /// a flag was given that only 1.1 has.
+    fn spoken_protocol_version(&self) -> (u32, u32) {
+        let (hints, needed) = self.flags_since_1_1();
+        let own = supported_protocol_version();
+        if hints.is_empty() && needed.is_empty() {
+            own
+        } else {
+            own.max((1, 1))
+        }
+    }
 }
 
 /// What the negotiation settled on, and why — kept together so the caller
@@ -2372,6 +2638,29 @@ impl a2a_client::middleware::CallInterceptor for VersionInterceptor {
     }
 }
 
+/// A flag that only 1.1 has, on a call that goes out as 1.0: a hint is left
+/// off by the client, which is said on stderr; any other would change what
+/// the call does, so the command stops (§13.2).
+fn refuse_1_1_flags_on_1_0(command: &Command, version: A2AVersion) -> Result<(), CliError> {
+    if version >= A2AVersion::V1_1 {
+        return Ok(());
+    }
+    let (hints, needed) = command.flags_since_1_1();
+    if let Some(flag) = needed.first() {
+        return Err(CliError::InvalidInput(format!(
+            "{flag} needs A2A 1.1, but this call goes out as {version}: the agent's \
+             card lists no 1.1 interface for the binding (--a2a-version names the \
+             version to signal)"
+        )));
+    }
+    for flag in hints {
+        eprintln!(
+            "warning: {flag} needs A2A 1.1, but this call goes out as {version}; it is not sent"
+        );
+    }
+    Ok(())
+}
+
 /// How the caller named the agent (§7.2), validated once so the two forms
 /// can't disagree further down: an Agent Card reference to resolve, or a
 /// single interface to connect to directly.
@@ -2478,11 +2767,15 @@ async fn resolve_client(cli: &Cli, matches: &ArgMatches) -> Result<ResolvedClien
     // not outrank an older one that is listed. When no interface of that
     // version is on a binding the caller named with `--transport`, or none at
     // all, the card is used as it was before and the version held (§13.2).
+    let speaks = cli.command.spoken_protocol_version();
     let limit = cli
         .a2a_version
         .as_deref()
         .and_then(parse_protocol_version)
-        .map_or_else(supported_a2a_version, newest_a2a_version_up_to);
+        .map_or_else(
+            || newest_a2a_version_up_to(speaks),
+            newest_a2a_version_up_to,
+        );
     let named: Vec<&str> = cli
         .transport
         .iter()
@@ -2506,13 +2799,19 @@ async fn resolve_client(cli: &Cli, matches: &ArgMatches) -> Result<ResolvedClien
     let negotiated = negotiate_a2a_version(
         cli.a2a_version.as_deref(),
         &interface.protocol_version,
-        supported_protocol_version(),
+        speaks,
     );
     // §13.2: no silent downgrade. Whenever the effective version isn't
     // simply this build's own, say so.
     if let Some(note) = &negotiated.note {
         eprintln!("warning: {note}");
     }
+    // The client speaks what is signaled, so its 1.1 helpers do too.
+    let client = match A2AVersion::parse(&negotiated.version) {
+        Some(version) => client.with_version(version),
+        None => client,
+    };
+    refuse_1_1_flags_on_1_0(&cli.command, client.version())?;
     interceptors.push(Arc::new(VersionInterceptor {
         version: negotiated.version,
     }));
@@ -2997,6 +3296,9 @@ impl TextRender for Task {
         out.field("Task ID", &self.id)
             .field("Context ID", &self.context_id)
             .field("State", task_state_label(&self.status.state));
+        if let Some(generation) = self.generation {
+            out.field("Generation", generation);
+        }
 
         if let Some(message) = &self.status.message {
             render_message_parts(&mut out, message);
@@ -3134,6 +3436,9 @@ impl TextRender for StreamResponse {
                 out.field("Task ID", &event.task_id)
                     .field("Context ID", &event.context_id)
                     .field("State", task_state_label(&event.status.state));
+                if let Some(generation) = event.generation {
+                    out.field("Generation", generation);
+                }
                 if matches!(
                     event.status.state,
                     TaskState::InputRequired | TaskState::AuthRequired
@@ -3149,6 +3454,9 @@ impl TextRender for StreamResponse {
                 let mut out = TextOutput::default();
                 out.field("Task ID", &event.task_id)
                     .field("Context ID", &event.context_id);
+                if let Some(generation) = event.generation {
+                    out.field("Generation", generation);
+                }
                 let label = event
                     .artifact
                     .name
@@ -3168,6 +3476,9 @@ impl TextRender for StreamResponse {
                         "Role",
                         event.message.role.as_str().trim_start_matches("ROLE_"),
                     );
+                if let Some(generation) = event.generation {
+                    out.field("Generation", generation);
+                }
                 render_message_parts(&mut out, &event.message);
                 out.finish()
             }
@@ -3349,6 +3660,17 @@ async fn consume_stream<
     }
 }
 
+/// The generation a `StreamResponse` carries, if any (A2A 1.1).
+fn stream_response_generation(value: &StreamResponse) -> Option<i64> {
+    match value {
+        StreamResponse::Task(task) => task.generation,
+        StreamResponse::StatusUpdate(event) => event.generation,
+        StreamResponse::ArtifactUpdate(event) => event.generation,
+        StreamResponse::MessageUpdate(event) => event.generation,
+        _ => None,
+    }
+}
+
 /// The task state a `StreamResponse` carries, if any.
 fn stream_response_state(value: &StreamResponse) -> Option<TaskState> {
     match value {
@@ -3373,17 +3695,23 @@ fn is_connection_failure(error: &A2AError) -> bool {
 /// event reconciles state (no `task get` needed) and is suppressed if
 /// unchanged from before the cut. `--timeout` bounds one outage, from its
 /// first interruption until an event is printed again, not a healthy stream.
+///
+/// A task that carries generations (A2A 1.1) is resumed after the last one
+/// seen, starting from `last_generation`. The server then either continues the
+/// stream or opens with a `Task`: only that is a reconciliation.
 async fn subscribe_with_resumption<T: a2a_client::Transport>(
     client: A2AClient<T>,
     mut stream: BoxStream<'static, Result<StreamResponse, A2AError>>,
     task_id: String,
     tenant: Option<String>,
+    mut last_generation: Option<i64>,
     cli: &Cli,
     saver: &mut Option<FilePartSaver>,
 ) -> Result<(), CliError> {
     let mut outage_deadline: Option<tokio::time::Instant> = None;
     let mut last_state: Option<TaskState> = None;
     let mut attempt: u32 = 0;
+    let mut resumed = false;
 
     loop {
         let state_before_this_attempt = last_state.clone();
@@ -3397,9 +3725,13 @@ async fn subscribe_with_resumption<T: a2a_client::Transport>(
                     if let Some(state) = &state {
                         last_state = Some(state.clone());
                     }
+                    last_generation = last_generation.max(stream_response_generation(&value));
 
-                    let is_unchanged_reconciliation =
-                        first_event && state.is_some() && state == state_before_this_attempt;
+                    let continues = resumed && !matches!(value, StreamResponse::Task(_));
+                    let is_unchanged_reconciliation = first_event
+                        && !continues
+                        && state.is_some()
+                        && state == state_before_this_attempt;
                     first_event = false;
                     if is_unchanged_reconciliation {
                         // Not printed again, but it carries the task's complete
@@ -3460,12 +3792,14 @@ async fn subscribe_with_resumption<T: a2a_client::Transport>(
                 .subscribe_to_task(&{
                     let mut request = SubscribeToTaskRequest::new(task_id.clone());
                     request.tenant = tenant.clone();
+                    request.last_seen_generation = last_generation;
                     request
                 })
                 .await
             {
                 Ok(new_stream) => {
                     stream = new_stream;
+                    resumed = last_generation.is_some();
                     break;
                 }
                 Err(error) => cause = error.message,
@@ -4060,10 +4394,14 @@ mod tests {
                 return_immediately: true,
                 stream: false,
                 save_fileparts: None,
+                view: None,
+                if_generation_match: None,
+                artifact: ArtifactArgs::default(),
             },
             vec![Part::text("hello")],
             Some("tenant-1".to_string()),
-        );
+        )
+        .unwrap();
 
         assert_eq!(request.message.as_ref().unwrap().text(), Some("hello"));
         assert_eq!(
@@ -4107,10 +4445,14 @@ mod tests {
                 return_immediately: false,
                 stream: false,
                 save_fileparts: None,
+                view: None,
+                if_generation_match: None,
+                artifact: ArtifactArgs::default(),
             },
             vec![Part::text("hello")],
             None,
-        );
+        )
+        .unwrap();
 
         assert_eq!(request.message.as_ref().unwrap().text(), Some("hello"));
         assert!(request.configuration.is_none());
@@ -4596,7 +4938,7 @@ mod tests {
             destroy_error: None,
             subscriptions: Mutex::new(later.into()),
         });
-        subscribe_with_resumption(client, first, "t".to_string(), None, &cli, &mut None).await
+        subscribe_with_resumption(client, first, "t".to_string(), None, None, &cli, &mut None).await
     }
 
     #[test]
@@ -5513,6 +5855,34 @@ mod tests {
         );
     }
 
+    /// A 1.1 event shows the generation it brings the task to; a message or a
+    /// rejection carries none.
+    #[test]
+    fn test_stream_events_show_their_generation() {
+        let status = TaskStatusUpdateEvent::new("t", "c", TaskStatus::new(TaskState::Working));
+        let artifact = TaskArtifactUpdateEvent::new("t", "c", Artifact::new("a", vec![]));
+        let message = Message::new(Role::User, vec![Part::text("y")]);
+        let events = [
+            StreamResponse::StatusUpdate(status.with_generation(4)),
+            StreamResponse::ArtifactUpdate(artifact.with_generation(5)),
+            StreamResponse::MessageUpdate(
+                TaskMessageUpdateEvent::new("t", "c", message).with_generation(6),
+            ),
+        ];
+        for (event, generation) in events.iter().zip([4, 5, 6]) {
+            let text = event.render_text();
+            assert!(
+                text.contains(&format!("Generation: {generation}")),
+                "{text}"
+            );
+            assert_eq!(stream_response_generation(event), Some(generation));
+        }
+        let reply = StreamResponse::Message(Message::new(Role::Agent, vec![Part::text("z")]));
+        assert_eq!(stream_response_generation(&reply), None);
+        let rejection = StreamResponse::Error(StreamError::new("UNAVAILABLE"));
+        assert_eq!(stream_response_generation(&rejection), None);
+    }
+
     fn text_cli() -> Cli {
         parse_with_matches(&["task", "get", "unused"]).0
     }
@@ -5979,17 +6349,6 @@ mod tests {
         assert!(card.skills.is_empty());
     }
 
-    /// The factory's limit is the version this build negotiates with, named
-    /// from the same source.
-    #[test]
-    fn test_supported_a2a_version_is_the_one_this_build_speaks() {
-        let version = supported_a2a_version();
-        assert_eq!(
-            parse_protocol_version(version.as_str()),
-            Some(supported_protocol_version())
-        );
-    }
-
     /// An explicit version limits the interface chosen to that version, and
     /// one above any this client knows reads as the newest it knows.
     #[test]
@@ -5998,6 +6357,145 @@ mod tests {
         assert_eq!(newest_a2a_version_up_to((1, 1)), A2AVersion::V1_1);
         assert_eq!(newest_a2a_version_up_to((1, 7)), A2AVersion::V1_1);
         assert_eq!(newest_a2a_version_up_to((0, 3)), A2AVersion::V1_0);
+    }
+
+    /// A flag that only 1.1 has is found on the command it was given to, as
+    /// a hint or as one that cannot be left off, and raises the version spoken.
+    #[test]
+    fn test_flags_since_1_1_and_the_version_they_ask_for() {
+        let flags = |args: &[&str]| parse_with_matches(args).0.command.flags_since_1_1();
+        let plain = parse_with_matches(&["task", "get", "t"]).0.command;
+        assert_eq!(plain.flags_since_1_1(), (vec![], vec![]));
+        assert_eq!(plain.spoken_protocol_version(), (1, 0));
+
+        let (hints, needed) = flags(&[
+            "task",
+            "get",
+            "t",
+            "--view",
+            "full",
+            "--wait-generation",
+            "2",
+        ]);
+        assert_eq!((hints, needed), (vec!["--view"], vec!["--wait-generation"]));
+        let (hints, needed) = flags(&[
+            "send",
+            "x",
+            "--view",
+            "summary",
+            "--if-generation-match",
+            "2",
+        ]);
+        assert_eq!(
+            (hints, needed),
+            (vec!["--view"], vec!["--if-generation-match"])
+        );
+        let artifact = ["send", "x", "--artifact-id", "a", "--artifact-text", "y"];
+        assert_eq!(flags(&artifact), (vec![], vec!["--artifact-id"]));
+        assert_eq!(flags(&["task", "list", "--view", "full"]).0, ["--view"]);
+        assert_eq!(
+            flags(&["task", "subscribe", "t", "--last-seen-generation", "4"]).0,
+            ["--last-seen-generation"]
+        );
+
+        for args in [&["task", "list", "--view", "full"][..], &artifact] {
+            let command = parse_with_matches(args).0.command;
+            assert_eq!(command.spoken_protocol_version(), (1, 1), "{args:?}");
+        }
+    }
+
+    /// Only a flag that cannot be left off stops a call that goes out as 1.0;
+    /// a hint does not, and 1.1 stops nothing.
+    #[test]
+    fn test_1_1_flags_on_a_1_0_call() {
+        let command = |args: &[&str]| parse_with_matches(args).0.command;
+        let guarded = command(&["send", "x", "--if-generation-match", "2", "--view", "full"]);
+        let error = refuse_1_1_flags_on_1_0(&guarded, A2AVersion::V1_0).unwrap_err();
+        assert!(
+            matches!(&error, CliError::InvalidInput(m) if m.starts_with("--if-generation-match needs A2A 1.1")),
+            "{error}"
+        );
+        assert!(refuse_1_1_flags_on_1_0(&guarded, A2AVersion::V1_1).is_ok());
+        let hint = command(&["task", "list", "--view", "full"]);
+        assert!(refuse_1_1_flags_on_1_0(&hint, A2AVersion::V1_0).is_ok());
+    }
+
+    #[test]
+    fn test_artifact_args_build_an_update_written_by_the_user() {
+        let parsed = |args: &[&str]| parse_with_matches(args).0;
+        let given_cli = parsed(&[
+            "send",
+            "x",
+            "--artifact-id",
+            "a",
+            "--artifact-name",
+            "A",
+            "--artifact-text",
+            "one",
+            "--artifact-file",
+            "https://example.com/f",
+            "--artifact-append",
+            "--artifact-last-chunk",
+        ]);
+        let given = send_command(&given_cli);
+        let update = given.artifact.build("t", "c").unwrap().unwrap();
+        assert_eq!(
+            (update.task_id.as_str(), update.context_id.as_str()),
+            ("t", "c")
+        );
+        assert_eq!((update.append, update.last_chunk), (Some(true), Some(true)));
+        let artifact = update.artifact;
+        assert_eq!(
+            (artifact.artifact_id.as_str(), artifact.name.as_deref()),
+            ("a", Some("A"))
+        );
+        assert_eq!(artifact.role, Some(Role::User));
+        assert_eq!(artifact.parts.len(), 2);
+
+        let plain = parsed(&["send", "x"]);
+        assert!(
+            send_command(&plain)
+                .artifact
+                .build("", "")
+                .unwrap()
+                .is_none()
+        );
+        let no_part_cli = parsed(&["send", "x", "--artifact-id", "a"]);
+        let no_part = send_command(&no_part_cli);
+        assert!(matches!(
+            no_part.artifact.build("", ""),
+            Err(CliError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn test_an_artifact_alone_needs_the_task_it_goes_to() {
+        let artifact = ["--artifact-id", "a", "--artifact-text", "x"];
+        let alone_cli =
+            parse_with_matches(&[&["send", "--task-id", "t"][..], &artifact].concat()).0;
+        let alone = send_command(&alone_cli);
+        assert!(alone.has_no_message());
+        let request = build_send_message_request(alone, Vec::new(), None).unwrap();
+        assert!(request.message.is_none());
+        assert_eq!(request.artifact_updates.unwrap()[0].task_id, "t");
+
+        let nowhere_cli = parse_with_matches(&[&["send"][..], &artifact].concat()).0;
+        let nowhere = send_command(&nowhere_cli);
+        let error = build_send_message_request(nowhere, Vec::new(), None).unwrap_err();
+        assert!(matches!(error, CliError::InvalidInput(_)));
+    }
+
+    /// A generation mismatch names both generations, whatever its message says.
+    #[test]
+    fn test_a_generation_mismatch_hint_names_both_generations() {
+        let error = CliError::A2A(A2AError::task_generation_mismatch("t1", 3, 5));
+        let hint = error.envelope().error.hint.unwrap();
+        assert!(
+            hint.starts_with("t1 is at generation 5, but the request expected 3"),
+            "{hint}"
+        );
+        let other = CliError::A2A(A2AError::task_not_found("t1"));
+        assert!(other.envelope().error.hint.is_none());
     }
 
     #[test]

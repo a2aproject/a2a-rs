@@ -38,7 +38,7 @@ native-tls = ["a2a-client/native-tls", "reqwest/native-tls"]
 rustls-tls = ["a2a-client/rustls-tls", "reqwest/rustls"]
 
 [dev-dependencies]
-a2a-server = { workspace = true }
+a2a-server = { workspace = true, features = ["unstable-1-1"] }
 assert_cmd = "2"
 axum = { workspace = true }
 base64 = { workspace = true }
