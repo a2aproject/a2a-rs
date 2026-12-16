@@ -5,11 +5,15 @@ use std::sync::Arc;
 
 use a2a::event::StreamResponse;
 use a2a::*;
+#[cfg(feature = "unstable-1-1")]
+use a2a_client::LiveSession;
 use a2a_client::transport::{ServiceParams, Transport, TransportFactory};
 use a2a_pb::pbconv;
 use async_trait::async_trait;
 use futures::{StreamExt, stream::BoxStream};
 use slim_datapath::api::ProtoName;
+#[cfg(feature = "unstable-1-1")]
+use tokio::sync::{mpsc, oneshot};
 
 /// Native SLIM application type backing the RPC channel.
 pub type SlimApp = slim_service::app::App<
@@ -17,6 +21,8 @@ pub type SlimApp = slim_service::app::App<
     slim_auth::auth_provider::AuthVerifier,
 >;
 
+#[cfg(feature = "unstable-1-1")]
+use crate::common::METHOD_SEND_LIVE_MESSAGE;
 use crate::common::{
     A2A_COLLABORATIVE_CHANNEL_SERVICE, A2A_SLIMRPC_SERVICE, METHOD_CANCEL_TASK, METHOD_COLLABORATE,
     METHOD_CREATE_PUSH_CONFIG, METHOD_DELETE_PUSH_CONFIG, METHOD_GET_EXTENDED_AGENT_CARD,
@@ -26,6 +32,11 @@ use crate::common::{
     service_params_to_metadata_opt,
 };
 use crate::errors::rpc_error_to_a2a_error;
+
+/// How many requests of a live exchange wait to be sent, and how many events
+/// wait to be read.
+#[cfg(feature = "unstable-1-1")]
+const LIVE_BUFFER: usize = 16;
 
 /// SLIMRPC transport for A2A clients.
 #[derive(Clone)]
@@ -176,6 +187,52 @@ impl SlimRpcTransport {
 
         Ok(Box::pin(stream))
     }
+
+    /// A live exchange on one SLIM call, which starts now: the first request
+    /// is sent before the session is read. A refusal of the whole call is the
+    /// first item of the downlink, as it is for the other streaming calls,
+    /// for SLIMRPC has no reply to a call before its first event.
+    #[cfg(feature = "unstable-1-1")]
+    fn open_live(&self, params: &ServiceParams, first: &StreamRequest) -> LiveSession {
+        let (uplink, queued) = mpsc::channel(LIVE_BUFFER);
+        let (downlink, events) = mpsc::channel(LIVE_BUFFER);
+        // Dropped when the call is over, which ends the requests: a send
+        // after that fails, as it does once the session half-closes.
+        let (over, ended) = oneshot::channel::<()>();
+        let requests = futures::stream::once(std::future::ready(first.clone()))
+            .chain(from_channel(queued))
+            .take_until(ended)
+            .map(|request| encode_proto_message(&pbconv::to_proto_stream_request(&request)));
+        let channel = self.channel.clone();
+        let metadata = service_params_to_metadata_opt(params);
+        tokio::spawn(async move {
+            let _over = over;
+            let call = channel.stream_stream::<Vec<u8>, Vec<u8>>(
+                A2A_SLIMRPC_SERVICE,
+                METHOD_SEND_LIVE_MESSAGE,
+                requests,
+                None,
+                metadata,
+            );
+            futures::pin_mut!(call);
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    // The session is dropped: dropping the call cancels it.
+                    _ = downlink.closed() => break,
+                    item = call.next() => item,
+                };
+                let Some(item) = item else { break };
+                let item = match item {
+                    Ok(data) => decode_proto_response(data, "StreamResponse"),
+                    Err(error) => Err(rpc_error_to_a2a_error(&error)),
+                };
+                // A send that fails is the session dropped: the next turn ends.
+                let _ = downlink.send(item).await;
+            }
+        });
+        LiveSession::new(uplink, decode_stream(from_channel(events)))
+    }
 }
 
 #[async_trait]
@@ -216,6 +273,15 @@ impl Transport for SlimRpcTransport {
             .await?;
 
         Ok(decode_stream(stream))
+    }
+
+    #[cfg(feature = "unstable-1-1")]
+    async fn send_live_message(
+        &self,
+        params: &ServiceParams,
+        first: &StreamRequest,
+    ) -> Result<LiveSession, A2AError> {
+        Ok(self.open_live(params, first))
     }
 
     async fn get_task(
@@ -422,6 +488,16 @@ fn decode_stream(
             .transpose(),
         )
     }))
+}
+
+/// The items sent on `receiver`, as a stream.
+#[cfg(feature = "unstable-1-1")]
+fn from_channel<T: Send + 'static>(
+    receiver: mpsc::Receiver<T>,
+) -> impl futures::Stream<Item = T> + Send + 'static {
+    futures::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    })
 }
 
 /// Parse a SLIMRPC target from agent card interface data.
