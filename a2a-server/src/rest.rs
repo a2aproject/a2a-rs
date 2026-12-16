@@ -412,12 +412,9 @@ async fn handle_cancel_task_inner<H: RequestHandler>(
     tenant: Option<String>,
     body: Bytes,
 ) -> axum::response::Response {
-    // Reject non-JSON media types before parsing. An empty body with no
-    // Content-Type header is allowed for a cancel without metadata; any
-    // non-empty body or explicit Content-Type must be JSON.
-    if (!body.is_empty() || headers.contains_key(header::CONTENT_TYPE))
-        && !is_json_content_type(headers)
-    {
+    // Reject non-JSON media types before parsing. A cancel with no
+    // Content-Type is a CORS simple request, so it is refused too.
+    if !is_json_content_type(headers) {
         return rest_error_response(A2AError::content_type_not_supported());
     }
 
@@ -690,11 +687,16 @@ fn parse_create_push_config_request(
         })
 }
 
-/// A body over `DefaultBodyLimit` keeps axum's 413; any other body the `Json`
-/// extractor rejects is an invalid request body like an undecodable one.
+/// A body over `DefaultBodyLimit` keeps axum's 413; a missing or non-JSON
+/// `Content-Type` maps to `CONTENT_TYPE_NOT_SUPPORTED` to match cancel and
+/// JSON-RPC; any other body the `Json` extractor rejects is an invalid request
+/// body like an undecodable one.
 fn json_rejection_response(rejection: JsonRejection) -> axum::response::Response {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         return rejection.into_response();
+    }
+    if matches!(rejection, JsonRejection::MissingJsonContentType(_)) {
+        return rest_error_response(A2AError::content_type_not_supported());
     }
     rest_payload_error_response(rejection.body_text())
 }
@@ -1771,6 +1773,7 @@ mod tests {
             .header("a2a-version", "1.0")
             .uri("/tasks/some-id:cancel")
             .method("POST")
+            .header("content-type", "application/json")
             .header("authorization", "Bearer cancel-token")
             .body(Body::empty())
             .unwrap();
@@ -1792,6 +1795,7 @@ mod tests {
             .header("a2a-version", "1.0")
             .uri("/tasks/some-id/cancel")
             .method("POST")
+            .header("content-type", "application/json")
             .header("authorization", "Bearer cancel-legacy-token")
             .body(Body::empty())
             .unwrap();
@@ -2819,6 +2823,8 @@ mod encoded_task_action_regression {
             ("/tasks/t1:cancel", Some("text/plain"), ""),
             ("/tasks/t1/cancel", Some("text/plain"), r#"{"metadata":{}}"#),
             ("/tasks/t1/cancel", None, r#"{"metadata":{}}"#),
+            ("/tasks/t1:cancel", None, ""),
+            ("/tasks/t1/cancel", None, ""),
         ] {
             let (handler, _) = CapturingHandler::new();
             let mut builder = Request::builder()
@@ -2857,7 +2863,7 @@ mod encoded_task_action_regression {
                 r#"{"metadata":{}}"#,
             ),
             (Some("application/a2a+json"), r#"{"metadata":{}}"#),
-            (None, ""),
+            (Some("application/json"), ""),
         ] {
             let (handler, _) = CapturingHandler::new();
             let mut builder = Request::builder()

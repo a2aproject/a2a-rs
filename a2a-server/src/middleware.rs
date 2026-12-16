@@ -350,4 +350,37 @@ mod tests {
         let result = interceptor.after(&ctx, &err).await;
         assert!(result.is_ok());
     }
+
+    #[test]
+    fn test_is_json_content_type_table() {
+        for (value, expected) in [
+            ("application/json", true),
+            ("application/json; charset=utf-8", true),
+            ("  application/json  ; charset=utf-8", true),
+            ("application/a2a+json", true),
+            ("application/vnd.api+json", true),
+            ("APPLICATION/VND.API+JSON; charset=utf-8", true),
+            ("application/jsonx", false),
+            ("application/json5", false),
+            ("application/+json", false),
+            ("text/plain", false),
+            ("application/x-www-form-urlencoded", false),
+            ("", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, value.parse().unwrap());
+            assert_eq!(is_json_content_type(&headers), expected, "value={value:?}");
+        }
+
+        // Missing header
+        assert!(!is_json_content_type(&HeaderMap::new()));
+
+        // Non-visible ASCII bytes (to_str() fails)
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_bytes(b"application/json\xff").unwrap(),
+        );
+        assert!(!is_json_content_type(&headers));
+    }
 }

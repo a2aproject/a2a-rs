@@ -70,7 +70,13 @@ async fn handle_jsonrpc<H: RequestHandler>(
     // the JSON media type explicitly before parsing so non-JSON requests
     // (such as cross-origin `text/plain` or form POSTs) are rejected up front.
     if !is_json_content_type(&headers) {
-        return error_response(JsonRpcId::Null, A2AError::content_type_not_supported());
+        return error_response(
+            JsonRpcId::Null,
+            A2AError::new(
+                error_code::CONTENT_TYPE_NOT_SUPPORTED,
+                "Content-Type must be application/json",
+            ),
+        );
     }
 
     let request: JsonRpcRequest = match serde_json::from_slice(&body) {
@@ -1310,5 +1316,36 @@ mod tests {
                 "content-type={ct}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_streaming_rejects_non_json_content_type() {
+        let app = make_app();
+        let rpc = JsonRpcRequest::new(
+            JsonRpcId::Number(1),
+            methods::SEND_STREAMING_MESSAGE,
+            Some(serde_json::json!({
+                "message": {
+                    "messageId": "m1",
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "hi"}]
+                }
+            })),
+        );
+        let req = Request::builder()
+            .uri("/")
+            .method("POST")
+            .header("a2a-version", "1.0")
+            .header("content-type", "text/plain")
+            .body(Body::from(serde_json::to_string(&rpc).unwrap()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let rpc_resp: JsonRpcResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rpc_resp.id, JsonRpcId::Null);
+        let err = rpc_resp.error.unwrap();
+        assert_eq!(err.code, error_code::CONTENT_TYPE_NOT_SUPPORTED);
+        assert_eq!(err.message, "Content-Type must be application/json");
     }
 }
