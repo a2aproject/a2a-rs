@@ -34,12 +34,15 @@ pub trait Transport: Send + Sync {
         req: &SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError>;
 
-    /// Opens a live exchange (A2A 1.1 `SendLiveMessage`) with `first`. Only a
-    /// transport with a duplex stream serves it: the default refuses.
+    /// Opens a live exchange (A2A 1.1 `SendLiveMessage`) with `first`. The
+    /// default refuses: a transport serves it with a [`LiveSession`].
     ///
-    /// A binding without one (HTTP) can serve it as an uplink of calls plus a
-    /// `subscribe` for the downlink: a first `request` that names a task has
-    /// no downlink of its own.
+    /// gRPC serves it over one duplex stream. JSON-RPC and REST (§5.9) have
+    /// none, so the session's downlink is the response to a call that opens
+    /// one, and each later request is a call of its own. A first `request`
+    /// that names a task has no downlink of its own, so a `subscribe`
+    /// attaches one first. See [`LiveSession`] for what that means for the
+    /// session.
     #[cfg(feature = "unstable-1-1")]
     async fn send_live_message(
         &self,

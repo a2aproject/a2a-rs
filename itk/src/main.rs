@@ -631,6 +631,22 @@ impl a2a_server::RequestHandler for ItkHandler {
         self.inner.send_live(ctx, uplink).await
     }
 
+    async fn open_live(
+        &self,
+        ctx: &a2a_server::CallContext,
+        first: StreamRequest,
+    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
+        self.inner.open_live(ctx, first).await
+    }
+
+    async fn live_input(
+        &self,
+        ctx: &a2a_server::CallContext,
+        request: Result<StreamRequest, A2AError>,
+    ) -> Result<StreamResponse, A2AError> {
+        self.inner.live_input(ctx, request).await
+    }
+
     async fn get_task(
         &self,
         ctx: &a2a_server::CallContext,

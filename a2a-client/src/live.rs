@@ -19,6 +19,30 @@ use tokio::sync::mpsc;
 /// The request that opened the exchange has been sent. [`send`](Self::send)
 /// sends the others, and [`close_uplink`](Self::close_uplink) half-closes:
 /// the exchange goes on delivering until the task is terminal.
+///
+/// On JSON-RPC and REST (§5.9) the downlink is the response to a call that
+/// opens one, and each request after the first is a call of its own:
+///
+/// - The session reads the downlink into a buffer of its own, whether or not
+///   the caller polls it. The later requests are ordered calls, each sent once
+///   the one before it is answered, and only while that buffer has room for
+///   the events it causes: a caller that sends faster than it reads waits in
+///   [`send`](Self::send) instead of lagging the task's channel on the server.
+/// - A first request that names a task is input with no downlink of its own:
+///   the session attaches one with a `subscribe` before the request goes in,
+///   so none of the events it causes is missed. The first event is then the
+///   `subscribe` snapshot, the task as it was before the request was applied.
+///   A first request that names none opens the downlink, and the first event
+///   is the task it creates.
+/// - An accepted request is not answered on the downlink, whose events are
+///   those it causes. A rejection is, as on gRPC, and so is the failure of a
+///   call.
+/// - [`send`](Self::send) fails once the downlink has ended, and no request
+///   is sent after that: one still waiting is dropped, and the outcome of a
+///   call in flight is delivered before the end.
+/// - The interceptors of the client (`before` and `after`) run once, when the
+///   exchange opens. A later request is sent with the parameters of the
+///   opening, so a short-lived token can go stale on a long session.
 pub struct LiveSession {
     uplink: Option<mpsc::Sender<StreamRequest>>,
     downlink: BoxStream<'static, Result<StreamResponse, A2AError>>,
@@ -46,8 +70,9 @@ impl LiveSession {
         self
     }
 
-    /// Sends a request after the first. It fails once the uplink is closed or
-    /// the server has ended the call.
+    /// Sends a request after the first. It waits while the session is not
+    /// ready for it, and fails once the uplink is closed or the server has
+    /// ended the call.
     pub async fn send(&self, mut request: StreamRequest) -> Result<(), A2AError> {
         if let Some(tenant) = &self.tenant {
             request = for_tenant(request, tenant);

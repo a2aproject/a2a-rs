@@ -4,7 +4,7 @@
 //! Live messaging (A2A 1.1, §3.1.12): one exchange, bound to one task.
 //!
 //! The downlink is a subscription to the task. A request after the first
-//! goes in through [`DefaultRequestHandler::live_input`], and one the agent
+//! goes in through [`DefaultRequestHandler::exchange_input`], and one the agent
 //! declines comes back as a `StreamError` on the downlink of its caller
 //! alone: it is queued in the exchange, never on the task's channel, so no
 //! other stream and no webhook sees it, and it changes nothing in the task.
@@ -62,6 +62,9 @@ pub(super) enum Refusal {
 
 /// What a request of a kind this server does not know is rejected for.
 const UNKNOWN_KIND: &str = "unrecognised stream request kind";
+
+/// What a request that cannot carry input is rejected for.
+const NOT_INPUT: &str = "only a request that names its task can carry input to it";
 
 /// Classifies the `error` that refused the first request, which names the
 /// task `task_id` and carries the message `reference`. Only what is wrong
@@ -183,7 +186,7 @@ impl LiveExchange {
         while self.task_id.is_none() {
             match self.read(&mut uplink).await {
                 None => return,
-                Some(first) => match handler.open_live(&self.ctx, first).await {
+                Some(first) => match handler.bind_exchange(&self.ctx, first).await {
                     Ok(bound) => self.bind(bound),
                     // The call ends with the error the opening failed with.
                     Err(Refusal::Call(error)) => {
@@ -214,7 +217,7 @@ impl LiveExchange {
                 None => return,
                 Some(Ok(request)) => {
                     let reference = request_reference(&request);
-                    let input = handler.live_input(&self.ctx, &task_id, request).await;
+                    let input = handler.exchange_input(&self.ctx, &task_id, request).await;
                     if let Err(error) = input {
                         self.reject(rejection(Some(&task_id), reference, error));
                     }
@@ -279,7 +282,7 @@ impl DefaultRequestHandler {
             return Ok(stream::empty().boxed());
         };
         let (mut exchange, downlink) = LiveExchange::new(ctx);
-        match self.open_live(ctx, first).await {
+        match self.bind_exchange(ctx, first).await {
             Ok(bound) => exchange.bind(bound),
             Err(Refusal::Call(error)) => return Err(error),
             // The call has the rejection to read, and then ends.
@@ -316,7 +319,7 @@ impl DefaultRequestHandler {
     /// nothing.
     ///
     /// The error says what the refusal does to the call: see [`Refusal`].
-    pub(super) async fn open_live(
+    pub(super) async fn bind_exchange(
         &self,
         ctx: &CallContext,
         first: Result<StreamRequest, A2AError>,
@@ -370,9 +373,77 @@ impl DefaultRequestHandler {
     /// A caller that may not use the task `named`, or the server, fails the
     /// call.
     fn may_open(&self, ctx: &CallContext, named: Option<&str>) -> Result<(), Refusal> {
-        self.guard_live(ctx).map_err(Refusal::Call)?;
+        self.admit_call(ctx, named).map_err(Refusal::Call)
+    }
+
+    fn admit_call(&self, ctx: &CallContext, named: Option<&str>) -> Result<(), A2AError> {
+        self.guard_live(ctx)?;
         self.authorize(&ctx.service_params, named)
-            .map_err(Refusal::Call)
+    }
+
+    /// The downlink of an HTTP call that opens one: see
+    /// [`RequestHandler::open_live`]. The events are the task's alone, as on
+    /// a gRPC exchange whose caller sends nothing more.
+    pub(super) async fn live_downlink(
+        &self,
+        ctx: &CallContext,
+        first: StreamRequest,
+    ) -> Result<Downlink, A2AError> {
+        match self.bind_exchange(ctx, Ok(first)).await {
+            Ok(bound) => Ok(bound.events),
+            Err(Refusal::Call(error)) => Err(error),
+            // The downlink is the rejection, which ends it.
+            Err(Refusal::Stream(declined) | Refusal::Unbound(declined)) => {
+                Ok(stream::iter([Ok(StreamResponse::Error(*declined))]).boxed())
+            }
+        }
+    }
+
+    /// The answer to an HTTP call that carries input: see
+    /// [`RequestHandler::live_input`]. The task is the one the request names.
+    pub(super) async fn live_answer(
+        &self,
+        ctx: &CallContext,
+        request: Result<StreamRequest, A2AError>,
+    ) -> Result<StreamResponse, A2AError> {
+        let reject = |task_id, reference, error| {
+            Ok(StreamResponse::Error(rejection(task_id, reference, error)))
+        };
+        let StreamRequest {
+            tenant, payload, ..
+        } = match request {
+            Ok(request) => request,
+            Err(error) => {
+                self.admit_call(ctx, None)?;
+                return reject(None, None, error);
+            }
+        };
+        let mut req = match payload {
+            StreamRequestPayload::Request(req) => req,
+            // A subscribe opens a downlink, and a kind this server does not
+            // know opens nothing.
+            _ => {
+                self.admit_call(ctx, None)?;
+                let error = A2AError::invalid_params(NOT_INPUT);
+                return reject(None, None, error);
+            }
+        };
+        req.tenant = req.tenant.or(tenant);
+        let reference = reference_id(&req);
+        let named = user_artifacts::task_id(&req).map(str::to_owned);
+        self.admit_call(ctx, named.as_deref())?;
+        let Some(task_id) = named else {
+            return reject(None, reference, A2AError::invalid_params(NOT_INPUT));
+        };
+        match self.apply_input(ctx, &task_id, req).await {
+            Ok(task) => Ok(StreamResponse::Task(task)),
+            Err(error) => match refusal(Some(&task_id), reference, error) {
+                Refusal::Call(error) => Err(error),
+                Refusal::Stream(declined) | Refusal::Unbound(declined) => {
+                    Ok(StreamResponse::Error(*declined))
+                }
+            },
+        }
     }
 
     /// A request after the first, to the task `task_id` the exchange is bound
@@ -382,17 +453,14 @@ impl DefaultRequestHandler {
     /// [`rejection`]). Its configuration applies to it alone.
     ///
     /// It guards itself as a call does, with the version, streaming and
-    /// authorization checks, so a binding that carries its requests one by
-    /// one, as #660 does, may call it as it is. It then becomes a
-    /// `RequestHandler` method, which a handler that wraps another forwards
-    /// as it forwards `send_live`.
-    pub(super) async fn live_input(
+    /// authorization checks.
+    pub(super) async fn exchange_input(
         &self,
         ctx: &CallContext,
         task_id: &str,
         request: StreamRequest,
     ) -> Result<Task, A2AError> {
-        self.guard_live(ctx)?;
+        self.admit_call(ctx, Some(task_id))?;
         let StreamRequest {
             tenant, payload, ..
         } = request;
@@ -406,11 +474,20 @@ impl DefaultRequestHandler {
             }
         };
         req.tenant = req.tenant.or(tenant);
+        self.apply_input(ctx, task_id, req).await
+    }
+
+    /// Applies `req` to the task `task_id`, which the call is admitted to.
+    async fn apply_input(
+        &self,
+        ctx: &CallContext,
+        task_id: &str,
+        mut req: SendMessageRequest,
+    ) -> Result<Task, A2AError> {
         bind_to_task(&mut req, task_id)?;
         let history_length = req.configuration.as_ref().and_then(|c| c.history_length);
         let view = req.configuration.as_ref().and_then(|c| c.task_view);
         let view = compat::task_view(view, ctx.version);
-        self.authorize(&ctx.service_params, Some(task_id))?;
         // The events reach the caller on the downlink, which follows the task.
         let (_, mut task, _) = self
             .start_execution(ctx, req, false, ClosePolicy::Terminal, false)
@@ -540,6 +617,48 @@ pub(super) fn rejection(
     rejection
 }
 
+/// What a call of a live exchange on an HTTP binding is answered with (§5.9).
+pub(crate) enum LiveCall {
+    /// The call opened a downlink: an event stream.
+    Downlink(Downlink),
+    /// The call carried input, or could not be read: one `StreamResponse`.
+    Answer(Box<StreamResponse>),
+}
+
+/// The error of a body that names no kind of request this server knows.
+pub(crate) fn unrecognised() -> A2AError {
+    A2AError::invalid_params(UNKNOWN_KIND)
+}
+
+/// Whether `request` opens a downlink (§5.9): a `subscribe`, or a `request`
+/// that names no task.
+fn opens_downlink(request: &StreamRequest) -> bool {
+    let StreamRequestPayload::Request(req) = &request.payload else {
+        return matches!(request.payload, StreamRequestPayload::Subscribe(_));
+    };
+    let message = req.message.as_ref();
+    message.is_some_and(|message| message.task_id.is_none())
+}
+
+/// Serves one call of a live exchange on an HTTP binding: the payload alone
+/// decides whether it opens a downlink or carries input. `request` is `Err`
+/// for a body that is a request of no kind this server knows.
+pub(crate) async fn serve_call<H: RequestHandler>(
+    handler: &H,
+    ctx: &CallContext,
+    request: Result<StreamRequest, A2AError>,
+) -> Result<LiveCall, A2AError> {
+    match request {
+        Ok(first) if opens_downlink(&first) => {
+            handler.open_live(ctx, first).await.map(LiveCall::Downlink)
+        }
+        request => handler
+            .live_input(ctx, request)
+            .await
+            .map(|a| LiveCall::Answer(Box::new(a))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,21 +716,23 @@ mod tests {
         StreamRequest::new(StreamRequestPayload::Request(request))
     }
 
-    /// `live_input` guards itself, so a binding that calls it request by
-    /// request needs no guards of its own: a 1.0 caller, and an agent that
-    /// declares no streaming, are refused, and the task is left as it was.
+    /// `exchange_input` guards itself, as a call does: a 1.0 caller, and an
+    /// agent that declares no streaming, are refused, and the task is left as
+    /// it was.
     #[tokio::test]
-    async fn live_input_refuses_what_a_live_exchange_refuses() {
+    async fn exchange_input_refuses_what_a_live_exchange_refuses() {
         let (handler, task) = handler_with_task(true).await;
         let request = say("one", SendMessageConfiguration::default());
         let one_point_zero = CallContext::default();
-        let refused = handler.live_input(&one_point_zero, &task.id, request).await;
+        let refused = handler
+            .exchange_input(&one_point_zero, &task.id, request)
+            .await;
         let error = refused.unwrap_err();
         assert_eq!(error.code, a2a::error_code::VERSION_NOT_SUPPORTED);
 
         let (handler, task) = handler_with_task(false).await;
         let request = say("two", SendMessageConfiguration::default());
-        let refused = handler.live_input(&v1_1(), &task.id, request).await;
+        let refused = handler.exchange_input(&v1_1(), &task.id, request).await;
         assert_eq!(
             refused.unwrap_err().code,
             a2a::error_code::UNSUPPORTED_OPERATION
@@ -623,11 +744,11 @@ mod tests {
     /// A request's own `historyLength` and `taskView` shape the task its
     /// answer carries.
     #[tokio::test]
-    async fn live_input_shapes_its_answer_by_the_requests_own_configuration() {
+    async fn exchange_input_shapes_its_answer_by_the_requests_own_configuration() {
         let (handler, task) = handler_with_task(true).await;
         let capped = SendMessageConfiguration::default().with_history_length(1);
         let answer = handler
-            .live_input(&v1_1(), &task.id, say("one", capped))
+            .exchange_input(&v1_1(), &task.id, say("one", capped))
             .await;
         assert_eq!(
             answer.unwrap().history.map(|history| history.len()),
@@ -636,14 +757,14 @@ mod tests {
 
         let summary = SendMessageConfiguration::default().with_task_view(TaskView::Summary);
         let answer = handler
-            .live_input(&v1_1(), &task.id, say("two", summary))
+            .exchange_input(&v1_1(), &task.id, say("two", summary))
             .await;
         assert_eq!(answer.unwrap().history, None);
 
         // What neither names is the task as it is.
         let plain = SendMessageConfiguration::default();
         let answer = handler
-            .live_input(&v1_1(), &task.id, say("three", plain))
+            .exchange_input(&v1_1(), &task.id, say("three", plain))
             .await;
         assert_eq!(
             answer.unwrap().history.map(|history| history.len()),
@@ -651,15 +772,39 @@ mod tests {
         );
     }
 
+    /// What cannot carry input to a task is rejected, not served: a request
+    /// that names no task, and a payload that is not a request. One that
+    /// does is the task.
+    #[tokio::test]
+    async fn live_input_rejects_what_cannot_carry_input() {
+        let (handler, task) = handler_with_task(true).await;
+        let unnamed = say("one", SendMessageConfiguration::default());
+        let mut named = unnamed.clone();
+        if let StreamRequestPayload::Request(req) = &mut named.payload {
+            req.message.as_mut().unwrap().task_id = Some(task.id.clone());
+        }
+        let subscribe = SubscribeToTaskRequest::new(&task.id);
+        let subscribe = StreamRequest::new(StreamRequestPayload::Subscribe(subscribe));
+        let unreadable = Err(A2AError::invalid_params("unreadable"));
+        for request in [Ok(unnamed), Ok(subscribe), unreadable] {
+            let answer = handler.live_input(&v1_1(), request).await.unwrap();
+            let rejected =
+                matches!(&answer, StreamResponse::Error(e) if e.code == "INVALID_ARGUMENT");
+            assert!(rejected, "{answer:?}");
+        }
+        let answer = handler.live_input(&v1_1(), Ok(named)).await.unwrap();
+        assert!(matches!(answer, StreamResponse::Task(_)), "{answer:?}");
+    }
+
     /// A request goes to the task of the exchange, and never starts another:
     /// a task that is over refuses it.
     #[tokio::test]
-    async fn live_input_goes_to_the_task_of_the_exchange_even_when_it_is_over() {
+    async fn exchange_input_goes_to_the_task_of_the_exchange_even_when_it_is_over() {
         let (handler, task) = handler_with_task(true).await;
         let cancel = CancelTaskRequest::new(&task.id);
         handler.cancel_task(&v1_1(), cancel).await.unwrap();
         let request = say("late", SendMessageConfiguration::default());
-        let refused = handler.live_input(&v1_1(), &task.id, request).await;
+        let refused = handler.exchange_input(&v1_1(), &task.id, request).await;
         assert!(refused.is_err());
         let listed = handler
             .list_tasks(&v1_1(), ListTasksRequest::default())

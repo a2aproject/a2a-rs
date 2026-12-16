@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
-use crate::handler::RequestHandler;
+use crate::handler::{LiveCall, RequestHandler, serve_call, unrecognised};
 use crate::middleware::{
     CallContext, add_query_version, extract_service_params, negotiate_version,
 };
@@ -33,6 +33,7 @@ const REST_SEND_MESSAGE_PATH: &str = "/message:send";
 const REST_SEND_MESSAGE_LEGACY_PATH: &str = "/message/send";
 const REST_STREAM_MESSAGE_PATH: &str = "/message:stream";
 const REST_STREAM_MESSAGE_LEGACY_PATH: &str = "/message/stream";
+const REST_LIVE_MESSAGE_PATH: &str = "/message:live";
 const REST_EXTENDED_AGENT_CARD_PATH: &str = "/extendedAgentCard";
 const REST_EXTENDED_AGENT_CARD_LEGACY_PATH: &str = "/agent-card/extended";
 const REST_PUSH_CONFIGS_PATH: &str = "/tasks/{id}/pushNotificationConfigs";
@@ -98,6 +99,10 @@ pub fn rest_router<H: RequestHandler>(handler: Arc<H>) -> axum::Router {
             axum::routing::post(handle_stream_message::<H>),
         )
         .route(
+            REST_LIVE_MESSAGE_PATH,
+            axum::routing::post(handle_live_message::<H>),
+        )
+        .route(
             "/tasks/{id}",
             axum::routing::get(handle_get_task_or_subscribe::<H>)
                 .post(handle_post_task_action::<H>),
@@ -144,6 +149,10 @@ pub fn rest_router<H: RequestHandler>(handler: Arc<H>) -> axum::Router {
         .route(
             "/{tenant}/message:stream",
             axum::routing::post(handle_stream_message::<H>),
+        )
+        .route(
+            "/{tenant}/message:live",
+            axum::routing::post(handle_live_message::<H>),
         )
         // The proto binds `:subscribe` to GET only; POST `:subscribe` is the
         // legacy alias of the plain route, kept here too because
@@ -308,6 +317,54 @@ async fn handle_stream_message<H: RequestHandler>(
         Ok(stream) => rest_sse(protojson_stream(stream)),
         Err(e) => rest_error_response(e),
     }
+}
+
+/// `POST /message:live` (§11.7): the call's payload decides whether it is
+/// answered with an event stream or with one `StreamResponse`.
+async fn handle_live_message<H: RequestHandler>(
+    State(state): State<RestState<H>>,
+    tenant: Option<Path<String>>,
+    Extension(mut ctx): Extension<CallContext>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> impl IntoResponse {
+    let tenant = tenant.map(|Path(tenant)| tenant);
+    let Json(raw_req) = match body {
+        Ok(body) => body,
+        Err(rejection) => return json_rejection_response(rejection),
+    };
+    let mut first = match protojson_conv::from_value::<StreamRequest>(raw_req) {
+        Ok(first) => Ok(first),
+        // No payload, or a kind this server does not know: the request's own.
+        Err(ProtoJsonPayloadError::MissingPayload(_)) => Err(unrecognised()),
+        Err(e) => return protojson_error_response(e),
+    };
+    if let Ok(request) = &mut first {
+        if let Err(response) = reconcile_live_tenant(tenant, request) {
+            return *response;
+        }
+    }
+    ctx.method = methods::SEND_LIVE_MESSAGE.to_owned();
+    match serve_call(&*state.handler, &ctx, first).await {
+        Ok(LiveCall::Downlink(stream)) => rest_sse(protojson_stream(stream)),
+        Ok(LiveCall::Answer(answer)) => protojson_json_response(answer.as_ref()),
+        Err(e) => rest_error_response(e),
+    }
+}
+
+/// [`reconcile_tenant`] for the tenant of a live request, which it names on
+/// the stream request and on its payload.
+fn reconcile_live_tenant(
+    path: Option<String>,
+    request: &mut StreamRequest,
+) -> Result<(), Box<axum::response::Response>> {
+    request.tenant = reconcile_tenant(path.clone(), request.tenant.take())?;
+    if let StreamRequestPayload::Request(req) = &mut request.payload {
+        req.tenant = reconcile_tenant(path.clone(), req.tenant.take())?;
+    }
+    if let StreamRequestPayload::Subscribe(req) = &mut request.payload {
+        req.tenant = reconcile_tenant(path, req.tenant.take())?;
+    }
+    Ok(())
 }
 
 /// The query of `GET /tasks/{id}`.
@@ -1906,6 +1963,33 @@ mod tests {
             "Bearer test-token-abc",
         );
         assert_header_captured(&captured, "send_message", "x-tenant-id", "acme");
+    }
+
+    /// A live call whose body is not JSON fails like any other, and a handler
+    /// that does not serve live messaging refuses both kinds of call.
+    #[tokio::test]
+    async fn test_live_calls_that_cannot_be_served_fail_as_a2a_json() {
+        let (handler, _) = CapturingHandler::new();
+        let message = r#"{"role":"ROLE_USER","messageId":"m","taskId":"t","parts":[]}"#;
+        let uplink = format!(r#"{{"request":{{"message":{message}}}}}"#);
+        let calls = [
+            ("{not json", 400),
+            (r#"{"subscribe":{"id":"t"}}"#, 501),
+            (uplink.as_str(), 501),
+        ];
+        for (body, status) in calls {
+            let req = Request::builder()
+                .header("a2a-version", "1.0")
+                .uri(REST_LIVE_MESSAGE_PATH)
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            let resp = rest_router(handler.clone()).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), status, "{body}");
+            let content_type = resp.headers().get("content-type").unwrap();
+            assert_eq!(content_type, "application/a2a+json", "{body}");
+        }
     }
 
     #[tokio::test]

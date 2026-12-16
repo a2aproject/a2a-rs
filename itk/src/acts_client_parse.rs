@@ -184,20 +184,40 @@ async fn run(operation: &str, endpoint: &str) -> Result<Value, A2AError> {
 
         // A `wire_stream`: the events the client surfaced, read to the end.
         // A stream error is one of them; a failed call is the error alone.
-        "send_streaming_message" | "subscribe_to_task" => {
+        "send_streaming_message" | "subscribe_to_task" | "send_live_message" => {
             use futures::TryStreamExt;
             let client = client_for(endpoint.to_string()).map_err(A2AError::internal)?;
-            let stream = if operation == "subscribe_to_task" {
-                client
-                    .subscribe_to_task(&SubscribeToTaskRequest::new("acts"))
-                    .await?
-            } else {
-                let message = Message::new(Role::User, vec![Part::text("acts")]);
-                client
-                    .send_streaming_message(&SendMessageRequest::new(message))
-                    .await?
+            let message = Message::new(Role::User, vec![Part::text("acts")]);
+            let events: Vec<StreamResponse> = match operation {
+                "subscribe_to_task" => {
+                    let subscribe = SubscribeToTaskRequest::new("acts");
+                    client
+                        .subscribe_to_task(&subscribe)
+                        .await?
+                        .try_collect()
+                        .await?
+                }
+                // The opening request names no task, so the response to it is
+                // the downlink.
+                "send_live_message" => {
+                    let request = SendMessageRequest::new(message);
+                    let first = StreamRequest::new(StreamRequestPayload::Request(request));
+                    let client = client.with_version(A2AVersion::V1_1);
+                    client
+                        .send_live_message(&first)
+                        .await?
+                        .try_collect()
+                        .await?
+                }
+                _ => {
+                    let request = SendMessageRequest::new(message);
+                    client
+                        .send_streaming_message(&request)
+                        .await?
+                        .try_collect()
+                        .await?
+                }
             };
-            let events: Vec<StreamResponse> = stream.try_collect().await?;
             let events: Result<Vec<Value>, _> = events.iter().map(serde_json::to_value).collect();
             rendered(events.map(|events| json!({ "events": events })))
         }
@@ -451,5 +471,32 @@ mod tests {
         .await;
         let update = &parsed["events"][1]["messageUpdate"];
         assert_eq!(update["message"]["messageId"], json!("m1"), "{parsed}");
+    }
+
+    #[tokio::test]
+    async fn a_live_stream_surfaces_a_rejection_and_goes_on() {
+        // CLIENT-PARSE-011.
+        let event = |result: Value| json!({"jsonrpc": "2.0", "id": "req-011", "result": result});
+        let parsed = parse(
+            "send_live_message",
+            json!([
+                event(json!({"task": {
+                    "id": "t1", "contextId": "c1",
+                    "status": {"state": "TASK_STATE_WORKING"}, "generation": "2"}})),
+                event(json!({"error": {
+                    "taskId": "t1", "code": "INVALID_ARGUMENT",
+                    "message": "no", "referenceId": "m1"}})),
+                event(json!({"statusUpdate": {
+                    "taskId": "t1", "contextId": "c1",
+                    "status": {"state": "TASK_STATE_COMPLETED"}, "generation": "3"}})),
+            ]),
+        )
+        .await;
+        let events = parsed["events"].as_array();
+        let events = events.unwrap_or_else(|| panic!("{parsed}"));
+        assert_eq!(events.len(), 3, "{parsed}");
+        assert_eq!(events[1]["error"]["referenceId"], json!("m1"));
+        let completed = &events[2]["statusUpdate"]["status"]["state"];
+        assert_eq!(completed, &json!("TASK_STATE_COMPLETED"), "{parsed}");
     }
 }
