@@ -10,6 +10,8 @@ use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use tokio_stream::wrappers::ReceiverStream;
 
+pub mod migration;
+
 #[path = "quickstart/agent.rs"]
 pub mod quickstart;
 

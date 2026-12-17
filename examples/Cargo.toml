@@ -57,14 +57,6 @@ name = "live-messaging"
 path = "src/live_messaging/main.rs"
 required-features = ["unstable-1-1"]
 
-[features]
-# The A2A 1.1 examples, unstable until 1.1 is declared.
-unstable-1-1 = [
-    "a2a-client/unstable-1-1",
-    "a2a-grpc/unstable-1-1",
-    "a2a-server/unstable-1-1",
-]
-
 [dependencies]
 a2a = { workspace = true }
 a2a-client = { workspace = true, features = ["rustls-tls"] }
@@ -82,10 +74,18 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 chrono = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+# --8<-- [start:features]
+# Serve and speak A2A 1.1, unstable until 1.1 is declared.
+unstable-1-1 = [
+    "a2a-client/unstable-1-1",
+    "a2a-grpc/unstable-1-1",
+    "a2a-server/unstable-1-1",
+]
+# --8<-- [end:features]
 
 [build-dependencies]
 rcgen = { workspace = true }
 time = { version = "0.3", features = ["std"] }
-
-[dev-dependencies]
-serde_json = { workspace = true }
