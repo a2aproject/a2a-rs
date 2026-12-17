@@ -2,7 +2,10 @@
 
 !!! note "A2A 1.1 is behind the `unstable-1-1` feature"
     The server side needs the feature on `a2a-server-lf` and on the transport
-    crate that serves it. The client needs it on `a2a-client-lf`. See
+    crate that serves it. The client needs it on `a2a-client-lf`, and a gRPC or
+    SLIM RPC client on `a2a-grpc` or `a2a-slimrpc` too: without that,
+    `send_live_message` fails at run time with "this transport does not support
+    live messaging". See
     [Generation and timeline](generation-and-timeline.md#turning-it-on).
 
 A task that works is not always ready to take more input. With `SendMessage`, a
@@ -69,6 +72,9 @@ requests are read once it has:
 ```rust title="examples/src/live_messaging/mod.rs"
 --8<-- "examples/src/live_messaging/mod.rs:open"
 ```
+
+`ended` is a one-line helper of the example, the error for a downlink that ends
+before it opens.
 
 `LiveSession::send` writes a later request. The agent decides on each, as it does
 on a message of its own call. `close_uplink` says that the client has nothing more

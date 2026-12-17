@@ -1,8 +1,9 @@
 # Generation and timeline
 
 !!! note "A2A 1.1 is behind the `unstable-1-1` feature"
-    Everything on this page needs the feature, as [below](#turning-it-on) says.
-    It is unstable until 1.1 is declared.
+    Serving and speaking 1.1 needs the feature, as [below](#turning-it-on) says.
+    The fields on this page, and the server's accounting of them, are there
+    without it. It is unstable until 1.1 is declared.
 
 A2A 1.1 gives a task two ways to tell what has happened to it. Its
 **generation** is a counter that grows with every change. Its **timeline** is the

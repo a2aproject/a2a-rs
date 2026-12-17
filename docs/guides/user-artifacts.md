@@ -17,10 +17,17 @@ A server takes client artifacts only when its card declares
 `capabilities.userArtifacts`, and the handler enforces what it is given with
 `with_capabilities`, so give it the card's capabilities. Without that a request
 that carries artifacts is refused with `UnsupportedOperationError` before the
-executor runs. The example sets it on the card and on the handler:
+executor runs. The example builds the capabilities and hands them to `serve`:
 
 ```rust title="examples/src/user_artifacts/main.rs"
 --8<-- "examples/src/user_artifacts/main.rs:main"
+```
+
+`serve`, which all the examples share, puts them on the card, and gives them to
+the handler, which enforces them:
+
+```rust title="examples/src/scaffold.rs"
+--8<-- "examples/src/scaffold.rs:handler"
 ```
 
 ## Writing an artifact

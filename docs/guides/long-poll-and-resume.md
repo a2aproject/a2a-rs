@@ -72,7 +72,8 @@ task's terminal state:
 The same can be done by hand over `subscribe_to_task`, which shows what the
 server does. The example reads the task that a stream opens with, and one change,
 and then drops the stream, as a lost connection would. It needs the generation of
-each event, which `generation_of` reads:
+each event, which `generation_of` reads. `ended_early` is a one-line helper of the
+example, the error for a stream that ends before it is cut:
 
 ```rust title="examples/src/long_poll/mod.rs"
 --8<-- "examples/src/long_poll/mod.rs:cut"
