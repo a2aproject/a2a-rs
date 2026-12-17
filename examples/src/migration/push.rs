@@ -57,8 +57,10 @@ mod tests {
         SendMessageRequest::new(message).with_configuration(configuration)
     }
 
-    /// Sends a message that asks for pushes to a port nobody listens on, to a
-    /// handler whose guard on push URLs is on or off.
+    /// Sends a message that asks for pushes to an endpoint that hangs up, to a
+    /// handler whose guard on push URLs is on or off. A closed port would do,
+    /// but Windows takes seconds to refuse a connection, and a push is tried
+    /// three times.
     async fn send(validate_urls: bool) -> (SendMessageResponse, Vec<Task>) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let sender = HttpPushSender::new(Some(HttpPushSenderConfig {
@@ -69,7 +71,14 @@ mod tests {
         let handler = DefaultRequestHandler::new(EchoExecutor, TableStore::default())
             .with_push_notifications(InMemoryPushConfigStore::new(), sender);
         let ctx = CallContext::default();
-        let request = request_with_push("http://127.0.0.1:9/hook");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let hang_up = tokio::spawn(async move {
+            while let Ok((connection, _)) = listener.accept().await {
+                drop(connection);
+            }
+        });
+        let request = request_with_push(&url);
         let answer = handler.send_message(&ctx, request).await.unwrap();
         let listed = handler
             .list_tasks(&ctx, ListTasksRequest::default())
@@ -80,6 +89,7 @@ mod tests {
                 .drain_push_notifications(Duration::from_secs(10))
                 .await
         );
+        hang_up.abort();
         (answer, listed.tasks)
     }
 
@@ -87,7 +97,7 @@ mod tests {
     #[tokio::test]
     async fn a_push_that_fails_does_not_fail_the_call_or_the_task() {
         // Blocked by the guard on push URLs, which 1.0 reported as the error
-        // of the call; then refused by the endpoint, which 1.0 ignored unless
+        // of the call; then dropped by the endpoint, which 1.0 ignored unless
         // `fail_on_error` was set.
         for validate_urls in [true, false] {
             let (answer, tasks) = send(validate_urls).await;
