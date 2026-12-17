@@ -5,8 +5,8 @@
 default: fmt-check lint build test
 
 # The crates with tests that A2A 1.1 changes, and the features that turn it on
-unstable_1_1_crates := "-p a2a-client-lf -p a2a-grpc -p a2a-slimrpc"
-unstable_1_1 := "a2a-client-lf/unstable-1-1,a2a-grpc/unstable-1-1,a2a-slimrpc/unstable-1-1"
+unstable_1_1_crates := "-p a2a-client-lf -p a2a-grpc -p a2a-slimrpc -p examples"
+unstable_1_1 := "a2a-client-lf/unstable-1-1,a2a-grpc/unstable-1-1,a2a-slimrpc/unstable-1-1,examples/unstable-1-1"
 
 # Install cargo hack for workspace-aware builds
 cargo-hack:

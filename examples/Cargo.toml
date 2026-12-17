@@ -32,6 +32,39 @@ path = "src/helloworld_tls/server.rs"
 name = "helloworld-tls-client"
 path = "src/helloworld_tls/client.rs"
 
+[[bin]]
+name = "conditional-updates"
+path = "src/conditional_updates/main.rs"
+required-features = ["unstable-1-1"]
+
+[[bin]]
+name = "long-poll"
+path = "src/long_poll/main.rs"
+required-features = ["unstable-1-1"]
+
+[[bin]]
+name = "user-artifacts"
+path = "src/user_artifacts/main.rs"
+required-features = ["unstable-1-1"]
+
+[[bin]]
+name = "admit"
+path = "src/admit/main.rs"
+required-features = ["unstable-1-1"]
+
+[[bin]]
+name = "live-messaging"
+path = "src/live_messaging/main.rs"
+required-features = ["unstable-1-1"]
+
+[features]
+# The A2A 1.1 examples, unstable until 1.1 is declared.
+unstable-1-1 = [
+    "a2a-client/unstable-1-1",
+    "a2a-grpc/unstable-1-1",
+    "a2a-server/unstable-1-1",
+]
+
 [dependencies]
 a2a = { workspace = true }
 a2a-client = { workspace = true, features = ["rustls-tls"] }
