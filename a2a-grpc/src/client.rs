@@ -458,9 +458,13 @@ mod tests {
                 .expect("ca.pem should hold a valid cert");
             let mut root_store = rustls::RootCertStore::empty();
             root_store.add(ca_cert).unwrap();
-            let mut config = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
+            let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
             config.alpn_protocols = vec![tonic_tls::ALPN_H2.to_vec()];
             Arc::new(config)
         }

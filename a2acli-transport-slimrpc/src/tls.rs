@@ -38,7 +38,10 @@ pub fn generate_loopback_tls() -> Result<LoopbackTls, PluginError> {
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|e| PluginError::Tls(format!("parse key: {e}")))?;
 
-    let mut server_config = rustls::ServerConfig::builder()
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| PluginError::Tls(format!("TLS protocol versions: {e}")))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| PluginError::Tls(format!("build server TLS config: {e}")))?;
