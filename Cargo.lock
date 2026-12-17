@@ -2750,6 +2750,7 @@ dependencies = [
  "futures",
  "prost",
  "prost-build",
+ "protoc-bin-vendored",
  "serde_json",
  "tokio",
  "tokio-stream",

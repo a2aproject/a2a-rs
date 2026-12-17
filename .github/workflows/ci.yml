@@ -103,6 +103,11 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         run: just test-1-1
 
+      # The agent runs in a Linux container, so one platform is enough.
+      - name: Check the ITK agent
+        if: steps.changes.outputs.code == 'true' && matrix.os == 'ubuntu-latest'
+        run: just check-itk
+
       - name: Check copyright headers
         if: steps.changes.outputs.code == 'true' && matrix.os != 'windows-latest'
         shell: bash

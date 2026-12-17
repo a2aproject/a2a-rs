@@ -97,12 +97,29 @@ fn requested_version(wanted: &str) -> Result<Option<A2AVersion>, String> {
         .ok_or_else(|| format!("this agent does not speak A2A {wanted}"))
 }
 
+/// Why a live exchange did not open with its task: the first event is the
+/// refusal of the opening request, or something else.
+pub(crate) fn not_opened(first: &StreamResponse) -> String {
+    match first {
+        StreamResponse::Error(refused) => format!(
+            "the live exchange was refused: {} {}",
+            refused.code,
+            refused.message.as_deref().unwrap_or_default()
+        ),
+        _ => "the live exchange did not open with the task".to_string(),
+    }
+}
+
 /// The binding a transport name asks for.
-fn binding_for(transport: &str) -> &'static str {
+fn binding_for(transport: &str) -> Result<&'static str, String> {
     match transport.to_uppercase().as_str() {
-        "GRPC" => TRANSPORT_PROTOCOL_GRPC,
-        "HTTP_JSON" | "REST" => TRANSPORT_PROTOCOL_HTTP_JSON,
-        _ => TRANSPORT_PROTOCOL_JSONRPC,
+        // A step that names no transport is the proto3 default: JSON-RPC.
+        "" | "JSONRPC" => Ok(TRANSPORT_PROTOCOL_JSONRPC),
+        "GRPC" => Ok(TRANSPORT_PROTOCOL_GRPC),
+        "HTTP_JSON" | "HTTP+JSON" | "REST" => Ok(TRANSPORT_PROTOCOL_HTTP_JSON),
+        _ => Err(format!(
+            "this agent does not know the transport {transport:?}"
+        )),
     }
 }
 
@@ -115,7 +132,7 @@ pub(crate) fn interfaces_for(
     transport: &str,
     version: Option<A2AVersion>,
 ) -> Result<AgentCard, String> {
-    let binding = binding_for(transport);
+    let binding = binding_for(transport)?;
     let mut narrowed = card.clone();
     narrowed.supported_interfaces.retain(|interface| {
         interface.protocol_binding == binding
@@ -516,7 +533,7 @@ async fn live_message(
             let Some(id) = &task_id else {
                 // The downlink opens with the task, which the requests after the first name.
                 let StreamResponse::Task(task) = &event else {
-                    return Err("the live exchange did not open with the task".to_string());
+                    return Err(not_opened(&event));
                 };
                 for n in 1..=follow_ups {
                     let request = live_request(&format!("follow-up {n}"), &task.id);

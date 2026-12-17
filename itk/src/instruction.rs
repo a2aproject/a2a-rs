@@ -22,6 +22,9 @@ pub fn extract_instruction(message: &Message) -> Result<Instruction, String> {
         return Err("message has no parts".to_string());
     }
 
+    // A part can decode to an instruction with no step (text that happens to
+    // be base64): it stands only if no part carries one.
+    let mut stepless = None;
     for part in &message.parts {
         // Check if this looks like a protobuf part (binary or base64)
         let is_binary_hint = part.media_type.as_deref() == Some("application/x-protobuf")
@@ -34,7 +37,10 @@ pub fn extract_instruction(message: &Message) -> Result<Instruction, String> {
                 if is_binary_hint || !bytes.is_empty() {
                     if let Ok(inst) = Instruction::decode(bytes.as_slice()) {
                         info!("Decoded instruction from raw binary part");
-                        return Ok(inst);
+                        if inst.step.is_some() {
+                            return Ok(inst);
+                        }
+                        stepless.get_or_insert(inst);
                     }
                 }
             }
@@ -45,7 +51,10 @@ pub fn extract_instruction(message: &Message) -> Result<Instruction, String> {
                 if let Ok(raw) = BASE64.decode(text.trim()) {
                     if let Ok(inst) = Instruction::decode(raw.as_slice()) {
                         info!("Decoded instruction from base64-encoded text part");
-                        return Ok(inst);
+                        if inst.step.is_some() {
+                            return Ok(inst);
+                        }
+                        stepless.get_or_insert(inst);
                     }
                 }
                 // Could also be plain text instruction (not proto) - skip for now
@@ -56,7 +65,7 @@ pub fn extract_instruction(message: &Message) -> Result<Instruction, String> {
         }
     }
 
-    Err("no valid ITK instruction found in message parts".to_string())
+    stepless.ok_or_else(|| "no valid ITK instruction found in message parts".to_string())
 }
 
 pub fn wrap_instruction(inst: &Instruction) -> Result<Message, String> {
@@ -247,6 +256,19 @@ mod tests {
 
         assert!(instruction_of(Some(&answer), None).is_err());
         assert!(instruction_of(None, None).is_err());
+    }
+
+    #[test]
+    fn a_part_that_decodes_to_no_step_does_not_hide_a_later_one() {
+        let wanted = reply(|r| r.response = "later".into());
+        let mut message = wrap_instruction(&wanted).unwrap();
+        message.parts.insert(0, Part::text(""));
+        let inst = extract_instruction(&message).unwrap();
+        assert!(matches!(inst.step, Some(Step::ReturnResponse(ref r)) if r.response == "later"));
+
+        // With nothing better, the first one stands.
+        let only = Message::new(Role::User, vec![Part::text("")]);
+        assert!(extract_instruction(&only).unwrap().step.is_none());
     }
 
     #[test]

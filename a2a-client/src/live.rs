@@ -163,12 +163,14 @@ mod tests {
 
     /// A future that sends on a session is `Send`, so an agent can drive an
     /// exchange from a task it spawns.
-    #[test]
-    fn a_session_can_send_from_a_send_future() {
+    #[tokio::test]
+    async fn a_session_can_send_from_a_send_future() {
         fn is_send<T: Send>(_: &T) {}
-        let (session, _requests) = open_session(1);
+        let (session, mut requests) = open_session(1);
         let sending = async move { session.send(request("t")).await };
         is_send(&sending);
+        sending.await.unwrap();
+        assert_eq!(requests.recv().await.unwrap(), request("t"));
     }
 
     /// Half-closing twice is the same as once, and a request after it is

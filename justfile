@@ -34,6 +34,11 @@ test:
 test-1-1:
     cargo test {{unstable_1_1_crates}} --features {{unstable_1_1}}
 
+# The ITK agent is left out of the workspace recipes above: check it here
+check-itk:
+    cargo clippy -p itk-rust-current-agent --all-targets -- -D warnings
+    cargo test -p itk-rust-current-agent
+
 # Run tests with output shown
 test-verbose:
     cargo test --workspace --exclude itk-rust-current-agent -- --nocapture
