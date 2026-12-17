@@ -115,6 +115,11 @@ pub fn behavior_for(ctx: &ExecutorContext) -> Option<String> {
     opening(ctx).and_then(behavior_in)
 }
 
+/// The behaviour a task was opened with, if it was opened by one.
+pub fn behavior_of(task: &Task) -> Option<String> {
+    opened_with(task).and_then(behavior_in)
+}
+
 /// The text that names the behaviour: the incoming message's, or that of the
 /// message that opened the task. A request with only artifacts has none.
 fn opening(ctx: &ExecutorContext) -> Option<&str> {
@@ -136,7 +141,7 @@ fn opened_with(task: &Task) -> Option<&str> {
 /// starts with `reject`), and an update to the artifact `tck-artifact-shared`
 /// wrote. The rest is the default's.
 pub fn admit(input: &InputView<'_>) -> Admission {
-    let behavior = opened_with(input.task()).and_then(behavior_in);
+    let behavior = behavior_of(input.task());
     match behavior.as_deref() {
         Some("tck-hold-working") if input.turn_running() && input.message().is_some() => {
             Admission::Accept(Delivery::Live)
