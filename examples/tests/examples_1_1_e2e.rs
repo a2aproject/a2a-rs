@@ -2,8 +2,8 @@
 // Copyright A2A Contributors (https://github.com/a2aproject)
 // SPDX-License-Identifier: Apache-2.0
 //! The A2A 1.1 examples, each run against a real server over JSON-RPC, REST
-//! and gRPC. What they print is what the guides show, so these are the
-//! examples working, not a copy of them.
+//! and gRPC. Each test asserts on what an example returns, on every binding.
+//! The output blocks in the guides are not compared with what they print.
 #![cfg(feature = "unstable-1-1")]
 
 use std::future::Future;
