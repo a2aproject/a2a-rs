@@ -50,6 +50,24 @@ impl<H: RequestHandler> RequestHandler for Counted<H> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.inner.send_live(ctx, uplink).await
     }
+
+    async fn open_live(
+        &self,
+        ctx: &CallContext,
+        first: StreamRequest,
+    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.open_live(ctx, first).await
+    }
+
+    async fn live_input(
+        &self,
+        ctx: &CallContext,
+        request: Result<StreamRequest, A2AError>,
+    ) -> Result<StreamResponse, A2AError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.live_input(ctx, request).await
+    }
     // --8<-- [end:forward]
 
     // --8<-- [start:method]
@@ -166,6 +184,7 @@ pub fn context_for(
 #[cfg(test)]
 mod tests {
     use a2a::error_code;
+    use a2a::event::StreamRequestPayload;
     use a2a_server::{DefaultRequestHandler, InMemoryTaskStore};
 
     use super::*;
@@ -208,6 +227,24 @@ mod tests {
         let answer = handler.send_message(&ctx, request).await.unwrap();
         assert!(matches!(answer, SendMessageResponse::Task(_)));
         assert_eq!(handler.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_wrapper_hands_the_live_calls_to_the_handler_it_wraps() {
+        // The handler inside refuses a caller below 1.1; a wrapper that left
+        // these methods to their defaults would answer METHOD_NOT_FOUND.
+        let handler = default_handler();
+        let ctx = CallContext::default();
+        let message = Message::new(Role::User, vec![Part::text("hi")]);
+        let first = StreamRequest::new(StreamRequestPayload::Request(SendMessageRequest::new(
+            message,
+        )));
+        let opened = handler.open_live(&ctx, first.clone()).await.err().unwrap();
+        let answered = handler.live_input(&ctx, Ok(first)).await.unwrap_err();
+        for error in [opened, answered] {
+            assert_eq!(error.code, error_code::VERSION_NOT_SUPPORTED);
+        }
+        assert_eq!(handler.calls(), 2);
     }
 
     #[cfg(feature = "unstable-1-1")]

@@ -63,13 +63,13 @@ store cannot overwrite each other. The whole trait, as it is now:
 `INTERNAL_ERROR` whose `ErrorInfo` has the reason `TASK_VERSION_CONFLICT`.
 `TaskVersion` is `Copy`, `Eq` and `Hash`, and `TaskOrder` is `Copy` and `Eq`.
 
-A 1.0 store compiled against the new trait stops at these errors, in the order
-of the file: `E0195` on `create` (the signature takes `&Task`, so its lifetimes
-no longer match), `E0050` on `update` and `list` (a parameter fewer than the
-trait), `E0053` on `get` (the return type), `E0308` where a plain number stands
-for a `TaskVersion`, and `E0639` where a `ListTasksResponse` is built with a
-struct expression. `begin_cancel` compiles as it was, and what it must now do
-is only found by the contract suite.
+A 1.0 store compiled against the new trait stops at these errors, listed here
+by cause and not in the order the compiler prints them: `E0195` on `create` (the
+signature takes `&Task`, so its lifetimes no longer match), `E0050` on `update`
+and `list` (a parameter fewer than the trait), `E0053` on `get` (the return
+type), `E0308` where a plain number stands for a `TaskVersion`, and `E0639`
+where a `ListTasksResponse` is built with a struct expression. `begin_cancel`
+compiles as it was, and what it must now do is only found by the contract suite.
 
 `update` has rules the 1.0 trait did not state. It compares and writes in one
 atomic step:
@@ -275,8 +275,8 @@ It is [non-exhaustive](#non-exhaustive-types): build one with
 `CallContext::new(method, params)`, which is a 1.0 call, then `.with_version(..)`
 and `.with_deadline(..)`, or with `CallContext::default()`, and assign `tenant`
 and `user` directly. `RequestAuthorizer` and `ExtendedAgentCardResolver` still
-take `&ServiceParams`, and so do the hooks of a `CallInterceptor`, which already
-received the context.
+take `&ServiceParams`. The hooks of a `CallInterceptor` already took the
+context, and are unchanged.
 
 A handler of your own that wraps another is ported method by method:
 
@@ -284,16 +284,23 @@ A handler of your own that wraps another is ported method by method:
 --8<-- "examples/src/migration/handler.rs:method"
 ```
 
-Two methods of the trait are new, and have defaults, so a wrapper compiles
+Four methods of the trait are new, and have defaults, so a wrapper compiles
 without them and **silently serves less**:
 
 - `supported_versions` is the list of versions the handler serves, `[1.0]` by
   default. Transports refuse any other version before calling the handler. A
   wrapper that does not forward it makes the handler it wraps look like a 1.0
   server, whatever the inner handler was told to serve.
-- `send_live` opens a `SendLiveMessage` exchange. The default is
-  `METHOD_NOT_FOUND`. A wrapper that does not forward it hides the exchange of
-  the handler inside.
+- `send_live` opens a `SendLiveMessage` exchange on gRPC and SLIM RPC, which
+  carry the whole exchange on one stream. The default is `METHOD_NOT_FOUND`. A
+  wrapper that does not forward it hides the exchange of the handler inside
+  from those two transports.
+- `open_live` and `live_input` serve `SendLiveMessage` on JSON-RPC and REST,
+  where each request of the exchange is a call of its own: `open_live` for the
+  call that opens the downlink, `live_input` for a call that carries input.
+  Their defaults are `METHOD_NOT_FOUND` too, so a wrapper that forwards only
+  `send_live` serves live messaging on gRPC and answers `METHOD_NOT_FOUND` to it
+  on JSON-RPC and REST.
 
 ```rust title="examples/src/migration/handler.rs"
 --8<-- "examples/src/migration/handler.rs:forward"
@@ -328,10 +335,10 @@ Without `unstable-1-1`, `DefaultRequestHandler` serves 1.0 alone. With it,
 ## Non-exhaustive types
 
 Every public struct and enum of the `a2a` crate is `#[non_exhaustive]`, bar
-`JsonRpcId` and `StreamRequestPayload`, so a later release can add a field or a
-variant without breaking you again. So are `A2AVersion`, and in `a2a-server`
-`CallContext`, `ExecutorContext`, `StoredTask`, `TaskOrder`, `Admission`,
-`Delivery` and `Input`. Nothing on the wire changes. What stops compiling:
+`JsonRpcId`, so a later release can add a field or a variant without breaking
+you again. So are `A2AVersion`, and in `a2a-server` `CallContext`,
+`ExecutorContext`, `StoredTask`, `TaskOrder`, `Admission`, `Delivery` and
+`Input`. Nothing on the wire changes. What stops compiling:
 
 | You wrote | The compiler says | Write instead |
 | --- | --- | --- |

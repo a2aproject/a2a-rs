@@ -39,6 +39,7 @@ pub fn describe(event: &StreamResponse) -> &'static str {
         StreamResponse::StatusUpdate(_) => "status",
         StreamResponse::ArtifactUpdate(_) => "artifact",
         StreamResponse::MessageUpdate(_) => "message update",
+        StreamResponse::Error(_) => "error",
         _ => "something newer",
     }
 }
@@ -76,5 +77,7 @@ mod tests {
     fn events_are_described() {
         let event = StreamResponse::Message(Message::new(Role::Agent, vec![]));
         assert_eq!(describe(&event), "message");
+        let rejected = StreamResponse::Error(StreamError::new("INVALID_ARGUMENT"));
+        assert_eq!(describe(&rejected), "error");
     }
 }
