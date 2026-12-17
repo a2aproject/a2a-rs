@@ -15,7 +15,7 @@
 use std::future::pending;
 
 use a2a::{
-    A2AError, StreamError, StreamRequest, StreamRequestPayload, StreamResponse,
+    A2AError, SendMessageRequest, StreamError, StreamRequest, StreamRequestPayload, StreamResponse,
     SubscribeToTaskRequest,
 };
 use async_trait::async_trait;
@@ -258,20 +258,25 @@ async fn post<C: Calls>(
 /// leaves out, or leaves empty, are the task's, and a request for another
 /// task, or one that is not a message, is rejected as it is on a duplex stream.
 fn bind(mut request: StreamRequest, task_id: &str) -> Result<StreamRequest, Box<StreamError>> {
-    let declined = |why: String| {
-        let error = StreamError::new("INVALID_ARGUMENT");
-        Box::new(error.with_task_id(task_id).with_message(why))
+    let declined = |why: String, reference: Option<String>| {
+        let error = StreamError::new("INVALID_ARGUMENT")
+            .with_task_id(task_id)
+            .with_message(why);
+        Box::new(match reference {
+            Some(reference) => error.with_reference_id(reference),
+            None => error,
+        })
     };
     let StreamRequestPayload::Request(req) = &mut request.payload else {
-        return Err(declined(
-            "only a message can follow the first request of a stream".to_owned(),
-        ));
+        let why = "only a message can follow the first request of a stream";
+        return Err(declined(why.to_owned(), None));
     };
+    let reference = reference_id(req);
     let other = |named: &str| format!("the stream is bound to task {task_id}, not {named}");
     if let Some(message) = &mut req.message {
         match message.task_id.as_deref() {
             None | Some("") => message.task_id = Some(task_id.to_owned()),
-            Some(named) if named != task_id => return Err(declined(other(named))),
+            Some(named) if named != task_id => return Err(declined(other(named), reference)),
             Some(_) => {}
         }
     }
@@ -279,10 +284,20 @@ fn bind(mut request: StreamRequest, task_id: &str) -> Result<StreamRequest, Box<
         if update.task_id.is_empty() {
             update.task_id = task_id.to_owned();
         } else if update.task_id != task_id {
-            return Err(declined(other(&update.task_id)));
+            return Err(declined(other(&update.task_id), reference));
         }
     }
     Ok(request)
+}
+
+/// What a `StreamError` names of its request, as the server does: the
+/// message's id, else the first artifact update's artifact.
+fn reference_id(req: &SendMessageRequest) -> Option<String> {
+    let message = req.message.as_ref().map(|message| &message.message_id);
+    let artifact = (req.artifact_updates.iter().flatten())
+        .map(|update| &update.artifact.artifact_id)
+        .next();
+    message.or(artifact).filter(|id| !id.is_empty()).cloned()
 }
 
 #[cfg(test)]
@@ -292,8 +307,7 @@ mod tests {
     use std::time::Duration;
 
     use a2a::{
-        Artifact, Message, Part, Role, SendMessageRequest, Task, TaskArtifactUpdateEvent,
-        TaskState, TaskStatus,
+        Artifact, Message, Part, Role, Task, TaskArtifactUpdateEvent, TaskState, TaskStatus,
     };
     use tokio::sync::Notify;
     use tokio::time::{sleep, timeout};
@@ -310,6 +324,7 @@ mod tests {
         delays: Arc<Mutex<VecDeque<Duration>>>,
         started: Arc<Notify>,
         abandoned: Arc<Notify>,
+        done: Arc<Mutex<Vec<StreamRequest>>>,
     }
 
     /// Notes that an uplink call was dropped before it was answered.
@@ -331,6 +346,7 @@ mod tests {
                 delays: Arc::default(),
                 started: Arc::default(),
                 abandoned: Arc::default(),
+                done: Arc::default(),
             };
             (script, events)
         }
@@ -342,6 +358,11 @@ mod tests {
 
         fn log(&self) -> Vec<(&'static str, StreamRequest)> {
             self.log.lock().unwrap().clone()
+        }
+
+        /// The requests of the uplink calls, in the order the calls ended.
+        fn finished(&self) -> Vec<StreamRequest> {
+            self.done.lock().unwrap().clone()
         }
 
         /// The requests of the uplink calls, in order.
@@ -374,6 +395,7 @@ mod tests {
             let abandon = Abandon(&self.abandoned);
             sleep(delay.unwrap_or_default()).await;
             std::mem::forget(abandon);
+            self.done.lock().unwrap().push(request.clone());
             let answer = self.answers.lock().unwrap().pop_front();
             answer.unwrap_or_else(|| Ok(task("t")))
         }
@@ -491,6 +513,8 @@ mod tests {
         sleep(Duration::from_secs(1)).await;
         let expected: Vec<_> = ids.iter().map(|id| say(id, Some("t"))).collect();
         assert_eq!(script.sent(), expected);
+        // The first call is the slow one: calls that overlapped would end after it.
+        assert_eq!(script.finished(), expected);
     }
 
     /// A caller that sends faster than it reads is slowed: a request is sent
@@ -735,17 +759,18 @@ mod tests {
         let (script, _events) = Script::new(vec![]);
         let mut session = open_with(&script, &subscribe("t")).await.unwrap();
         let others = [
-            request(Some("u")),
-            subscribe("t"),
-            updates(vec![update("u")]),
+            (request(Some("u")), Some("m")),
+            (subscribe("t"), None),
+            (updates(vec![update("u")]), Some("a")),
         ];
-        for other in others {
+        for (other, reference) in others {
             session.send(other).await.unwrap();
             let Some(Ok(StreamResponse::Error(error))) = session.next().await else {
                 panic!("not rejected");
             };
             assert_eq!(error.code, "INVALID_ARGUMENT");
             assert_eq!(error.task_id.as_deref(), Some("t"));
+            assert_eq!(error.reference_id.as_deref(), reference);
         }
         assert_eq!(script.log().len(), 1);
     }
