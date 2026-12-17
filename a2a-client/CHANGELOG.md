@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/a2aproject/a2a-rs/compare/a2a-client-lf-v0.3.0...a2a-client-lf-v0.3.1) - 2026-12-17
+
+### Fixed
+
+- build the 1.85 crates without let-chains and check the MSRV in CI ([#724](https://github.com/a2aproject/a2a-rs/pull/724))
+
 ## [0.3.0](https://github.com/a2aproject/a2a-rs/compare/a2a-client-lf-v0.2.9...a2a-client-lf-v0.3.0) - 2026-11-26
 
 ### Added
