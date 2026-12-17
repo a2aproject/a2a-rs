@@ -41,7 +41,7 @@ pub fn generate_loopback_tls() -> Result<LoopbackTls, PluginError> {
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| PluginError::Tls(format!("TLS protocol versions: {e}")))?
+        .expect("the default provider supports the safe default versions")
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| PluginError::Tls(format!("build server TLS config: {e}")))?;
