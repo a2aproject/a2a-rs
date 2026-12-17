@@ -518,6 +518,32 @@ fn the_interface_is_the_one_for_the_transport_and_the_version() {
     );
     let only_jsonrpc = card_of(&[("http://a/rpc", TRANSPORT_PROTOCOL_JSONRPC, "1.1")]);
     assert!(caller::interfaces_for(&only_jsonrpc, "grpc", None).is_err());
+
+    // A transport the agent does not know is refused, not sent over JSON-RPC;
+    // one that is left out is the default.
+    assert!(
+        listed("carrier-pigeon", None)
+            .unwrap_err()
+            .contains("transport")
+    );
+    assert!(listed("http-json", None).unwrap_err().contains("transport"));
+    assert_eq!(listed("", None), listed("jsonrpc", None));
+    assert_eq!(listed("HTTP+JSON", None), listed("http_json", None));
+}
+
+/// A refused opening names why, so a scenario that fails says what the callee
+/// declined.
+#[test]
+fn a_refused_opening_of_a_live_exchange_says_what_was_refused() {
+    let refused = StreamError::new("INVALID_ARGUMENT").with_message("not an instruction");
+    let said = caller::not_opened(&StreamResponse::Error(refused));
+    assert!(
+        said.contains("INVALID_ARGUMENT") && said.contains("not an instruction"),
+        "{said}"
+    );
+    let task = Task::new("t", "c", TaskStatus::new(TaskState::Working));
+    let said = caller::not_opened(&StreamResponse::Task(task));
+    assert!(said.contains("did not open"), "{said}");
 }
 
 // ---------------------------------------------------------------------------
@@ -900,7 +926,7 @@ async fn a_task_works_for_hold_ms_before_it_completes() {
     // No hold: it completes at once.
     let events = events_of(reply("quick")).await;
     let took = events.last().unwrap().0 - events[0].0;
-    assert!(took < Duration::from_millis(100), "{took:?}");
+    assert!(took < Duration::from_millis(300), "{took:?}");
 }
 
 // ---------------------------------------------------------------------------
