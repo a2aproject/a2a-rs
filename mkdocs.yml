@@ -43,6 +43,7 @@ nav:
           - Task views: guides/views.md
           - User artifacts: guides/user-artifacts.md
           - Live messaging: guides/live-messaging.md
+      - Migrating to 1.1: guides/migrating-to-1.1.md
   - Reference:
       - Crates:
           - reference/crates/index.md
