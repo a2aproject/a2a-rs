@@ -107,10 +107,12 @@ jobs:
             --output-dir dist \
             --github-output "$GITHUB_OUTPUT"
 
+      # The tag is in the name: a2acli and the plugin run this workflow in one
+      # run, and a name by target alone mixes their archives.
       - name: Keep the archive for signing
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-archive-${{ matrix.target }}
+          name: release-archive-${{ inputs.release_tag }}-${{ matrix.target }}
           path: |
             ${{ steps.package.outputs.archive_path }}
             ${{ steps.package.outputs.checksum_path }}
@@ -139,7 +141,7 @@ jobs:
       - name: Download archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: release-archive-*
+          pattern: release-archive-${{ inputs.release_tag }}-*
           merge-multiple: true
           path: dist
 
