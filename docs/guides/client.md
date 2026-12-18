@@ -174,8 +174,8 @@ while let Some(event) = session.next().await {
 ```
 
 A later request that names no task goes to the task the first request bound.
-A first request that the agent declines arrives as one `StreamError`, and the
-session then ends. The tenant of the interface the client selected replaces the
+On gRPC a first request that the agent declines arrives as one `StreamError`,
+and the session then ends. The tenant of the interface the client selected replaces the
 tenant of every request. A client that speaks 1.0 is refused with
 `UnsupportedOperationError`, and a transport that cannot carry it refuses it
 too. A call the server refuses as a whole, such as a `subscribe` to a task that
@@ -185,18 +185,23 @@ the failure is the one `Err` it yields before it ends. It needs the
 `unstable-1-1` feature.
 
 JSON-RPC and REST have no duplex stream, so the session is made of calls: the
-downlink is the response to a call that opens one, and each later request is a
-call of its own, sent in order. A first request that names a task has no
-downlink of its own, so a `subscribe` to that task is opened first and the
-request follows it. An accepted request is answered by the events it causes,
-and a `StreamError`, or a call that failed, arrives on the downlink. A later
-`subscribe`, a request for another task and one that is not a message are
-rejected on the session, as they are on gRPC, with no call. The session reads
-the downlink whether or not the caller does, and sends a request only once the
-downlink has room for the events it causes, so a caller that sends faster than
-it reads is slowed down. Once the downlink has ended, `send` fails, and a
-request still waiting is not sent. Interceptors run once, when the session
-opens: a later request reuses the params of the opening.
+downlink is the response to the call that opens it, and each later request is a
+`SendMessage` of its own with `returnImmediately`, sent in order. Every first
+request opens the downlink, one that names a task included: its first event is
+the task with the request applied. A first request that the server refuses
+opens no session, so `send_live_message` fails with the error a unary call
+would have, where on gRPC the refusal is a `StreamError`. An accepted later
+request is answered by the events it causes. A later request the server
+refuses, whatever the error, arrives on the downlink as a `StreamError`, as on
+gRPC, with the code of the error of the call: a task that has ended or does not
+exist included. A later `subscribe`, a request for
+another task and one that is not a message are rejected on the session, as they
+are on gRPC, with no call. The session reads the downlink whether or not the
+caller does, and sends a request only once the downlink has room for the events
+it causes, so a caller that sends faster than it reads is slowed down. Once the
+downlink has ended, `send` fails, and a request still waiting is not sent.
+Interceptors run once, when the session opens: a later request reuses the
+params of the opening.
 
 ## A refused guard
 

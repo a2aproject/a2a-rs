@@ -30,7 +30,6 @@ use crate::writer::{
 };
 
 mod live;
-pub(crate) use live::{LiveCall, serve_call, unrecognised};
 
 const EXECUTION_BUFFER_CAPACITY: usize = 32;
 
@@ -1744,15 +1743,17 @@ pub trait RequestHandler: Send + Sync + 'static {
         Err(A2AError::method_not_found(a2a::methods::SEND_LIVE_MESSAGE))
     }
 
-    /// `SendLiveMessage` on a binding that carries each request of the
-    /// exchange on an HTTP call of its own (§5.9), for the call that opens a
-    /// downlink: `first` is a `subscribe`, or a `request` that names no task.
-    /// The stream returned is the downlink, which ends at a terminal state or
-    /// after a `Message` that created no task. A `first` the agent declines
-    /// is a downlink of that one `StreamError`.
+    /// `SendLiveMessage` on a binding with no duplex stream (§5.9): every call
+    /// opens a downlink. `first` is a `subscribe`, or a `request`, which
+    /// creates a task or, naming one, continues it as on a duplex stream. The
+    /// stream returned is the downlink, which ends at a terminal state or
+    /// after a `Message` that created no task. Input to the task goes in a
+    /// `SendMessage` of its own, with `returnImmediately`.
     ///
-    /// The call fails for the reasons [`send_live`](Self::send_live) does,
-    /// and for an authorization the caller fails.
+    /// A `first` the agent declines opens no stream: it fails the call like
+    /// any other, and so does a call that fails for the reasons
+    /// [`send_live`](Self::send_live) does, or for an authorization the caller
+    /// fails.
     ///
     /// The default is `MethodNotFound`: a handler opts in by implementing it,
     /// as a handler that wraps another forwards it.
@@ -1762,24 +1763,6 @@ pub trait RequestHandler: Send + Sync + 'static {
         first: StreamRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         let _ = (ctx, first);
-        Err(A2AError::method_not_found(a2a::methods::SEND_LIVE_MESSAGE))
-    }
-
-    /// The call of an HTTP binding that carries input (§5.9): a `request` that
-    /// names the task it applies to. The answer is the task once the request
-    /// is applied, or the `StreamError` that rejects it; the task's events
-    /// reach its downlinks, if there are any. `Err` is a `request` that could
-    /// not be read, which is rejected too, and a whole call that fails like an
-    /// [`open_live`](Self::open_live) call or for a task that does not exist.
-    ///
-    /// The default is `MethodNotFound`: a handler opts in by implementing it,
-    /// as a handler that wraps another forwards it.
-    async fn live_input(
-        &self,
-        ctx: &CallContext,
-        request: Result<StreamRequest, A2AError>,
-    ) -> Result<StreamResponse, A2AError> {
-        let _ = (ctx, request);
         Err(A2AError::method_not_found(a2a::methods::SEND_LIVE_MESSAGE))
     }
 
@@ -2771,8 +2754,20 @@ impl RequestHandler for DefaultRequestHandler {
             compat::apply_view(&mut task, view);
             SendMessageResponse::Task(compat::task(task, ctx.version))
         };
+        let returns_immediately = req
+            .configuration
+            .as_ref()
+            .and_then(|configuration| configuration.return_immediately)
+            .unwrap_or(false)
+            && compat::answers_at_once_for_a_task_that_exists(ctx.version);
         let (task_id, _, mut stream) = self
-            .start_execution(ctx, req.clone(), true, ClosePolicy::Turn, false)
+            .start_execution(
+                ctx,
+                req.clone(),
+                true,
+                ClosePolicy::Turn,
+                returns_immediately,
+            )
             .await?;
         let mut last_event = None;
 
@@ -2827,14 +2822,6 @@ impl RequestHandler for DefaultRequestHandler {
         first: StreamRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         self.live_downlink(ctx, first).await
-    }
-
-    async fn live_input(
-        &self,
-        ctx: &CallContext,
-        request: Result<StreamRequest, A2AError>,
-    ) -> Result<StreamResponse, A2AError> {
-        self.live_answer(ctx, request).await
     }
 
     async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
@@ -7231,6 +7218,89 @@ mod tests {
         assert_eq!(handler.execution_manager.channels.len(), 1);
         drop(subscription);
         assert!(handler.execution_manager.channels.is_empty());
+    }
+
+    /// Asks for input on the first turn, and on the next never yields an event.
+    struct StallsOnInput(InputRequiredExecutor);
+
+    impl crate::AgentExecutor for StallsOnInput {
+        fn execute(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            match ctx.stored_task.as_ref().map(|task| &task.status.state) {
+                Some(TaskState::InputRequired) => Box::pin(stream::pending()),
+                _ => self.0.execute(ctx),
+            }
+        }
+
+        fn cancel(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            self.0.cancel(ctx)
+        }
+    }
+
+    fn make_stalling_handler() -> DefaultRequestHandler {
+        let executor = InputRequiredExecutor {
+            cancel: Cancel::Cancels,
+        };
+        DefaultRequestHandler::new(StallsOnInput(executor), InMemoryTaskStore::new())
+    }
+
+    /// Input to a task that awaits it is answered once the server has applied
+    /// it, not once the agent has produced its first event of the next turn.
+    #[tokio::test(start_paused = true)]
+    async fn test_send_message_return_immediately_on_a_task_awaiting_input_does_not_wait_for_the_agent()
+     {
+        let handler = make_stalling_handler();
+        let task = task_awaiting_input(&handler).await;
+        let mut message = make_message();
+        message.message_id = "follow-up".into();
+        message.task_id = Some(task.id.clone());
+        message.context_id = Some(task.context_id.clone());
+        let request = SendMessageRequest::new(message)
+            .with_configuration(SendMessageConfiguration::default().with_return_immediately(true));
+
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handler.send_message(&context(A2AVersion::V1_1), request),
+        )
+        .await;
+
+        let response = answered.expect("the call waited for the agent").unwrap();
+        assert!(matches!(
+            &response,
+            SendMessageResponse::Task(answer)
+                if answer.history.iter().flatten().any(|m| m.message_id == "follow-up")
+        ));
+        // The turn the call started is still there, and can be canceled.
+        let canceled = handler
+            .cancel_task(&CallContext::default(), CancelTaskRequest::new(task.id))
+            .await
+            .unwrap();
+        assert_eq!(canceled.status.state, TaskState::Canceled);
+    }
+
+    /// A 1.0 caller's answer is what the agent's first event makes of the task.
+    #[tokio::test(start_paused = true)]
+    async fn test_send_message_return_immediately_at_1_0_waits_for_the_agent() {
+        let handler = make_stalling_handler();
+        let task = task_awaiting_input(&handler).await;
+        let mut message = make_message();
+        message.task_id = Some(task.id.clone());
+        message.context_id = Some(task.context_id.clone());
+        let request = SendMessageRequest::new(message)
+            .with_configuration(SendMessageConfiguration::default().with_return_immediately(true));
+
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handler.send_message(&CallContext::default(), request),
+        )
+        .await;
+
+        assert!(answered.is_err());
     }
 
     #[tokio::test]

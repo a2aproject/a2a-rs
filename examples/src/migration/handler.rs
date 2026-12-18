@@ -60,14 +60,6 @@ impl<H: RequestHandler> RequestHandler for Counted<H> {
         self.inner.open_live(ctx, first).await
     }
 
-    async fn live_input(
-        &self,
-        ctx: &CallContext,
-        request: Result<StreamRequest, A2AError>,
-    ) -> Result<StreamResponse, A2AError> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.live_input(ctx, request).await
-    }
     // --8<-- [end:forward]
 
     // --8<-- [start:method]
@@ -239,12 +231,9 @@ mod tests {
         let first = StreamRequest::new(StreamRequestPayload::Request(SendMessageRequest::new(
             message,
         )));
-        let opened = handler.open_live(&ctx, first.clone()).await.err().unwrap();
-        let answered = handler.live_input(&ctx, Ok(first)).await.unwrap_err();
-        for error in [opened, answered] {
-            assert_eq!(error.code, error_code::VERSION_NOT_SUPPORTED);
-        }
-        assert_eq!(handler.calls(), 2);
+        let opened = handler.open_live(&ctx, first).await.err().unwrap();
+        assert_eq!(opened.code, error_code::VERSION_NOT_SUPPORTED);
+        assert_eq!(handler.calls(), 1);
     }
 
     #[cfg(feature = "unstable-1-1")]

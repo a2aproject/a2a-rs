@@ -284,7 +284,7 @@ A handler of your own that wraps another is ported method by method:
 --8<-- "examples/src/migration/handler.rs:method"
 ```
 
-Four methods of the trait are new, and have defaults, so a wrapper compiles
+Three methods of the trait are new, and have defaults, so a wrapper compiles
 without them and **silently serves less**:
 
 - `supported_versions` is the list of versions the handler serves, `[1.0]` by
@@ -295,12 +295,11 @@ without them and **silently serves less**:
   carry the whole exchange on one stream. The default is `METHOD_NOT_FOUND`. A
   wrapper that does not forward it hides the exchange of the handler inside
   from those two transports.
-- `open_live` and `live_input` serve `SendLiveMessage` on JSON-RPC and REST,
-  where each request of the exchange is a call of its own: `open_live` for the
-  call that opens the downlink, `live_input` for a call that carries input.
-  Their defaults are `METHOD_NOT_FOUND` too, so a wrapper that forwards only
-  `send_live` serves live messaging on gRPC and answers `METHOD_NOT_FOUND` to it
-  on JSON-RPC and REST.
+- `open_live` serves `SendLiveMessage` on JSON-RPC and REST, where every call
+  opens a downlink and input to the task is a `SendMessage` of its own, which
+  `send_message` already serves. Its default is `METHOD_NOT_FOUND` too, so a
+  wrapper that forwards only `send_live` serves live messaging on gRPC and
+  answers `METHOD_NOT_FOUND` to it on JSON-RPC and REST.
 
 ```rust title="examples/src/migration/handler.rs"
 --8<-- "examples/src/migration/handler.rs:forward"

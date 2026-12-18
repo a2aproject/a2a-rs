@@ -5,8 +5,6 @@ use a2a::*;
 use a2a_pb::protojson_conv::{self, ProtoJsonPayload};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-#[cfg(feature = "unstable-1-1")]
-use futures::stream::{self, StreamExt};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, PercentEncode, utf8_percent_encode};
 use reqwest::Client;
 use serde::Deserialize;
@@ -222,14 +220,12 @@ impl RestTransport {
         })
     }
 
-    /// A POST that asks for an event stream, as far as its status says it
-    /// succeeded.
-    async fn post_events<Req>(
+    async fn post_streaming<Req>(
         &self,
         path: &str,
         params: &ServiceParams,
         body: &Req,
-    ) -> Result<reqwest::Response, A2AError>
+    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError>
     where
         Req: ProtoJsonPayload,
     {
@@ -247,51 +243,9 @@ impl RestTransport {
         if !resp.status().is_success() {
             return Err(Self::into_rest_error(resp).await);
         }
-        Ok(resp)
-    }
 
-    async fn post_streaming<Req>(
-        &self,
-        path: &str,
-        params: &ServiceParams,
-        body: &Req,
-    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError>
-    where
-        Req: ProtoJsonPayload,
-    {
-        let resp = self.post_events(path, params, body).await?;
         let stream = resp.bytes_stream();
         Ok(crate::jsonrpc::parse_sse_stream_rest(stream))
-    }
-
-    /// [`post_streaming`](Self::post_streaming) for a call a server may answer
-    /// with a single `StreamResponse` in the place of a stream, such as the
-    /// `StreamError` that rejects it: that is the one event of the stream. A
-    /// success with no content type is still a stream, which reading would
-    /// hang on if it has not sent anything yet.
-    #[cfg(feature = "unstable-1-1")]
-    async fn post_downlink<Req>(
-        &self,
-        path: &str,
-        params: &ServiceParams,
-        body: &Req,
-    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError>
-    where
-        Req: ProtoJsonPayload,
-    {
-        let resp = self.post_events(path, params, body).await?;
-        let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE);
-        let is_stream = content_type.is_none_or(|v| v.as_bytes().starts_with(b"text/event-stream"));
-        if is_stream {
-            return Ok(crate::jsonrpc::parse_sse_stream_rest(resp.bytes_stream()));
-        }
-        let parse = |e: &dyn std::fmt::Display| {
-            A2AError::internal(format!("failed to parse response: {e}"))
-        };
-        let body = wire::response_text(resp).await.map_err(|e| parse(&e))?;
-        let value = serde_json::from_str::<Value>(&body).map_err(|e| parse(&e))?;
-        let answer = crate::jsonrpc::decode_stream_value(value, "failed to parse response");
-        Ok(stream::iter(answer).boxed())
     }
 
     async fn get_streaming(
@@ -385,16 +339,15 @@ impl Calls for RestTransport {
         first: &StreamRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         let path = tenant_path(first.tenant.as_deref(), REST_LIVE_MESSAGE_PATH);
-        self.post_downlink(&path, params, first).await
+        self.post_streaming(&path, params, first).await
     }
 
-    async fn uplink(
+    async fn input(
         &self,
         params: &ServiceParams,
-        request: &StreamRequest,
-    ) -> Result<StreamResponse, A2AError> {
-        let path = tenant_path(request.tenant.as_deref(), REST_LIVE_MESSAGE_PATH);
-        self.post_json(&path, params, request).await
+        request: &SendMessageRequest,
+    ) -> Result<SendMessageResponse, A2AError> {
+        Transport::send_message(self, params, request).await
     }
 }
 
@@ -1138,63 +1091,6 @@ mod tests {
 
         let item = stream.next().await.unwrap().unwrap();
         assert!(matches!(item, StreamResponse::StatusUpdate(_)));
-    }
-
-    /// A server that answers a request with `body` of `content_type`.
-    #[cfg(feature = "unstable-1-1")]
-    async fn spawn_body_server(content_type: &'static str, body: &'static str) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            read_http_request(&mut socket).await;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len(),
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-        });
-        format!("http://{addr}")
-    }
-
-    /// What a server answers a call that opens a downlink with, in the place
-    /// of a stream, is the `StreamResponse` it is: the `StreamError` that
-    /// rejects the request reaches the caller as itself.
-    #[cfg(feature = "unstable-1-1")]
-    #[tokio::test]
-    async fn a_live_call_answered_with_a_json_body_is_a_downlink_of_one_event() {
-        let rejection = r#"{"error": {"code": "INVALID_ARGUMENT", "message": "no task"}}"#;
-        let first = SendMessageRequest::from_artifact_updates(vec![]);
-        let first = StreamRequest::new(StreamRequestPayload::Request(first));
-        let downlink = |base_url: String| {
-            let transport =
-                RestTransport::new(crate::default_reqwest_client(None).unwrap(), base_url);
-            let first = first.clone();
-            async move { transport.downlink(&ServiceParams::new(), &first).await }
-        };
-
-        let mut events = downlink(spawn_body_server("application/json", rejection).await)
-            .await
-            .unwrap();
-        let rejected = events.next().await.unwrap().unwrap();
-        let expected = StreamError::new("INVALID_ARGUMENT").with_message("no task");
-        assert_eq!(rejected, StreamResponse::Error(expected));
-        assert!(events.next().await.is_none());
-
-        let broken = downlink(spawn_body_server("application/json", "{").await).await;
-        let error = broken.err().unwrap();
-        assert_eq!(error.code, error_code::INTERNAL_ERROR);
-        assert!(error.message.starts_with("failed to parse response"));
-
-        // With no content type, or a stream, the body is events.
-        let event = format!("data: {rejection}\n\n").leak();
-        let mut events = downlink(spawn_body_server("text/event-stream", event).await)
-            .await
-            .unwrap();
-        assert!(matches!(
-            events.next().await,
-            Some(Ok(StreamResponse::Error(_)))
-        ));
     }
 
     #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]

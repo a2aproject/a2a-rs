@@ -158,9 +158,9 @@ impl From<i64> for JsonRpcId {
 pub mod methods {
     pub const SEND_MESSAGE: &str = "SendMessage";
     pub const SEND_STREAMING_MESSAGE: &str = "SendStreamingMessage";
-    /// A 1.1 method (live messaging, §3.1.12). Not in [`is_valid`] or
-    /// [`is_streaming`]: a call's payload decides whether it is answered with
-    /// a stream (§5.9).
+    /// A 1.1 method (live messaging, §3.1.12). Every call opens a downlink,
+    /// which is answered with a stream (§5.9): it is in [`is_streaming`], and
+    /// not in [`is_valid`], which lists the methods of 1.0.
     pub const SEND_LIVE_MESSAGE: &str = "SendLiveMessage";
     pub const GET_TASK: &str = "GetTask";
     pub const LIST_TASKS: &str = "ListTasks";
@@ -173,7 +173,10 @@ pub mod methods {
     pub const GET_EXTENDED_AGENT_CARD: &str = "GetExtendedAgentCard";
 
     pub fn is_streaming(method: &str) -> bool {
-        matches!(method, SEND_STREAMING_MESSAGE | SUBSCRIBE_TO_TASK)
+        matches!(
+            method,
+            SEND_STREAMING_MESSAGE | SUBSCRIBE_TO_TASK | SEND_LIVE_MESSAGE
+        )
     }
 
     pub fn is_valid(method: &str) -> bool {
@@ -316,6 +319,7 @@ mod tests {
     fn test_methods_is_streaming() {
         assert!(methods::is_streaming(methods::SEND_STREAMING_MESSAGE));
         assert!(methods::is_streaming(methods::SUBSCRIBE_TO_TASK));
+        assert!(methods::is_streaming(methods::SEND_LIVE_MESSAGE));
         assert!(!methods::is_streaming("message.stream"));
         assert!(!methods::is_streaming("tasks.resubscribe"));
         assert!(!methods::is_streaming(methods::SEND_MESSAGE));

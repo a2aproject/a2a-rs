@@ -119,7 +119,8 @@ generation, as the [client guide](client.md#a-refused-guard) says.
 A streaming send is refused the same way, as the error of the call, before the
 stream opens. A message
 that opens a [live exchange](live-messaging.md) is refused as a `StreamError` on
-the downlink, and the call ends with status OK.
+the downlink on gRPC, and the call ends with status OK. On JSON-RPC and REST it
+is the error of the call, and no downlink opens.
 
 The same guard is on the command line:
 [`a2acli send --if-generation-match`](../reference/a2acli.md#a2a-11).
