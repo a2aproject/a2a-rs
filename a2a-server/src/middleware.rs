@@ -4,7 +4,7 @@
 use a2a::A2AError;
 use async_trait::async_trait;
 use axum::extract::Query;
-use axum::http::{HeaderMap, Uri};
+use axum::http::{HeaderMap, Uri, header};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -39,6 +39,28 @@ pub fn check_a2a_version(params: &ServiceParams) -> Result<(), A2AError> {
         Some(SUPPORTED_MAJOR_VERSION) => Ok(()),
         _ => Err(A2AError::version_not_supported(requested)),
     }
+}
+
+/// Check whether `Content-Type` names a JSON media type (`application/json`
+/// or an `application/*+json` subtype such as `application/a2a+json`),
+/// case-insensitively and ignoring parameters such as `; charset=utf-8`.
+pub(crate) fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let media_type = value.split(';').next().unwrap_or("").trim();
+    let Some((ty, subtype)) = media_type.split_once('/') else {
+        return false;
+    };
+    if !ty.eq_ignore_ascii_case("application") {
+        return false;
+    }
+    subtype.eq_ignore_ascii_case("json")
+        || (subtype.len() > "+json".len()
+            && subtype[subtype.len() - "+json".len()..].eq_ignore_ascii_case("+json"))
 }
 
 /// Build [`ServiceParams`] from an axum [`HeaderMap`].
@@ -327,5 +349,38 @@ mod tests {
         let err: Result<Value, A2AError> = Err(A2AError::internal("boom"));
         let result = interceptor.after(&ctx, &err).await;
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_is_json_content_type_table() {
+        for (value, expected) in [
+            ("application/json", true),
+            ("application/json; charset=utf-8", true),
+            ("  application/json  ; charset=utf-8", true),
+            ("application/a2a+json", true),
+            ("application/vnd.api+json", true),
+            ("APPLICATION/VND.API+JSON; charset=utf-8", true),
+            ("application/jsonx", false),
+            ("application/json5", false),
+            ("application/+json", false),
+            ("text/plain", false),
+            ("application/x-www-form-urlencoded", false),
+            ("", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, value.parse().unwrap());
+            assert_eq!(is_json_content_type(&headers), expected, "value={value:?}");
+        }
+
+        // Missing header
+        assert!(!is_json_content_type(&HeaderMap::new()));
+
+        // Non-visible ASCII bytes (to_str() fails)
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_bytes(b"application/json\xff").unwrap(),
+        );
+        assert!(!is_json_content_type(&headers));
     }
 }

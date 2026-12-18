@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use crate::handler::RequestHandler;
 use crate::middleware::{
     ServiceParams, add_query_version, check_a2a_version, extract_service_params,
+    is_json_content_type,
 };
 use crate::sse;
 
@@ -405,11 +406,18 @@ async fn handle_list_tasks<H: RequestHandler>(
 
 async fn handle_cancel_task_inner<H: RequestHandler>(
     state: RestState<H>,
+    headers: &HeaderMap,
     params: ServiceParams,
     id: String,
     tenant: Option<String>,
     body: Bytes,
 ) -> axum::response::Response {
+    // Reject non-JSON media types before parsing. A cancel with no
+    // Content-Type is a CORS simple request, so it is refused too.
+    if !is_json_content_type(headers) {
+        return rest_error_response(A2AError::content_type_not_supported());
+    }
+
     // The binding maps the whole request to the body (`body: "*"`), so its
     // `metadata` arrives there; the path names the task. An empty body is
     // a cancel without metadata.
@@ -450,7 +458,15 @@ async fn handle_post_task_action<H: RequestHandler>(
     let params = extract_service_params(&headers);
     // Distinguish a literal action separator from a colon encoded in the ID.
     if let Some(task_id) = task_id_for_action(&original_uri, &id, "cancel") {
-        return handle_cancel_task_inner(state, params, task_id.to_string(), tenant, body).await;
+        return handle_cancel_task_inner(
+            state,
+            &headers,
+            params,
+            task_id.to_string(),
+            tenant,
+            body,
+        )
+        .await;
     }
     if let Some(task_id) = task_id_for_action(&original_uri, &id, "subscribe") {
         return handle_subscribe_to_task_inner(state, params, task_id.to_string(), tenant).await;
@@ -466,7 +482,7 @@ async fn handle_cancel_task_legacy<H: RequestHandler>(
     body: Bytes,
 ) -> impl IntoResponse {
     let params = extract_service_params(&headers);
-    handle_cancel_task_inner(state, params, id, None, body).await
+    handle_cancel_task_inner(state, &headers, params, id, None, body).await
 }
 
 async fn handle_subscribe_to_task_inner<H: RequestHandler>(
@@ -671,11 +687,16 @@ fn parse_create_push_config_request(
         })
 }
 
-/// A body over `DefaultBodyLimit` keeps axum's 413; any other body the `Json`
-/// extractor rejects is an invalid request body like an undecodable one.
+/// A body over `DefaultBodyLimit` keeps axum's 413; a missing or non-JSON
+/// `Content-Type` maps to `CONTENT_TYPE_NOT_SUPPORTED` to match cancel and
+/// JSON-RPC; any other body the `Json` extractor rejects is an invalid request
+/// body like an undecodable one.
 fn json_rejection_response(rejection: JsonRejection) -> axum::response::Response {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         return rejection.into_response();
+    }
+    if matches!(rejection, JsonRejection::MissingJsonContentType(_)) {
+        return rest_error_response(A2AError::content_type_not_supported());
     }
     rest_payload_error_response(rejection.body_text())
 }
@@ -1752,6 +1773,7 @@ mod tests {
             .header("a2a-version", "1.0")
             .uri("/tasks/some-id:cancel")
             .method("POST")
+            .header("content-type", "application/json")
             .header("authorization", "Bearer cancel-token")
             .body(Body::empty())
             .unwrap();
@@ -1773,6 +1795,7 @@ mod tests {
             .header("a2a-version", "1.0")
             .uri("/tasks/some-id/cancel")
             .method("POST")
+            .header("content-type", "application/json")
             .header("authorization", "Bearer cancel-legacy-token")
             .body(Body::empty())
             .unwrap();
@@ -2784,6 +2807,79 @@ mod encoded_task_action_regression {
                 .unwrap();
             let _ = app.oneshot(req).await.unwrap();
             assert_eq!(handler.take_id(method).as_deref(), Some(id), "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancel_task_rejects_non_json_content_type() {
+        for (uri, ct, body) in [
+            ("/tasks/t1:cancel", Some("text/plain"), r#"{"metadata":{}}"#),
+            (
+                "/tasks/t1:cancel",
+                Some("application/x-www-form-urlencoded"),
+                r#"{"metadata":{}}"#,
+            ),
+            ("/tasks/t1:cancel", None, r#"{"metadata":{}}"#),
+            ("/tasks/t1:cancel", Some("text/plain"), ""),
+            ("/tasks/t1/cancel", Some("text/plain"), r#"{"metadata":{}}"#),
+            ("/tasks/t1/cancel", None, r#"{"metadata":{}}"#),
+            ("/tasks/t1:cancel", None, ""),
+            ("/tasks/t1/cancel", None, ""),
+        ] {
+            let (handler, _) = CapturingHandler::new();
+            let mut builder = Request::builder()
+                .uri(uri)
+                .method("POST")
+                .header("a2a-version", "1.0");
+            if let Some(ct) = ct {
+                builder = builder.header("content-type", ct);
+            }
+            let req = builder.body(Body::from(body)).unwrap();
+            let resp = rest_router(handler.clone()).oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "uri={uri} ct={ct:?} body={body:?}"
+            );
+            assert!(
+                handler.take_id("cancel_task").is_none(),
+                "handler should not run for uri={uri} ct={ct:?}"
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["error"]["status"], "INVALID_ARGUMENT");
+            assert_eq!(
+                json["error"]["details"][0]["reason"],
+                "CONTENT_TYPE_NOT_SUPPORTED"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancel_task_accepts_json_content_type_variants() {
+        for (ct, body) in [
+            (
+                Some("application/json; charset=utf-8"),
+                r#"{"metadata":{}}"#,
+            ),
+            (Some("application/a2a+json"), r#"{"metadata":{}}"#),
+            (Some("application/json"), ""),
+        ] {
+            let (handler, _) = CapturingHandler::new();
+            let mut builder = Request::builder()
+                .uri("/tasks/t1:cancel")
+                .method("POST")
+                .header("a2a-version", "1.0");
+            if let Some(ct) = ct {
+                builder = builder.header("content-type", ct);
+            }
+            let req = builder.body(Body::from(body)).unwrap();
+            let _ = rest_router(handler.clone()).oneshot(req).await.unwrap();
+            assert_eq!(
+                handler.take_id("cancel_task").as_deref(),
+                Some("t1"),
+                "ct={ct:?} body={body:?}"
+            );
         }
     }
 }
