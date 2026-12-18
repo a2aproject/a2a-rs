@@ -1151,9 +1151,56 @@ impl DefaultRequestHandler {
         self
     }
 
+    /// Configure the capabilities the handler enforces (§13.3).
+    ///
+    /// Prefer [`Self::with_agent_card`] when you already have the [`AgentCard`]
+    /// served by [`crate::agent_card::agent_card_router`], so the handler starts
+    /// out matching the advertised card. Passing `card.capabilities.clone()` here
+    /// instead leaves a capability the card omits permissive (`None`), not refused.
     pub fn with_capabilities(mut self, capabilities: AgentCapabilities) -> Self {
         self.capabilities = capabilities;
         self
+    }
+
+    /// Derive the handler's enforced capabilities and `defaultInputModes` from
+    /// the served [`AgentCard`], so the handler starts out matching it.
+    ///
+    /// This is a snapshot: a card that changes later (see [`crate::AgentCardProducer`])
+    /// needs the call repeated. It replaces any earlier [`Self::with_capabilities`]
+    /// and [`Self::with_default_input_modes`], and the capabilities that
+    /// [`Self::with_push_config_store`] or [`Self::with_extended_agent_card`] imply:
+    /// a capability the card omits is refused even if the store or card is installed.
+    ///
+    /// Boolean capabilities omitted (`None`) on the card are treated as
+    /// `Some(false)` (unsupported) per §13.3, whereas an embedder that calls
+    /// neither this method nor [`Self::with_capabilities`] keeps the permissive
+    /// `None` default.
+    ///
+    /// When `card.default_input_modes` is non-empty, any `input_modes` declared
+    /// on individual `card.skills` are also included so skill-level overrides
+    /// advertised on the card are accepted; an empty `default_input_modes` keeps
+    /// input modes unrestricted.
+    pub fn with_agent_card(self, card: &AgentCard) -> Self {
+        let capabilities = AgentCapabilities {
+            streaming: Some(card.capabilities.streaming.unwrap_or(false)),
+            push_notifications: Some(card.capabilities.push_notifications.unwrap_or(false)),
+            extended_agent_card: Some(card.capabilities.extended_agent_card.unwrap_or(false)),
+            ..card.capabilities.clone()
+        };
+        let mut input_modes = card.default_input_modes.clone();
+        if !input_modes.is_empty() {
+            for skill in &card.skills {
+                if let Some(modes) = &skill.input_modes {
+                    for mode in modes {
+                        if !input_modes.contains(mode) {
+                            input_modes.push(mode.clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.with_capabilities(capabilities)
+            .with_default_input_modes(input_modes)
     }
 
     /// Declares the media types incoming message parts may use (§5.1's
@@ -8380,6 +8427,183 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(card.name, "full");
+    }
+
+    #[tokio::test]
+    async fn test_with_agent_card_enforces_undeclared_capabilities_and_input_modes() {
+        let mut card = extended_card("derived");
+        card.capabilities = AgentCapabilities {
+            streaming: Some(true),
+            push_notifications: None,
+            extended_agent_card: None,
+            extensions: None,
+        };
+        card.default_input_modes = vec!["text/plain".to_string()];
+
+        // A push store and an extended card are installed, so only the card's
+        // omitted capabilities can produce the refusals below.
+        let handler = make_handler_with_push_configs()
+            .with_extended_agent_card(extended_card("full"))
+            .with_agent_card(&card);
+
+        // Undeclared extendedAgentCard (None on the card) refuses with
+        // UNSUPPORTED_OPERATION rather than EXTENDED_CARD_NOT_CONFIGURED.
+        let err = handler
+            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, error_code::UNSUPPORTED_OPERATION);
+
+        // Undeclared pushNotifications refuses with PUSH_NOTIFICATION_NOT_SUPPORTED.
+        let err = handler
+            .list_push_configs(
+                &ServiceParams::new(),
+                ListTaskPushNotificationConfigsRequest {
+                    task_id: "t1".to_string(),
+                    page_size: None,
+                    page_token: None,
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, error_code::PUSH_NOTIFICATION_NOT_SUPPORTED);
+
+        // defaultInputModes from the card is enforced on incoming message parts.
+        let mut part = Part::text("hello");
+        part.media_type = Some("image/png".to_string());
+        let err = handler
+            .send_message(
+                &ServiceParams::new(),
+                SendMessageRequest {
+                    tenant: None,
+                    message: Message::new(Role::User, vec![part]),
+                    configuration: None,
+                    metadata: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, error_code::CONTENT_TYPE_NOT_SUPPORTED);
+
+        // Declared streaming: Some(true) remains allowed.
+        let stream = handler
+            .send_streaming_message(
+                &ServiceParams::new(),
+                SendMessageRequest {
+                    tenant: None,
+                    message: Message::new(Role::User, vec![Part::text("ok")]),
+                    configuration: None,
+                    metadata: None,
+                },
+            )
+            .await;
+        assert!(stream.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_with_agent_card_enforces_required_extensions() {
+        let mut card = extended_card("ext-agent");
+        card.capabilities.extensions = Some(vec![AgentExtension {
+            uri: "https://example.com/required-ext".to_string(),
+            description: None,
+            required: Some(true),
+            params: None,
+        }]);
+
+        // A push store and an extended card are installed, so only the card's
+        // omitted capabilities can produce the refusals below.
+        let handler = make_handler_with_push_configs()
+            .with_extended_agent_card(extended_card("full"))
+            .with_agent_card(&card);
+        let err = handler
+            .send_message(
+                &ServiceParams::new(),
+                SendMessageRequest {
+                    tenant: None,
+                    message: Message::new(Role::User, vec![Part::text("hi")]),
+                    configuration: None,
+                    metadata: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, error_code::EXTENSION_SUPPORT_REQUIRED);
+    }
+
+    #[tokio::test]
+    async fn test_with_agent_card_allows_subsequent_capability_override() {
+        let mut card = extended_card("override-agent");
+        card.capabilities.extended_agent_card = None;
+
+        let handler = make_handler()
+            .with_agent_card(&card)
+            .with_capabilities(AgentCapabilities {
+                streaming: None,
+                push_notifications: None,
+                extensions: None,
+                extended_agent_card: Some(true),
+            });
+
+        let err = handler
+            .get_extended_agent_card(&ServiceParams::new(), extended_request())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, error_code::EXTENDED_CARD_NOT_CONFIGURED);
+    }
+
+    #[tokio::test]
+    async fn test_with_agent_card_refuses_undeclared_streaming() {
+        let mut card = extended_card("no-stream");
+        card.capabilities.streaming = None;
+
+        let handler = make_handler().with_agent_card(&card);
+        let err = handler
+            .send_streaming_message(
+                &ServiceParams::new(),
+                SendMessageRequest {
+                    tenant: None,
+                    message: Message::new(Role::User, vec![Part::text("hi")]),
+                    configuration: None,
+                    metadata: None,
+                },
+            )
+            .await
+            .err()
+            .expect("streaming is not declared");
+        assert_eq!(err.code, error_code::UNSUPPORTED_OPERATION);
+    }
+
+    #[tokio::test]
+    async fn test_with_agent_card_accepts_skill_input_mode_overrides() {
+        let mut card = extended_card("skill-modes");
+        card.default_input_modes = vec!["text/plain".to_string()];
+        card.skills.push(AgentSkill {
+            id: "vision".to_string(),
+            name: "Vision".to_string(),
+            description: "Handles PNG images".to_string(),
+            tags: vec![],
+            examples: None,
+            input_modes: Some(vec!["image/png".to_string()]),
+            output_modes: None,
+            security_requirements: None,
+        });
+
+        let handler = make_handler().with_agent_card(&card);
+        let mut part = Part::text("img");
+        part.media_type = Some("image/png".to_string());
+        let res = handler
+            .send_message(
+                &ServiceParams::new(),
+                SendMessageRequest {
+                    tenant: None,
+                    message: Message::new(Role::User, vec![part]),
+                    configuration: None,
+                    metadata: None,
+                },
+            )
+            .await;
+        assert!(res.is_ok());
     }
 }
 
