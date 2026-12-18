@@ -11,6 +11,10 @@ name: Upload Release Binaries
 # Each target builds on its own native runner. One Linux job then signs,
 # attests and uploads them all, so signing does not depend on what a build
 # runner can install.
+#
+# `targets` limits a run to some of the targets, to add an archive a release
+# lacks without rebuilding the ones it has: an archive is signed and uploaded
+# in place of the one of the same name, and a package manifest may pin its hash.
 on:
   workflow_call:
     inputs:
@@ -18,11 +22,21 @@ on:
         description: "Release tag to upload binaries for"
         required: true
         type: string
+      targets:
+        description: "Target triples to build, separated by spaces or commas; empty builds them all"
+        required: false
+        default: ""
+        type: string
   workflow_dispatch:
     inputs:
       release_tag:
         description: "Release tag to upload binaries for (e.g. a2a-cli-v0.1.6 or a2acli-transport-slimrpc-v0.1.2)"
         required: true
+        type: string
+      targets:
+        description: "Target triples to build, separated by spaces or commas (e.g. aarch64-unknown-linux-gnu); empty builds them all"
+        required: false
+        default: ""
         type: string
 
 # Least privilege by default; jobs that need more raise it themselves.
@@ -30,30 +44,36 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      # This workflow's own commit, not the tag: an older tag may predate the script.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Select the targets
+        id: select
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: python3 scripts/select_release_targets.py --targets "$TARGETS" --github-output "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.name }})
+    needs: plan
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: Linux x86_64
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - name: Linux arm64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - name: macOS arm64
-            runner: macos-26
-            target: aarch64-apple-darwin
-          - name: Windows x86_64
-            runner: windows-2025
-            target: x86_64-pc-windows-msvc
-          - name: Windows arm64
-            runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       # The tag, not the branch head: this can run after main has moved on,
       # and must not ship newer code under an older version's name.
