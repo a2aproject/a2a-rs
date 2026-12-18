@@ -62,6 +62,7 @@ fn empty_part_message() -> proto::Message {
 
 fn empty_part_task() -> proto::Task {
     proto::Task {
+        status: Some(proto::TaskStatus::default()),
         id: "task-1".to_string(),
         history: vec![empty_part_message()],
         ..Default::default()
@@ -967,7 +968,13 @@ async fn slimrpc_transport_reports_a_part_without_content_in_a_response_as_inter
         "ListTasks",
         |_request: Vec<u8>, _context| async move {
             Ok(proto::ListTasksResponse {
-                tasks: vec![proto::Task::default(), empty_part_task()],
+                tasks: vec![
+                    proto::Task {
+                        status: Some(proto::TaskStatus::default()),
+                        ..Default::default()
+                    },
+                    empty_part_task(),
+                ],
                 ..Default::default()
             }
             .encode_to_vec())
