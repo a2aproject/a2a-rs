@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
-use crate::handler::{LiveCall, RequestHandler, serve_call, unrecognised};
+use crate::handler::RequestHandler;
 use crate::middleware::{
     CallContext, add_query_version, extract_service_params, negotiate_version,
 };
@@ -319,8 +319,9 @@ async fn handle_stream_message<H: RequestHandler>(
     }
 }
 
-/// `POST /message:live` (§11.7): the call's payload decides whether it is
-/// answered with an event stream or with one `StreamResponse`.
+/// `POST /message:live` (§11.7): every call opens a downlink, which is the
+/// response. A request the server refuses opens none, and gets the ordinary
+/// error.
 async fn handle_live_message<H: RequestHandler>(
     State(state): State<RestState<H>>,
     tenant: Option<Path<String>>,
@@ -333,20 +334,15 @@ async fn handle_live_message<H: RequestHandler>(
         Err(rejection) => return json_rejection_response(rejection),
     };
     let mut first = match protojson_conv::from_value::<StreamRequest>(raw_req) {
-        Ok(first) => Ok(first),
-        // No payload, or a kind this server does not know: the request's own.
-        Err(ProtoJsonPayloadError::MissingPayload(_)) => Err(unrecognised()),
+        Ok(first) => first,
         Err(e) => return protojson_error_response(e),
     };
-    if let Ok(request) = &mut first {
-        if let Err(response) = reconcile_live_tenant(tenant, request) {
-            return *response;
-        }
+    if let Err(response) = reconcile_live_tenant(tenant, &mut first) {
+        return *response;
     }
     ctx.method = methods::SEND_LIVE_MESSAGE.to_owned();
-    match serve_call(&*state.handler, &ctx, first).await {
-        Ok(LiveCall::Downlink(stream)) => rest_sse(protojson_stream(stream)),
-        Ok(LiveCall::Answer(answer)) => protojson_json_response(answer.as_ref()),
+    match state.handler.open_live(&ctx, first).await {
+        Ok(stream) => rest_sse(protojson_stream(stream)),
         Err(e) => rest_error_response(e),
     }
 }
@@ -1965,8 +1961,8 @@ mod tests {
         assert_header_captured(&captured, "send_message", "x-tenant-id", "acme");
     }
 
-    /// A live call whose body is not JSON fails like any other, and a handler
-    /// that does not serve live messaging refuses both kinds of call.
+    /// A live call whose body is not JSON, or holds no request, fails like any
+    /// other, and a handler that does not serve live messaging refuses the call.
     #[tokio::test]
     async fn test_live_calls_that_cannot_be_served_fail_as_a2a_json() {
         let (handler, _) = CapturingHandler::new();
@@ -1974,6 +1970,7 @@ mod tests {
         let uplink = format!(r#"{{"request":{{"message":{message}}}}}"#);
         let calls = [
             ("{not json", 400),
+            ("{}", 400),
             (r#"{"subscribe":{"id":"t"}}"#, 501),
             (uplink.as_str(), 501),
         ];

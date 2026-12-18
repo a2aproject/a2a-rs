@@ -163,23 +163,6 @@ impl JsonRpcTransport {
     where
         Req: ProtoJsonPayload,
     {
-        match self.call_streamed(params, method, request_params).await? {
-            Streamed::Events(events) => Ok(events),
-            Streamed::Result(_) => Err(A2AError::internal(
-                "expected streaming response but got non-streaming JSON-RPC result",
-            )),
-        }
-    }
-
-    async fn call_streamed<Req>(
-        &self,
-        params: &ServiceParams,
-        method: &str,
-        request_params: &Req,
-    ) -> Result<Streamed, A2AError>
-    where
-        Req: ProtoJsonPayload,
-    {
         let id = JsonRpcId::String(uuid::Uuid::now_v7().to_string());
         let payload = protojson_conv::to_value(request_params).map_err(|e| {
             A2AError::internal(format!("failed to serialize request as ProtoJSON: {e}"))
@@ -216,28 +199,21 @@ impl JsonRpcTransport {
 
         if is_event_stream {
             let stream = response.bytes_stream();
-            Ok(Streamed::Events(parse_sse_stream_with_id(stream, Some(id))))
+            Ok(parse_sse_stream_with_id(stream, Some(id)))
         } else {
             let body = wire::response_text(response).await.map_err(|e| {
                 A2AError::internal(format!("failed to parse JSON-RPC response: {e}"))
             })?;
             let rpc_response = parse_jsonrpc_response(status, &body, &id)?;
 
-            match (rpc_response.error, rpc_response.result) {
-                (Some(err), _) => Err(parse_jsonrpc_error(err)),
-                (None, result) => Ok(Streamed::Result(result.unwrap_or(Value::Null))),
+            match rpc_response.error {
+                Some(err) => Err(parse_jsonrpc_error(err)),
+                None => Err(A2AError::internal(
+                    "expected streaming response but got non-streaming JSON-RPC result",
+                )),
             }
         }
     }
-}
-
-/// What a call that asked for an event stream is answered with.
-enum Streamed {
-    Events(BoxStream<'static, Result<StreamResponse, A2AError>>),
-    /// The result of a JSON-RPC response in the place of a stream, which only
-    /// a live call reads.
-    #[cfg_attr(not(feature = "unstable-1-1"), allow(dead_code))]
-    Result(Value),
 }
 
 /// Find the end of an SSE event boundary in a byte buffer.
@@ -288,10 +264,7 @@ const NOT_A_PAYLOAD_KEYS: [&str; 9] = [
 
 /// Decodes one `StreamResponse`. A payload kind this client does not know is
 /// skipped (spec §3.2.3); an empty or null payload is still an error.
-pub(crate) fn decode_stream_value(
-    value: Value,
-    context: &str,
-) -> Option<Result<StreamResponse, A2AError>> {
+fn decode_stream_value(value: Value, context: &str) -> Option<Result<StreamResponse, A2AError>> {
     let unknown_kind = value.as_object().is_some_and(|fields| {
         !fields.is_empty()
             && !fields.keys().any(|key| {
@@ -628,24 +601,16 @@ impl Calls for JsonRpcTransport {
         params: &ServiceParams,
         first: &StreamRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
-        let method = methods::SEND_LIVE_MESSAGE;
-        match self.call_streamed(params, method, first).await? {
-            Streamed::Events(events) => Ok(events),
-            // A single response is the `StreamResponse` it is, such as the
-            // `StreamError` that rejects the request, and ends the downlink.
-            Streamed::Result(result) => {
-                let answer = decode_stream_value(result, "failed to parse the response");
-                Ok(stream::iter(answer).boxed())
-            }
-        }
+        self.call_streaming(params, methods::SEND_LIVE_MESSAGE, first)
+            .await
     }
 
-    async fn uplink(
+    async fn input(
         &self,
         params: &ServiceParams,
-        request: &StreamRequest,
-    ) -> Result<StreamResponse, A2AError> {
-        self.call(params, methods::SEND_LIVE_MESSAGE, request).await
+        request: &SendMessageRequest,
+    ) -> Result<SendMessageResponse, A2AError> {
+        self.call(params, methods::SEND_MESSAGE, request).await
     }
 }
 
@@ -2586,37 +2551,5 @@ mod tests {
 
         assert_eq!(items.len(), 1, "expected one item, got {items:?}");
         assert!(items.into_iter().next().unwrap().is_err());
-    }
-
-    /// What a server answers a call that opens a downlink with, in the place
-    /// of a stream, is the `StreamResponse` it is: the `StreamError` that
-    /// rejects the request reaches the caller as itself.
-    #[cfg(feature = "unstable-1-1")]
-    #[tokio::test]
-    async fn a_live_call_answered_with_a_result_is_a_downlink_of_one_event() {
-        let first = SendMessageRequest::from_artifact_updates(vec![]);
-        let first = StreamRequest::new(StreamRequestPayload::Request(first));
-        let downlink = |result: Value| {
-            let response = json!({"jsonrpc": "2.0", "id": "1", "result": result}).to_string();
-            let first = first.clone();
-            async move {
-                let (endpoint, _request) =
-                    spawn_jsonrpc_server(response, ResponseId::EchoRequest).await;
-                let client = crate::default_reqwest_client(None).unwrap();
-                let transport = JsonRpcTransport::new(client, endpoint);
-                transport.downlink(&ServiceParams::new(), &first).await
-            }
-        };
-
-        let rejection = json!({"error": {"code": "INVALID_ARGUMENT", "message": "no task"}});
-        let mut events = downlink(rejection).await.unwrap();
-        let rejected = events.next().await.unwrap().unwrap();
-        let expected = StreamError::new("INVALID_ARGUMENT").with_message("no task");
-        assert_eq!(rejected, StreamResponse::Error(expected));
-        assert!(events.next().await.is_none());
-
-        // A kind of answer this client does not know is skipped.
-        let mut events = downlink(json!({"later": {}})).await.unwrap();
-        assert!(events.next().await.is_none());
     }
 }

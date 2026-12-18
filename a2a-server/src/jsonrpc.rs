@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use a2a::*;
-use a2a_pb::protojson_conv::{self, ProtoJsonPayload, ProtoJsonPayloadError};
+use a2a_pb::protojson_conv::{self, ProtoJsonPayload};
 use axum::{
     Json,
     body::Bytes,
@@ -15,7 +15,7 @@ use axum::{
 use futures::{StreamExt, stream::BoxStream};
 use serde_json::Value;
 
-use crate::handler::{LiveCall, RequestHandler, serve_call, unrecognised};
+use crate::handler::RequestHandler;
 use crate::middleware::{
     CallContext, add_query_version, extract_service_params, negotiate_version,
 };
@@ -257,8 +257,9 @@ async fn handle_streaming_request<H: RequestHandler>(
     }
 }
 
-/// `SendLiveMessage` (§9.4.9): the call's payload decides whether it is
-/// answered with an event stream or with one response.
+/// `SendLiveMessage` (§9.4.9): every call opens a downlink, which is the
+/// response. A request the server refuses opens none, and gets the ordinary
+/// error.
 async fn handle_live_request<H: RequestHandler>(
     state: &JsonRpcState<H>,
     ctx: &CallContext,
@@ -266,20 +267,11 @@ async fn handle_live_request<H: RequestHandler>(
 ) -> axum::response::Response {
     let id = request.id.clone();
     let first = match protojson_conv::from_value::<StreamRequest>(params_or_empty(request)) {
-        Ok(first) => Ok(first),
-        // No payload, or a kind this server does not know: the request's own.
-        Err(ProtoJsonPayloadError::MissingPayload(_)) => Err(unrecognised()),
+        Ok(first) => first,
         Err(e) => return error_response(id, invalid_params(e)),
     };
-    let answer = match serve_call(&*state.handler, ctx, first).await {
-        Ok(LiveCall::Downlink(stream)) => {
-            return sse::sse_jsonrpc_stream(id, protojson_stream(stream)).into_response();
-        }
-        Ok(LiveCall::Answer(answer)) => protojson_value(answer.as_ref()),
-        Err(e) => Err(e),
-    };
-    match answer {
-        Ok(value) => Json(JsonRpcResponse::success(id, value)).into_response(),
+    match state.handler.open_live(ctx, first).await {
+        Ok(stream) => sse::sse_jsonrpc_stream(id, protojson_stream(stream)).into_response(),
         Err(e) => error_response(id, e),
     }
 }
@@ -413,23 +405,25 @@ mod tests {
         serde_json::from_slice(&body).unwrap()
     }
 
-    /// A handler that does not serve a live exchange refuses both kinds of
-    /// call, as it refuses the call that is a whole exchange.
+    /// A handler that does not serve a live exchange refuses the call, as it
+    /// refuses the call that is a whole exchange. A call with no request in it
+    /// is invalid, as any call with a body that cannot be read is.
     #[tokio::test]
-    async fn test_a_handler_without_live_messaging_refuses_both_kinds_of_call() {
+    async fn test_a_handler_without_live_messaging_refuses_the_call() {
         let (handler, _) = CapturingHandler::new();
         let message =
             serde_json::json!({"role": "ROLE_USER", "messageId": "m", "taskId": "t", "parts": []});
         let subscribe = serde_json::json!({"subscribe": {"id": "t"}});
         let calls = [
-            subscribe,
-            serde_json::json!({"request": {"message": message}}),
+            (subscribe, -32601),
+            (serde_json::json!({"request": {"message": message}}), -32601),
+            (serde_json::json!({}), -32602),
         ];
-        for params in calls {
+        for (params, code) in calls {
             let app = jsonrpc_router(handler.clone());
             let response = post_jsonrpc(app, methods::SEND_LIVE_MESSAGE, params).await;
             let error = response.error.expect("an error");
-            assert_eq!(error.code, -32601);
+            assert_eq!(error.code, code);
         }
     }
 

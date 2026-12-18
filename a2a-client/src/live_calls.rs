@@ -2,8 +2,8 @@
 // Copyright A2A Contributors (https://github.com/a2aproject)
 // SPDX-License-Identifier: Apache-2.0
 //! A live exchange on a binding with no duplex stream (A2A 1.1, §5.9): the
-//! downlink is the response to a call that opens one, and each later request
-//! is a call of its own.
+//! downlink is the response to the call that opens it, and each later request
+//! is a `SendMessage` of its own, with `returnImmediately`.
 //!
 //! One task serves a session. It reads the downlink into a bounded outbox the
 //! caller reads from, so the downlink is read whether or not the caller is
@@ -15,16 +15,16 @@
 use std::future::pending;
 
 use a2a::{
-    A2AError, SendMessageRequest, StreamError, StreamRequest, StreamRequestPayload, StreamResponse,
-    SubscribeToTaskRequest,
+    A2AError, SendMessageRequest, SendMessageResponse, StreamError, StreamRequest,
+    StreamRequestPayload, StreamResponse,
 };
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use futures::stream::{self, BoxStream};
+use futures::stream::BoxStream;
 use tokio::sync::mpsc;
 
-use crate::live::{LiveSession, for_tenant};
+use crate::live::LiveSession;
 use crate::transport::ServiceParams;
 
 type Item = Result<StreamResponse, A2AError>;
@@ -43,36 +43,24 @@ const HEADROOM: usize = 16;
 /// The two kinds of call of a live exchange.
 #[async_trait]
 pub(crate) trait Calls: Send + Sync + 'static {
-    /// A call that opens a downlink: `first` is a `subscribe`, or a `request`
-    /// that names no task. Its response is the downlink.
+    /// The call that opens the downlink: `first` is a `subscribe`, or a
+    /// `request` that creates a task or continues the one it names. Its
+    /// response is the downlink. A `first` the server refuses opens none, and
+    /// fails the call.
     async fn downlink(
         &self,
         params: &ServiceParams,
         first: &StreamRequest,
     ) -> Result<Downlink, A2AError>;
 
-    /// A call that carries input: a `request` that names its task. Its
-    /// response is the task, or the `StreamError` that rejects the request.
-    async fn uplink(
+    /// A call that carries input to the session's task: a `SendMessage` with
+    /// `returnImmediately`. Its response is the task as the request left it,
+    /// and the events the request causes go to the downlink.
+    async fn input(
         &self,
         params: &ServiceParams,
-        request: &StreamRequest,
-    ) -> Result<StreamResponse, A2AError>;
-}
-
-/// What a first request does, which its payload alone decides, as it does on
-/// the server (§5.9).
-#[derive(Debug, PartialEq)]
-enum Opening<'a> {
-    /// A `subscribe`, or a `request` with a message that names no task: its
-    /// response is the downlink.
-    Downlink,
-    /// Any other request is input, to the task it names, if it names one. A
-    /// request that is input and names none is rejected.
-    Input {
-        task_id: Option<&'a str>,
-        tenant: Option<&'a str>,
-    },
+        request: &SendMessageRequest,
+    ) -> Result<SendMessageResponse, A2AError>;
 }
 
 /// A task id that names a task: an empty one names none, as on the wire.
@@ -80,87 +68,40 @@ fn named(task_id: &str) -> Option<&str> {
     Some(task_id).filter(|task_id| !task_id.is_empty())
 }
 
-fn opening(first: &StreamRequest) -> Opening<'_> {
-    let StreamRequestPayload::Request(req) = &first.payload else {
-        return Opening::Downlink;
+/// The task a first request is for: the one a `subscribe` names, or a
+/// request's message does, and with no message the first of its artifact
+/// updates. A request that names none creates one, which the downlink shows.
+fn task_of(first: &StreamRequest) -> Option<String> {
+    let req = match &first.payload {
+        StreamRequestPayload::Subscribe(subscribe) => return Some(subscribe.id.clone()),
+        StreamRequestPayload::Request(req) => req,
+        _ => return None,
     };
-    // A message names its task, and a request with none, by its first
-    // artifact update.
-    let task_id = match &req.message {
-        Some(message) => {
-            let Some(task_id) = message.task_id.as_deref().and_then(named) else {
-                return Opening::Downlink;
-            };
-            Some(task_id)
-        }
+    let named = match &req.message {
+        Some(message) => message.task_id.as_deref().and_then(named),
         None => {
             let update = req.artifact_updates.iter().flatten().next();
             update.and_then(|update| named(&update.task_id))
         }
     };
-    let tenant = first.tenant.as_deref().or(req.tenant.as_deref());
-    Opening::Input { task_id, tenant }
+    named.map(str::to_owned)
 }
 
-/// The `subscribe` that attaches a downlink to `task_id`.
-fn attach(task_id: &str, tenant: Option<&str>) -> StreamRequest {
-    let subscribe = SubscribeToTaskRequest::new(task_id);
-    let attach = StreamRequest::new(StreamRequestPayload::Subscribe(subscribe));
-    match tenant {
-        Some(tenant) => for_tenant(attach, tenant),
-        None => attach,
-    }
-}
-
-/// The session of a first request the agent declined, as on gRPC: the
-/// rejection, then the end.
-fn declined_session(declined: StreamError) -> LiveSession {
-    let (uplink, _) = mpsc::channel(1);
-    let declined = stream::iter([Ok(StreamResponse::Error(declined))]);
-    LiveSession::new(uplink, declined.boxed())
-}
-
-/// Opens a session with `first`. A first request that is input is a call with
-/// no downlink of its own, so a `subscribe` attaches one before the request
-/// goes in: none of the events it causes is missed.
+/// Opens a session with `first`: its call opens the downlink, and the
+/// requests that follow are calls of their own to the task.
 pub(crate) async fn open<C: Calls>(
     calls: C,
     params: &ServiceParams,
     first: &StreamRequest,
 ) -> Result<LiveSession, A2AError> {
-    let (downlink, task_id) = match opening(first) {
-        Opening::Downlink => {
-            // A `subscribe` is of its task, and another request learns it.
-            let task_id = match &first.payload {
-                StreamRequestPayload::Subscribe(subscribe) => Some(subscribe.id.as_str()),
-                _ => None,
-            };
-            (calls.downlink(params, first).await?, task_id)
-        }
-        Opening::Input { task_id, tenant } => {
-            let attached = match task_id {
-                Some(task_id) => Some(calls.downlink(params, &attach(task_id, tenant)).await?),
-                None => None,
-            };
-            match (calls.uplink(params, first).await?, attached) {
-                (StreamResponse::Task(_), Some(downlink)) => (downlink, task_id),
-                (StreamResponse::Error(rejected), _) => return Ok(declined_session(rejected)),
-                _ => {
-                    return Err(A2AError::new(
-                        a2a::error_code::INVALID_AGENT_RESPONSE,
-                        "an uplink call was answered with neither its task nor an error",
-                    ));
-                }
-            }
-        }
-    };
+    let downlink = calls.downlink(params, first).await?;
     let (uplink, requests) = mpsc::channel(REQUESTS);
     let (outbox, inbox) = mpsc::channel(OUTBOX);
-    let task_id = task_id.map(str::to_owned);
+    let task_id = task_of(first);
     let served = serve(calls, params.clone(), downlink, outbox, requests, task_id);
     tokio::spawn(served);
     let mut inbox = inbox;
-    let inbox = stream::poll_fn(move |cx| inbox.poll_recv(cx));
+    let inbox = futures::stream::poll_fn(move |cx| inbox.poll_recv(cx));
     Ok(LiveSession::new(uplink, inbox.boxed()))
 }
 
@@ -169,7 +110,8 @@ pub(crate) async fn open<C: Calls>(
 /// call, one at a time, so they reach the task in order. What the downlink
 /// does not carry goes to the outbox in its place: the rejection of a request,
 /// and the failure of a call. `task_id` is the task the session is bound to,
-/// which a session that opened a downlink learns from the first task on it.
+/// which a session whose first request names none learns from the first task
+/// on the downlink.
 async fn serve<C: Calls>(
     calls: C,
     params: ServiceParams,
@@ -178,7 +120,7 @@ async fn serve<C: Calls>(
     mut requests: mpsc::Receiver<StreamRequest>,
     mut task_id: Option<String>,
 ) {
-    let mut call: Option<BoxFuture<'_, Item>> = None;
+    let mut call: Option<BoxFuture<'_, Option<Item>>> = None;
     let mut ended = false;
     let mut uplink_open = true;
     while !(ended && call.is_none()) {
@@ -192,7 +134,7 @@ async fn serve<C: Calls>(
                 // An accepted request is answered by the events it causes. A
                 // send that fails is a caller that has left, which the next
                 // turn sees.
-                if !matches!(outcome, Ok(StreamResponse::Task(_))) {
+                if let Some(outcome) = outcome {
                     let _ = outbox.send(outcome).await;
                 }
             }
@@ -203,8 +145,8 @@ async fn serve<C: Calls>(
                     uplink_open = false;
                     continue;
                 };
-                let request = bind(request, task_id.as_deref().unwrap_or_default());
-                call = Some(Box::pin(post(&calls, &params, request)));
+                let task_id = task_id.clone().unwrap_or_default();
+                call = Some(Box::pin(post(&calls, &params, task_id, request)));
             }
             item = downlink.next(), if !ended => match item {
                 Some(item) => {
@@ -223,8 +165,9 @@ async fn serve<C: Calls>(
     }
 }
 
-/// The outcome of the call in flight, once it has one.
-async fn finished(call: &mut Option<BoxFuture<'_, Item>>) -> Item {
+/// The outcome of the call in flight, once it has one: `None` for a request
+/// the task accepted.
+async fn finished(call: &mut Option<BoxFuture<'_, Option<Item>>>) -> Option<Item> {
     match call {
         Some(call) => call.await,
         None => pending().await,
@@ -241,23 +184,33 @@ async fn next_request(
     requests.recv().await
 }
 
-/// The call for a request: its answer, or the rejection that stands in for one
-/// that `bind` declined.
+/// The call for a request to the task `task_id`, and what it leaves for the
+/// caller to read: nothing if the task accepted it, else the rejection (the
+/// one `bind` made, or the server's) or the failure of the call.
 async fn post<C: Calls>(
     calls: &C,
     params: &ServiceParams,
-    request: Result<StreamRequest, Box<StreamError>>,
-) -> Item {
-    match request {
-        Ok(request) => calls.uplink(params, &request).await,
-        Err(declined) => Ok(StreamResponse::Error(*declined)),
+    task_id: String,
+    request: StreamRequest,
+) -> Option<Item> {
+    let request = match bind(request, &task_id) {
+        Ok(request) => request,
+        Err(declined) => return Some(Ok(StreamResponse::Error(*declined))),
+    };
+    let reference = reference_id(&request);
+    match calls.input(params, &request).await {
+        // Any answer that is not an error is the task, or a message, that
+        // the request was applied to.
+        Ok(_) => None,
+        Err(error) => Some(refused(&task_id, reference, error)),
     }
 }
 
-/// `request` as input to the task `task_id` the session is bound to: ids it
-/// leaves out, or leaves empty, are the task's, and a request for another
-/// task, or one that is not a message, is rejected as it is on a duplex stream.
-fn bind(mut request: StreamRequest, task_id: &str) -> Result<StreamRequest, Box<StreamError>> {
+/// `request` as the input of the task `task_id` the session is bound to: ids
+/// it leaves out, or leaves empty, are the task's, and a request for another
+/// task, or one that is not a message, is rejected as it is on a duplex
+/// stream. The call returns once the task has decided on the input.
+fn bind(request: StreamRequest, task_id: &str) -> Result<SendMessageRequest, Box<StreamError>> {
     let declined = |why: String, reference: Option<String>| {
         let error = StreamError::new("INVALID_ARGUMENT")
             .with_task_id(task_id)
@@ -267,11 +220,14 @@ fn bind(mut request: StreamRequest, task_id: &str) -> Result<StreamRequest, Box<
             None => error,
         })
     };
-    let StreamRequestPayload::Request(req) = &mut request.payload else {
+    let StreamRequest {
+        tenant, payload, ..
+    } = request;
+    let StreamRequestPayload::Request(mut req) = payload else {
         let why = "only a message can follow the first request of a stream";
         return Err(declined(why.to_owned(), None));
     };
-    let reference = reference_id(req);
+    let reference = reference_id(&req);
     let other = |named: &str| format!("the stream is bound to task {task_id}, not {named}");
     if let Some(message) = &mut req.message {
         match message.task_id.as_deref() {
@@ -287,7 +243,43 @@ fn bind(mut request: StreamRequest, task_id: &str) -> Result<StreamRequest, Box<
             return Err(declined(other(&update.task_id), reference));
         }
     }
-    Ok(request)
+    req.tenant = req.tenant.or(tenant);
+    let configuration = req.configuration.get_or_insert_with(Default::default);
+    configuration.return_immediately = Some(true);
+    Ok(req)
+}
+
+/// What an error of a call that carries input leaves for the caller to read.
+/// What is wrong with the call itself, as on the server's side of a duplex
+/// stream, is the failure of the call: a task that does not exist, an
+/// operation or a version the server does not serve. The agent declining the
+/// request, or the task refusing it, is the request's own: a `StreamError`
+/// with the `google.rpc.Code` of the error, as the server writes it on a
+/// duplex stream.
+fn refused(task_id: &str, reference: Option<String>, error: A2AError) -> Item {
+    use a2a::error_code::*;
+    let code = match error.code {
+        TASK_NOT_FOUND | UNSUPPORTED_OPERATION | VERSION_NOT_SUPPORTED | METHOD_NOT_FOUND => {
+            return Err(error);
+        }
+        TASK_NOT_CANCELABLE
+        | PUSH_NOTIFICATION_NOT_SUPPORTED
+        | EXTENDED_CARD_NOT_CONFIGURED
+        | EXTENSION_SUPPORT_REQUIRED => "FAILED_PRECONDITION",
+        CONTENT_TYPE_NOT_SUPPORTED | PARSE_ERROR | INVALID_REQUEST | INVALID_PARAMS => {
+            "INVALID_ARGUMENT"
+        }
+        INVALID_AGENT_RESPONSE | INTERNAL_ERROR => "INTERNAL",
+        TASK_GENERATION_MISMATCH => "ABORTED",
+        _ => "UNKNOWN",
+    };
+    let rejection = StreamError::new(code)
+        .with_task_id(task_id)
+        .with_message(error.message);
+    Ok(StreamResponse::Error(match reference {
+        Some(reference) => rejection.with_reference_id(reference),
+        None => rejection,
+    }))
 }
 
 /// What a `StreamError` names of its request, as the server does: the
@@ -307,27 +299,38 @@ mod tests {
     use std::time::Duration;
 
     use a2a::{
-        Artifact, Message, Part, Role, Task, TaskArtifactUpdateEvent, TaskState, TaskStatus,
+        Artifact, Message, Part, Role, SendMessageConfiguration, SubscribeToTaskRequest, Task,
+        TaskArtifactUpdateEvent, TaskState, TaskStatus, error_code,
     };
+    use futures::stream;
     use tokio::sync::Notify;
     use tokio::time::{sleep, timeout};
 
     use super::*;
 
+    /// A call of a session, as a binding received it.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Call {
+        Downlink(StreamRequest),
+        Input(SendMessageRequest),
+    }
+
     /// A binding that records its calls. The test feeds the downlink, and the
-    /// uplink calls are answered from a script: what is left over is accepted.
+    /// calls that carry input are answered from a script: what is left over is
+    /// accepted.
     #[derive(Clone)]
     struct Script {
-        log: Arc<Mutex<Vec<(&'static str, StreamRequest)>>>,
+        log: Arc<Mutex<Vec<Call>>>,
         downlink: Arc<Mutex<Option<mpsc::UnboundedReceiver<Item>>>>,
-        answers: Arc<Mutex<VecDeque<Item>>>,
+        refusal: Arc<Mutex<Option<A2AError>>>,
+        answers: Arc<Mutex<VecDeque<Result<SendMessageResponse, A2AError>>>>,
         delays: Arc<Mutex<VecDeque<Duration>>>,
         started: Arc<Notify>,
         abandoned: Arc<Notify>,
-        done: Arc<Mutex<Vec<StreamRequest>>>,
+        done: Arc<Mutex<Vec<SendMessageRequest>>>,
     }
 
-    /// Notes that an uplink call was dropped before it was answered.
+    /// Notes that a call was dropped before it was answered.
     struct Abandon<'a>(&'a Notify);
 
     impl Drop for Abandon<'_> {
@@ -337,11 +340,14 @@ mod tests {
     }
 
     impl Script {
-        fn new(answers: Vec<Item>) -> (Self, mpsc::UnboundedSender<Item>) {
+        fn new(
+            answers: Vec<Result<SendMessageResponse, A2AError>>,
+        ) -> (Self, mpsc::UnboundedSender<Item>) {
             let (events, downlink) = mpsc::unbounded_channel();
             let script = Script {
                 log: Arc::default(),
                 downlink: Arc::new(Mutex::new(Some(downlink))),
+                refusal: Arc::default(),
                 answers: Arc::new(Mutex::new(answers.into())),
                 delays: Arc::default(),
                 started: Arc::default(),
@@ -351,24 +357,35 @@ mod tests {
             (script, events)
         }
 
-        /// How long the first uplink calls take, in order.
+        /// How long the first calls that carry input take, in order.
         fn delays<const N: usize>(&self, delays: [Duration; N]) {
             *self.delays.lock().unwrap() = delays.into();
         }
 
-        fn log(&self) -> Vec<(&'static str, StreamRequest)> {
+        /// The call that opens the downlink fails with `error`.
+        fn refuse(&self, error: A2AError) {
+            *self.refusal.lock().unwrap() = Some(error);
+        }
+
+        fn log(&self) -> Vec<Call> {
             self.log.lock().unwrap().clone()
         }
 
-        /// The requests of the uplink calls, in the order the calls ended.
-        fn finished(&self) -> Vec<StreamRequest> {
+        /// The requests of the calls that carry input, in the order the calls
+        /// ended.
+        fn finished(&self) -> Vec<SendMessageRequest> {
             self.done.lock().unwrap().clone()
         }
 
-        /// The requests of the uplink calls, in order.
-        fn sent(&self) -> Vec<StreamRequest> {
-            let uplinks = self.log().into_iter().filter(|(kind, _)| *kind == "uplink");
-            uplinks.map(|(_, sent)| sent).collect()
+        /// The requests of the calls that carry input, in order.
+        fn sent(&self) -> Vec<SendMessageRequest> {
+            let inputs = self.log().into_iter();
+            inputs
+                .filter_map(|call| match call {
+                    Call::Input(request) => Some(request),
+                    Call::Downlink(_) => None,
+                })
+                .collect()
         }
     }
 
@@ -379,17 +396,20 @@ mod tests {
             _: &ServiceParams,
             first: &StreamRequest,
         ) -> Result<Downlink, A2AError> {
-            self.log.lock().unwrap().push(("downlink", first.clone()));
+            self.log.lock().unwrap().push(Call::Downlink(first.clone()));
+            if let Some(error) = self.refusal.lock().unwrap().take() {
+                return Err(error);
+            }
             let mut events = self.downlink.lock().unwrap().take().expect("one downlink");
             Ok(stream::poll_fn(move |cx| events.poll_recv(cx)).boxed())
         }
 
-        async fn uplink(
+        async fn input(
             &self,
             _: &ServiceParams,
-            request: &StreamRequest,
-        ) -> Result<StreamResponse, A2AError> {
-            self.log.lock().unwrap().push(("uplink", request.clone()));
+            request: &SendMessageRequest,
+        ) -> Result<SendMessageResponse, A2AError> {
+            self.log.lock().unwrap().push(Call::Input(request.clone()));
             self.started.notify_one();
             let delay = self.delays.lock().unwrap().pop_front();
             let abandon = Abandon(&self.abandoned);
@@ -397,7 +417,7 @@ mod tests {
             std::mem::forget(abandon);
             self.done.lock().unwrap().push(request.clone());
             let answer = self.answers.lock().unwrap().pop_front();
-            answer.unwrap_or_else(|| Ok(task("t")))
+            answer.unwrap_or_else(|| Ok(SendMessageResponse::Task(working("t"))))
         }
     }
 
@@ -417,6 +437,15 @@ mod tests {
         say("m", task_id)
     }
 
+    /// What the session sends for `say(id, None)`: a `SendMessage` of the task
+    /// that returns at once.
+    fn input(id: &str, task_id: &str) -> SendMessageRequest {
+        let mut sent = message(id, Some(task_id));
+        sent.configuration =
+            Some(SendMessageConfiguration::default().with_return_immediately(true));
+        sent
+    }
+
     fn subscribe(task_id: &str) -> StreamRequest {
         let subscribe = SubscribeToTaskRequest::new(task_id);
         StreamRequest::new(StreamRequestPayload::Subscribe(subscribe))
@@ -431,17 +460,30 @@ mod tests {
         StreamRequest::new(StreamRequestPayload::Request(updates))
     }
 
+    fn working(id: &str) -> Task {
+        Task::new(id, "c", TaskStatus::new(TaskState::Working))
+    }
+
     fn task(id: &str) -> StreamResponse {
-        let task = Task::new(id, "c", TaskStatus::new(TaskState::Working));
-        StreamResponse::Task(task)
+        StreamResponse::Task(working(id))
     }
 
-    fn declined() -> StreamResponse {
-        StreamResponse::Error(StreamError::new("FAILED_PRECONDITION"))
+    /// What the agent answers a request it declines.
+    fn declined() -> A2AError {
+        A2AError::invalid_request("task execution is already in progress: t")
     }
 
-    fn failure(message: &str) -> A2AError {
-        A2AError::new(a2a::error_code::INTERNAL_ERROR, message)
+    /// What the session shows for it.
+    fn rejection() -> StreamResponse {
+        let error = StreamError::new("INVALID_ARGUMENT")
+            .with_task_id("t")
+            .with_message("task execution is already in progress: t")
+            .with_reference_id("m");
+        StreamResponse::Error(error)
+    }
+
+    fn gone(message: &str) -> A2AError {
+        A2AError::new(error_code::TASK_NOT_FOUND, message)
     }
 
     async fn open_with(script: &Script, first: &StreamRequest) -> Result<LiveSession, A2AError> {
@@ -454,7 +496,11 @@ mod tests {
     /// the events it causes.
     #[tokio::test]
     async fn a_session_that_opens_a_downlink_learns_its_task_from_it() {
-        let answers = vec![Ok(task("t")), Err(failure("down")), Ok(declined())];
+        let answers = vec![
+            Ok(SendMessageResponse::Task(working("t"))),
+            Err(gone("gone")),
+            Err(declined()),
+        ];
         let (script, events) = Script::new(answers);
         let mut session = open_with(&script, &request(None)).await.unwrap();
         events.send(Ok(task("t"))).unwrap();
@@ -466,13 +512,13 @@ mod tests {
         for _ in 0..3 {
             session.send(request(None)).await.unwrap();
         }
-        assert_eq!(session.next().await.unwrap().unwrap_err().message, "down");
-        assert_eq!(session.next().await.unwrap().unwrap(), declined());
+        assert_eq!(session.next().await.unwrap().unwrap_err().message, "gone");
+        assert_eq!(session.next().await.unwrap().unwrap(), rejection());
         let log = script.log();
-        assert_eq!(log[0], ("downlink", request(None)));
+        assert_eq!(log[0], Call::Downlink(request(None)));
         assert_eq!(log.len(), 4);
-        for (kind, sent) in &log[1..] {
-            assert_eq!((*kind, sent), ("uplink", &request(Some("t"))));
+        for sent in &log[1..] {
+            assert_eq!(sent, &Call::Input(input("m", "t")));
         }
 
         drop(events);
@@ -511,7 +557,7 @@ mod tests {
             session.send(say(id, None)).await.unwrap();
         }
         sleep(Duration::from_secs(1)).await;
-        let expected: Vec<_> = ids.iter().map(|id| say(id, Some("t"))).collect();
+        let expected: Vec<_> = ids.iter().map(|id| input(id, "t")).collect();
         assert_eq!(script.sent(), expected);
         // The first call is the slow one: calls that overlapped would end after it.
         assert_eq!(script.finished(), expected);
@@ -539,7 +585,7 @@ mod tests {
         assert!(script.sent().is_empty());
         session.next().await.unwrap().unwrap();
         sleep(Duration::from_secs(1)).await;
-        assert_eq!(script.sent(), [say("a", Some("t"))]);
+        assert_eq!(script.sent(), [input("a", "t")]);
     }
 
     /// A session whose downlink has ended takes no more requests, and one that
@@ -553,14 +599,14 @@ mod tests {
         assert!(session.next().await.unwrap().is_ok());
         assert!(session.next().await.is_none());
         let error = session.send(say("late", None)).await.unwrap_err();
-        assert_eq!(error.code, a2a::error_code::INVALID_REQUEST);
+        assert_eq!(error.code, error_code::INVALID_REQUEST);
 
         let (script, events) = Script::new(vec![]);
         let mut session = open_with(&script, &request(None)).await.unwrap();
         drop(events);
         assert!(session.next().await.is_none());
         let error = session.send(say("late", None)).await.unwrap_err();
-        assert_eq!(error.code, a2a::error_code::INVALID_REQUEST);
+        assert_eq!(error.code, error_code::INVALID_REQUEST);
         assert!(script.sent().is_empty());
     }
 
@@ -568,7 +614,7 @@ mod tests {
     /// to read before the end, and the requests behind it are refused at once.
     #[tokio::test(start_paused = true)]
     async fn the_outcome_of_a_call_in_flight_is_read_before_the_end() {
-        let (script, events) = Script::new(vec![Err(failure("late failure"))]);
+        let (script, events) = Script::new(vec![Err(gone("late failure"))]);
         script.delays([Duration::from_secs(1)]);
         let mut session = open_with(&script, &subscribe("t")).await.unwrap();
         session.send(say("a", None)).await.unwrap();
@@ -577,18 +623,18 @@ mod tests {
         sleep(Duration::from_millis(100)).await;
 
         let error = session.send(say("b", None)).await.unwrap_err();
-        assert_eq!(error.code, a2a::error_code::INVALID_REQUEST);
+        assert_eq!(error.code, error_code::INVALID_REQUEST);
         let outcome = session.next().await.unwrap();
         assert_eq!(outcome.unwrap_err().message, "late failure");
         assert!(session.next().await.is_none());
-        assert_eq!(script.sent(), [say("a", Some("t"))]);
+        assert_eq!(script.sent(), [input("a", "t")]);
     }
 
     /// Half-closing the session stops the requests, not the downlink, nor the
     /// outcome of what was sent.
     #[tokio::test(start_paused = true)]
     async fn a_half_closed_session_goes_on_delivering() {
-        let (script, events) = Script::new(vec![Err(failure("down"))]);
+        let (script, events) = Script::new(vec![Err(gone("down"))]);
         script.delays([Duration::from_millis(100)]);
         let mut session = open_with(&script, &subscribe("t")).await.unwrap();
         session.send(say("a", None)).await.unwrap();
@@ -619,137 +665,65 @@ mod tests {
             .await
             .expect("the call in flight was not cancelled");
         sleep(Duration::from_millis(100)).await;
-        assert_eq!(script.sent(), [say("m0", Some("t"))]);
+        assert_eq!(script.sent(), [input("m0", "t")]);
     }
 
-    /// A first request that names a task is attached to a downlink before it
-    /// goes in, so that none of its events is missed, and the downlink is that
-    /// of the tenant the request is for.
+    /// A first request that names a task opens a downlink like any other, in
+    /// one call and with no `subscribe` ahead of it: the call that continues
+    /// the task is the one that streams its events, so none is missed. The
+    /// session is the task's from then on, so a request that names none is for
+    /// it.
     #[tokio::test]
-    async fn a_first_request_for_a_task_is_attached_before_it_is_sent() {
-        for tenant in [None, Some("acme")] {
-            let (script, _events) = Script::new(vec![Ok(task("t")), Ok(declined())]);
-            let first = match tenant {
-                None => request(Some("t")),
-                Some(tenant) => {
-                    let inner = message("m", Some("t")).with_tenant(tenant);
-                    StreamRequest::new(StreamRequestPayload::Request(inner))
-                }
-            };
-            let mut session = open_with(&script, &first).await.unwrap();
-            let log = script.log();
-            assert_eq!(log.len(), 2);
-            assert_eq!(log[1], ("uplink", first));
-            let (kind, attach) = &log[0];
-            assert_eq!(*kind, "downlink");
-            let StreamRequestPayload::Subscribe(subscribe) = &attach.payload else {
-                panic!("{attach:?}");
-            };
-            assert_eq!(subscribe.id, "t");
-            assert_eq!(subscribe.tenant.as_deref(), tenant);
-            assert_eq!(attach.tenant.as_deref(), tenant);
-
-            // The task is known, so a request that names none is for it.
-            session.send(request(None)).await.unwrap();
-            assert_eq!(session.next().await.unwrap().unwrap(), declined());
-            assert_eq!(script.log()[2], ("uplink", request(Some("t"))));
-        }
-    }
-
-    /// A first request opens a downlink only if it is a `subscribe`, or a
-    /// message that names no task, as on the server. Any other is input, to
-    /// the task its message names, or with no message the first of its artifact
-    /// updates, and an empty id names none.
-    #[test]
-    fn a_first_request_opens_a_downlink_only_if_it_names_no_task() {
-        let input = |task_id| Opening::Input {
-            task_id,
-            tenant: None,
-        };
-        assert_eq!(opening(&subscribe("t")), Opening::Downlink);
-        assert_eq!(opening(&request(None)), Opening::Downlink);
-        assert_eq!(opening(&request(Some(""))), Opening::Downlink);
-        assert_eq!(opening(&request(Some("t"))), input(Some("t")));
-        assert_eq!(opening(&updates(vec![])), input(None));
-        assert_eq!(opening(&updates(vec![update("")])), input(None));
-        assert_eq!(opening(&updates(vec![update("t")])), input(Some("t")));
-        let both = updates(vec![update("t"), update("")]);
-        assert_eq!(opening(&both), input(Some("t")));
-        let both = updates(vec![update(""), update("t")]);
-        assert_eq!(opening(&both), input(None));
-
-        let inner = message("m", Some("t")).with_tenant("acme");
-        let tenant = StreamRequest::new(StreamRequestPayload::Request(inner));
-        let acme = Opening::Input {
-            task_id: Some("t"),
-            tenant: Some("acme"),
-        };
-        assert_eq!(opening(&tenant), acme);
-        assert_eq!(opening(&tenant.clone().with_tenant("other")), {
-            Opening::Input {
-                task_id: Some("t"),
-                tenant: Some("other"),
-            }
-        });
-    }
-
-    /// A first request with no message is input, so a server answers it with
-    /// the rejection it is, whether or not its updates name a task.
-    #[tokio::test]
-    async fn a_first_request_of_artifact_updates_is_input_to_the_task_it_names() {
-        let first = updates(vec![update("t"), update("")]);
-        let (script, _events) = Script::new(vec![Ok(task("t"))]);
-        open_with(&script, &first).await.unwrap();
-        assert_eq!(script.log().len(), 2);
-        assert_eq!(script.log()[0], ("downlink", subscribe("t")));
-
-        let first = updates(vec![update("")]);
-        let (script, _events) = Script::new(vec![Ok(declined())]);
+    async fn a_first_request_for_a_task_opens_its_downlink() {
+        let (script, _events) = Script::new(vec![Err(declined())]);
+        let first = request(Some("t"));
         let mut session = open_with(&script, &first).await.unwrap();
-        assert_eq!(script.log(), [("uplink", first.clone())]);
-        assert_eq!(session.next().await.unwrap().unwrap(), declined());
-        assert!(session.next().await.is_none());
+        assert_eq!(script.log(), [Call::Downlink(first)]);
 
-        // Accepted, it would have no task to be input to.
-        let (script, _events) = Script::new(vec![Ok(task("t"))]);
-        let error = open_with(&script, &first).await.err().unwrap();
-        assert_eq!(error.code, a2a::error_code::INVALID_AGENT_RESPONSE);
+        session.send(request(None)).await.unwrap();
+        assert_eq!(session.next().await.unwrap().unwrap(), rejection());
+        assert_eq!(script.log()[1], Call::Input(input("m", "t")));
     }
 
-    /// A first request the agent declines is the whole session, as on gRPC:
-    /// its rejection, then the end.
+    /// A first request the server refuses opens no session: its call fails
+    /// with the error, as the unary call of the request would have.
     #[tokio::test]
-    async fn a_first_request_that_is_declined_ends_the_session() {
-        let (script, _events) = Script::new(vec![Ok(declined())]);
-        let mut session = open_with(&script, &request(Some("t"))).await.unwrap();
-        assert_eq!(session.next().await.unwrap().unwrap(), declined());
-        assert!(session.next().await.is_none());
-        assert!(session.send(request(None)).await.is_err());
+    async fn a_first_request_the_server_refuses_fails_the_opening() {
+        let (script, _events) = Script::new(vec![]);
+        script.refuse(declined());
+        let error = open_with(&script, &request(Some("t"))).await.err().unwrap();
+        assert_eq!(error.code, error_code::INVALID_REQUEST);
+        assert_eq!(script.log(), [Call::Downlink(request(Some("t")))]);
     }
 
-    /// A call that fails, or is answered with something that is neither a task
-    /// nor a rejection, fails the opening.
-    #[tokio::test]
-    async fn an_uplink_that_cannot_be_answered_fails_the_opening() {
-        let (script, _events) = Script::new(vec![Err(failure("down"))]);
-        let error = open_with(&script, &request(Some("t"))).await.err().unwrap();
-        assert_eq!(error.message, "down");
-
-        let message = StreamResponse::Message(Message::new(Role::Agent, vec![]));
-        let (script, _events) = Script::new(vec![Ok(message)]);
-        let error = open_with(&script, &request(Some("t"))).await.err().unwrap();
-        assert_eq!(error.code, a2a::error_code::INVALID_AGENT_RESPONSE);
+    /// A first request is for the task a `subscribe` names, or its message
+    /// does, or with no message the first of its artifact updates. An empty
+    /// id names none.
+    #[test]
+    fn a_first_request_is_for_the_task_it_names() {
+        let named = |first: StreamRequest| task_of(&first);
+        assert_eq!(named(subscribe("t")).as_deref(), Some("t"));
+        assert_eq!(named(request(None)), None);
+        assert_eq!(named(request(Some(""))), None);
+        assert_eq!(named(request(Some("t"))).as_deref(), Some("t"));
+        assert_eq!(named(updates(vec![])), None);
+        assert_eq!(named(updates(vec![update("")])), None);
+        assert_eq!(named(updates(vec![update("t")])).as_deref(), Some("t"));
+        let both = updates(vec![update("t"), update("")]);
+        assert_eq!(named(both).as_deref(), Some("t"));
+        let both = updates(vec![update(""), update("t")]);
+        assert_eq!(named(both), None);
     }
 
     /// A subscription is a session of its task: a request that names none is
     /// for it.
     #[tokio::test]
     async fn a_subscription_binds_its_session_to_its_task() {
-        let (script, _events) = Script::new(vec![Ok(declined())]);
+        let (script, _events) = Script::new(vec![Err(declined())]);
         let mut session = open_with(&script, &subscribe("t")).await.unwrap();
         session.send(request(None)).await.unwrap();
-        assert_eq!(session.next().await.unwrap().unwrap(), declined());
-        assert_eq!(script.log()[1], ("uplink", request(Some("t"))));
+        assert_eq!(session.next().await.unwrap().unwrap(), rejection());
+        assert_eq!(script.log()[1], Call::Input(input("m", "t")));
     }
 
     /// A request that is not for the session's task, or is not a message, is
@@ -775,15 +749,80 @@ mod tests {
         assert_eq!(script.log().len(), 1);
     }
 
+    /// A task that answers the call with a message, not its task, has still
+    /// accepted the request: its events are on the downlink.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_is_not_an_error_is_an_accepted_request() {
+        let reply = Message::new(Role::Agent, vec![Part::text("ok")]);
+        let (script, events) = Script::new(vec![Ok(SendMessageResponse::Message(reply))]);
+        let mut session = open_with(&script, &subscribe("t")).await.unwrap();
+        session.send(say("a", None)).await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(script.finished(), [input("a", "t")]);
+        events.send(Ok(task("t"))).unwrap();
+        assert!(matches!(
+            session.next().await,
+            Some(Ok(StreamResponse::Task(_)))
+        ));
+    }
+
     /// Ids that a request leaves out, or leaves empty, are the task's, in its
-    /// message and in each of its artifact updates.
+    /// message and in each of its artifact updates, and the call it becomes
+    /// asks to return at once and keeps the rest of its configuration and its
+    /// tenant.
     #[test]
     fn a_request_is_given_the_id_of_the_task_it_leaves_out() {
-        assert_eq!(bind(request(None), "t").unwrap(), request(Some("t")));
-        assert_eq!(bind(request(Some("")), "t").unwrap(), request(Some("t")));
-        assert_eq!(bind(request(Some("t")), "t").unwrap(), request(Some("t")));
+        let bound = |first: StreamRequest| bind(first, "t").unwrap();
+        assert_eq!(bound(request(None)), input("m", "t"));
+        assert_eq!(bound(request(Some(""))), input("m", "t"));
+        assert_eq!(bound(request(Some("t"))), input("m", "t"));
 
-        let bound = bind(updates(vec![update(""), update("t")]), "t");
-        assert_eq!(bound.unwrap(), updates(vec![update("t"), update("t")]));
+        let bound = bound(updates(vec![update(""), update("t")]));
+        let both = [update("t"), update("t")];
+        assert_eq!(bound.artifact_updates.unwrap(), both);
+        assert_eq!(bound.configuration.unwrap().return_immediately, Some(true));
+
+        let mut configured = message("m", None);
+        let configuration = SendMessageConfiguration::default().with_history_length(3);
+        configured.configuration = Some(configuration.with_return_immediately(false));
+        let first = StreamRequest::new(StreamRequestPayload::Request(configured));
+        let configuration = bind(first.with_tenant("acme"), "t")
+            .map(|bound| (bound.tenant, bound.configuration.unwrap()))
+            .unwrap();
+        assert_eq!(configuration.0.as_deref(), Some("acme"));
+        assert_eq!(configuration.1.history_length, Some(3));
+        assert_eq!(configuration.1.return_immediately, Some(true));
+    }
+
+    /// What the server refuses a request that carries input with is the
+    /// request's own, a `StreamError` of the unary error's `google.rpc.Code`,
+    /// unless it is what is wrong with the call.
+    #[test]
+    fn a_refusal_is_the_requests_own_unless_it_fails_the_call() {
+        let cases = [
+            (error_code::INVALID_REQUEST, Some("INVALID_ARGUMENT")),
+            (error_code::INVALID_PARAMS, Some("INVALID_ARGUMENT")),
+            (error_code::TASK_NOT_CANCELABLE, Some("FAILED_PRECONDITION")),
+            (error_code::TASK_GENERATION_MISMATCH, Some("ABORTED")),
+            (error_code::INTERNAL_ERROR, Some("INTERNAL")),
+            (-32099, Some("UNKNOWN")),
+            (error_code::TASK_NOT_FOUND, None),
+            (error_code::UNSUPPORTED_OPERATION, None),
+            (error_code::VERSION_NOT_SUPPORTED, None),
+            (error_code::METHOD_NOT_FOUND, None),
+        ];
+        for (code, expected) in cases {
+            let error = A2AError::new(code, "why");
+            match (refused("t", Some("m".into()), error), expected) {
+                (Err(error), None) => assert_eq!(error.code, code),
+                (Ok(StreamResponse::Error(rejected)), Some(expected)) => {
+                    assert_eq!(rejected.code, expected);
+                    assert_eq!(rejected.task_id.as_deref(), Some("t"));
+                    assert_eq!(rejected.reference_id.as_deref(), Some("m"));
+                    assert_eq!(rejected.message.as_deref(), Some("why"));
+                }
+                (other, _) => panic!("{code}: {other:?}"),
+            }
+        }
     }
 }

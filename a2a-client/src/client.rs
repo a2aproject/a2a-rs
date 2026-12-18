@@ -228,10 +228,12 @@ impl<T: Transport> A2AClient<T> {
     /// call that goes out as 1.0 is refused with `UnsupportedOperationError`.
     ///
     /// gRPC, JSON-RPC and REST serve it. Without a duplex stream (JSON-RPC and
-    /// REST, §5.9) the downlink is the response to a call that opens one, and
-    /// each later request is a call of its own, which has the session wait,
-    /// as [`LiveSession`] says. The interceptors run once, for the opening: a
-    /// later request is sent with the parameters of that call.
+    /// REST, §5.9) the downlink is the response to the call that opens it, and
+    /// each later request is a `SendMessage` of its own that returns at once,
+    /// which has the session wait, as [`LiveSession`] says. A first request
+    /// that the server refuses fails this call there. The interceptors run
+    /// once, for the opening: a later request is sent with the parameters of
+    /// that call.
     #[cfg(feature = "unstable-1-1")]
     pub async fn send_live_message(&self, first: &StreamRequest) -> Result<LiveSession, A2AError> {
         let params = self.apply_before(methods::SEND_LIVE_MESSAGE).await?;

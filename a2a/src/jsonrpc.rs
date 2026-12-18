@@ -159,8 +159,8 @@ pub mod methods {
     pub const SEND_MESSAGE: &str = "SendMessage";
     pub const SEND_STREAMING_MESSAGE: &str = "SendStreamingMessage";
     /// A 1.1 method (live messaging, §3.1.12). Not in [`is_valid`] or
-    /// [`is_streaming`]: a call's payload decides whether it is answered with
-    /// a stream (§5.9).
+    /// [`is_streaming`]: every call opens a downlink, which is answered with a
+    /// stream (§5.9).
     pub const SEND_LIVE_MESSAGE: &str = "SendLiveMessage";
     pub const GET_TASK: &str = "GetTask";
     pub const LIST_TASKS: &str = "ListTasks";

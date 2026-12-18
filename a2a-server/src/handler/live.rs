@@ -49,22 +49,19 @@ pub(super) struct Bound {
 /// How a first request that cannot open the exchange is answered: a failure
 /// of the whole call, which a binding reports as it reports any other
 /// (§5.9); or a `StreamError`, after which the call ends, or after which the
-/// exchange waits for a request that can bind it. A binding with no stream to
-/// put it on, such as one answering a single HTTP request, answers the last
-/// two with a response of its own.
+/// exchange waits for a request that can bind it. The last two carry the error
+/// too, for a binding with no stream to put the `StreamError` on: its call
+/// fails with the error (§5.9).
 pub(super) enum Refusal {
     Call(A2AError),
-    Stream(Box<StreamError>),
+    Stream(Box<StreamError>, A2AError),
     /// A request that could not be read, or of a kind this server does not
     /// know, so it cannot bind the exchange.
-    Unbound(Box<StreamError>),
+    Unbound(Box<StreamError>, A2AError),
 }
 
 /// What a request of a kind this server does not know is rejected for.
 const UNKNOWN_KIND: &str = "unrecognised stream request kind";
-
-/// What a request that cannot carry input is rejected for.
-const NOT_INPUT: &str = "only a request that names its task can carry input to it";
 
 /// Classifies the `error` that refused the first request, which names the
 /// task `task_id` and carries the message `reference`. Only what is wrong
@@ -81,7 +78,10 @@ pub(super) fn refusal(
         TASK_NOT_FOUND | UNSUPPORTED_OPERATION | VERSION_NOT_SUPPORTED | METHOD_NOT_FOUND => {
             Refusal::Call(error)
         }
-        _ => Refusal::Stream(Box::new(rejection(task_id, reference, error))),
+        _ => Refusal::Stream(
+            Box::new(rejection(task_id, reference, error.clone())),
+            error,
+        ),
     }
 }
 
@@ -199,11 +199,11 @@ impl LiveExchange {
                         return;
                     }
                     // Or with the rejection, which the caller reads first.
-                    Err(Refusal::Stream(error)) => {
-                        self.reject(*error);
+                    Err(Refusal::Stream(declined, _)) => {
+                        self.reject(*declined);
                         return;
                     }
-                    Err(Refusal::Unbound(error)) => self.reject(*error),
+                    Err(Refusal::Unbound(declined, _)) => self.reject(*declined),
                 },
             }
         }
@@ -323,12 +323,12 @@ impl DefaultRequestHandler {
             Ok(bound) => exchange.bind(bound),
             Err(Refusal::Call(error)) => return Err(error),
             // The call has the rejection to read, and then ends.
-            Err(Refusal::Stream(error)) => {
-                exchange.reject(*error);
+            Err(Refusal::Stream(declined, _)) => {
+                exchange.reject(*declined);
                 return Ok(downlink);
             }
             // The exchange waits for a request that binds it.
-            Err(Refusal::Unbound(error)) => exchange.reject(*error),
+            Err(Refusal::Unbound(declined, _)) => exchange.reject(*declined),
         }
         tokio::spawn(exchange.run(self.clone(), uplink));
         Ok(downlink)
@@ -402,7 +402,8 @@ impl DefaultRequestHandler {
                 let error = other
                     .err()
                     .unwrap_or_else(|| A2AError::invalid_params(UNKNOWN_KIND));
-                Err(Refusal::Unbound(Box::new(rejection(None, None, error))))
+                let declined = Box::new(rejection(None, None, error.clone()));
+                Err(Refusal::Unbound(declined, error))
             }
         }
     }
@@ -418,9 +419,10 @@ impl DefaultRequestHandler {
         self.authorize(&ctx.service_params, named)
     }
 
-    /// The downlink of an HTTP call that opens one: see
-    /// [`RequestHandler::open_live`]. The events are the task's alone, as on
-    /// a gRPC exchange whose caller sends nothing more.
+    /// The downlink of an HTTP call: see [`RequestHandler::open_live`]. The
+    /// events are the task's alone, as on a gRPC exchange whose caller sends
+    /// nothing more. A first request the exchange refuses opens none: the call
+    /// fails with the error of the refusal.
     pub(super) async fn live_downlink(
         &self,
         ctx: &CallContext,
@@ -428,58 +430,9 @@ impl DefaultRequestHandler {
     ) -> Result<Downlink, A2AError> {
         match self.bind_exchange(ctx, Ok(first)).await {
             Ok(bound) => Ok(bound.events),
-            Err(Refusal::Call(error)) => Err(error),
-            // The downlink is the rejection, which ends it.
-            Err(Refusal::Stream(declined) | Refusal::Unbound(declined)) => {
-                Ok(stream::iter([Ok(StreamResponse::Error(*declined))]).boxed())
+            Err(Refusal::Call(error) | Refusal::Stream(_, error) | Refusal::Unbound(_, error)) => {
+                Err(error)
             }
-        }
-    }
-
-    /// The answer to an HTTP call that carries input: see
-    /// [`RequestHandler::live_input`]. The task is the one the request names.
-    pub(super) async fn live_answer(
-        &self,
-        ctx: &CallContext,
-        request: Result<StreamRequest, A2AError>,
-    ) -> Result<StreamResponse, A2AError> {
-        let reject = |task_id, reference, error| {
-            Ok(StreamResponse::Error(rejection(task_id, reference, error)))
-        };
-        let StreamRequest {
-            tenant, payload, ..
-        } = match request {
-            Ok(request) => request,
-            Err(error) => {
-                self.admit_call(ctx, None)?;
-                return reject(None, None, error);
-            }
-        };
-        let mut req = match payload {
-            StreamRequestPayload::Request(req) => req,
-            // A subscribe opens a downlink, and a kind this server does not
-            // know opens nothing.
-            _ => {
-                self.admit_call(ctx, None)?;
-                let error = A2AError::invalid_params(NOT_INPUT);
-                return reject(None, None, error);
-            }
-        };
-        req.tenant = req.tenant.or(tenant);
-        let reference = reference_id(&req);
-        let named = user_artifacts::task_id(&req).map(str::to_owned);
-        self.admit_call(ctx, named.as_deref())?;
-        let Some(task_id) = named else {
-            return reject(None, reference, A2AError::invalid_params(NOT_INPUT));
-        };
-        match self.apply_input(ctx, &task_id, req).await {
-            Ok(task) => Ok(StreamResponse::Task(task)),
-            Err(error) => match refusal(Some(&task_id), reference, error) {
-                Refusal::Call(error) => Err(error),
-                Refusal::Stream(declined) | Refusal::Unbound(declined) => {
-                    Ok(StreamResponse::Error(*declined))
-                }
-            },
         }
     }
 
@@ -654,48 +607,6 @@ pub(super) fn rejection(
     rejection
 }
 
-/// What a call of a live exchange on an HTTP binding is answered with (§5.9).
-pub(crate) enum LiveCall {
-    /// The call opened a downlink: an event stream.
-    Downlink(Downlink),
-    /// The call carried input, or could not be read: one `StreamResponse`.
-    Answer(Box<StreamResponse>),
-}
-
-/// The error of a body that names no kind of request this server knows.
-pub(crate) fn unrecognised() -> A2AError {
-    A2AError::invalid_params(UNKNOWN_KIND)
-}
-
-/// Whether `request` opens a downlink (§5.9): a `subscribe`, or a `request`
-/// that names no task.
-fn opens_downlink(request: &StreamRequest) -> bool {
-    let StreamRequestPayload::Request(req) = &request.payload else {
-        return matches!(request.payload, StreamRequestPayload::Subscribe(_));
-    };
-    let message = req.message.as_ref();
-    message.is_some_and(|message| message.task_id.is_none())
-}
-
-/// Serves one call of a live exchange on an HTTP binding: the payload alone
-/// decides whether it opens a downlink or carries input. `request` is `Err`
-/// for a body that is a request of no kind this server knows.
-pub(crate) async fn serve_call<H: RequestHandler>(
-    handler: &H,
-    ctx: &CallContext,
-    request: Result<StreamRequest, A2AError>,
-) -> Result<LiveCall, A2AError> {
-    match request {
-        Ok(first) if opens_downlink(&first) => {
-            handler.open_live(ctx, first).await.map(LiveCall::Downlink)
-        }
-        request => handler
-            .live_input(ctx, request)
-            .await
-            .map(|a| LiveCall::Answer(Box::new(a))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,28 +744,52 @@ mod tests {
         );
     }
 
-    /// What cannot carry input to a task is rejected, not served: a request
-    /// that names no task, and a payload that is not a request. One that
-    /// does is the task.
+    /// A first request that names its task continues it, as on a duplex
+    /// stream: the downlink opens with the task as it is with the request
+    /// applied.
     #[tokio::test]
-    async fn live_input_rejects_what_cannot_carry_input() {
+    async fn open_live_continues_the_task_a_request_names() {
         let (handler, task) = handler_with_task(true).await;
-        let unnamed = say("one", SendMessageConfiguration::default());
-        let mut named = unnamed.clone();
+        let mut named = say("more", SendMessageConfiguration::default());
         if let StreamRequestPayload::Request(req) = &mut named.payload {
             req.message.as_mut().unwrap().task_id = Some(task.id.clone());
         }
-        let subscribe = SubscribeToTaskRequest::new(&task.id);
-        let subscribe = StreamRequest::new(StreamRequestPayload::Subscribe(subscribe));
-        let unreadable = Err(A2AError::invalid_params("unreadable"));
-        for request in [Ok(unnamed), Ok(subscribe), unreadable] {
-            let answer = handler.live_input(&v1_1(), request).await.unwrap();
-            let rejected =
-                matches!(&answer, StreamResponse::Error(e) if e.code == "INVALID_ARGUMENT");
-            assert!(rejected, "{answer:?}");
+        let mut downlink = handler.open_live(&v1_1(), named).await.unwrap();
+        let Some(Ok(StreamResponse::Task(opened))) = downlink.next().await else {
+            panic!("the downlink did not open with the task");
+        };
+        assert_eq!(opened.id, task.id);
+        assert_eq!(opened.history.unwrap().len(), 2);
+    }
+
+    /// A first request the server refuses opens no downlink: the call fails
+    /// with the error a unary call would have.
+    #[tokio::test]
+    async fn open_live_fails_the_call_of_a_first_request_it_refuses() {
+        let (handler, task) = handler_with_task(true).await;
+        let said = |task_id: &str, role: Role| {
+            let mut message = user("more");
+            message.role = role;
+            message.task_id = Some(task_id.to_owned());
+            let request = SendMessageRequest::new(message);
+            StreamRequest::new(StreamRequestPayload::Request(request))
+        };
+        let missing = SubscribeToTaskRequest::new("no-such-task");
+        let missing = StreamRequest::new(StreamRequestPayload::Subscribe(missing));
+        let cases = [
+            (said("no-such-task", Role::User), error_code::TASK_NOT_FOUND),
+            (said(&task.id, Role::Agent), error_code::INVALID_PARAMS),
+            (missing, error_code::TASK_NOT_FOUND),
+        ];
+        for (first, code) in cases {
+            let error = handler.open_live(&v1_1(), first).await.err().unwrap();
+            assert_eq!(error.code, code, "{error:?}");
         }
-        let answer = handler.live_input(&v1_1(), Ok(named)).await.unwrap();
-        assert!(matches!(answer, StreamResponse::Task(_)), "{answer:?}");
+        let stored = handler
+            .get_task(&v1_1(), GetTaskRequest::new(&task.id))
+            .await
+            .unwrap();
+        assert_eq!(stored.history.map(|history| history.len()), Some(1));
     }
 
     /// A request goes to the task of the exchange, and never starts another:

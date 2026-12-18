@@ -14,15 +14,21 @@ Corpus: `scenarios/acts` of a2aproject/a2a-itk@15574694c7e1, a mirror of
 ## Live messages
 
 All three bindings serve `SendLiveMessage` and their clients open one (#658,
-#660). JSON-RPC and REST follow A2A#2592 at 6f38fc6b, which the corpus predates:
-a call that names a task is an uplink, answered with a `StreamResponse` that
-holds the task.
+#660). JSON-RPC and REST follow A2A#2592 at 875cc2b7: every call opens a
+downlink, and input to the task is a `SendMessage` with `returnImmediately`.
+The corpus predates it. Its runner sends each later request of an exchange as
+a second `SendLiveMessage` call and refuses the event stream that call is
+answered with, so the tests with such a request fail on JSON-RPC and REST. They
+are expected from the runner's source, not from a run. `STREAM-LIVE-014`, which
+the earlier rule failed, is expected to pass now: a request that names a task
+opens a downlink for it.
 
 | Test | A2A | Bindings | Level | Reason | Fixed by |
 | --- | --- | --- | --- | --- | --- |
-| `STREAM-LIVE-003` | 1.1 | jsonrpc, rest | should | the uplink answer is `{task: ...}`, as A2A#2592 says, and the test reads a bare Task | a corpus change |
+| `STREAM-LIVE-001` | 1.1 | jsonrpc, rest | must | the runner sends the later request as a second `SendLiveMessage` call, which opens a downlink, and refuses the stream | a runner change |
+| `STREAM-LIVE-002` | 1.1 | jsonrpc, rest | must | the runner sends the later requests as second `SendLiveMessage` calls, which open downlinks, and refuses the streams | a runner change |
+| `STREAM-LIVE-003` | 1.1 | jsonrpc, rest | should | the runner sends the later request as a second `SendLiveMessage` call and reads a bare Task as the acknowledgment, where a `SendMessage` answers `{task: ...}` | a corpus change |
 | `STREAM-LIVE-011` | 1.1 | all | should | the snapshot that opens a new task lacks the client's artifacts, which follow as events | a follow-up |
-| `STREAM-LIVE-014` | 1.1 | jsonrpc, rest | should | a request that names a task is an uplink answered with one JSON response, as A2A#2592 says, and the test expects a downlink | a corpus change |
 
 ## User artifacts
 

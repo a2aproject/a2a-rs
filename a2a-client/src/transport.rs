@@ -38,11 +38,9 @@ pub trait Transport: Send + Sync {
     /// default refuses: a transport serves it with a [`LiveSession`].
     ///
     /// gRPC serves it over one duplex stream. JSON-RPC and REST (§5.9) have
-    /// none, so the session's downlink is the response to a call that opens
-    /// one, and each later request is a call of its own. A first `request`
-    /// that names a task has no downlink of its own, so a `subscribe`
-    /// attaches one first. See [`LiveSession`] for what that means for the
-    /// session.
+    /// none, so the session's downlink is the response to the call that opens
+    /// it, and each later request is a `SendMessage` of its own. See
+    /// [`LiveSession`] for what that means for the session.
     #[cfg(feature = "unstable-1-1")]
     async fn send_live_message(
         &self,

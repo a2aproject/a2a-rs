@@ -30,7 +30,6 @@ use crate::writer::{
 };
 
 mod live;
-pub(crate) use live::{LiveCall, serve_call, unrecognised};
 
 const EXECUTION_BUFFER_CAPACITY: usize = 32;
 
@@ -1744,15 +1743,17 @@ pub trait RequestHandler: Send + Sync + 'static {
         Err(A2AError::method_not_found(a2a::methods::SEND_LIVE_MESSAGE))
     }
 
-    /// `SendLiveMessage` on a binding that carries each request of the
-    /// exchange on an HTTP call of its own (§5.9), for the call that opens a
-    /// downlink: `first` is a `subscribe`, or a `request` that names no task.
-    /// The stream returned is the downlink, which ends at a terminal state or
-    /// after a `Message` that created no task. A `first` the agent declines
-    /// is a downlink of that one `StreamError`.
+    /// `SendLiveMessage` on a binding with no duplex stream (§5.9): every call
+    /// opens a downlink. `first` is a `subscribe`, or a `request`, which
+    /// creates a task or, naming one, continues it as on a duplex stream. The
+    /// stream returned is the downlink, which ends at a terminal state or
+    /// after a `Message` that created no task. Input to the task goes in a
+    /// `SendMessage` of its own, with `returnImmediately`.
     ///
-    /// The call fails for the reasons [`send_live`](Self::send_live) does,
-    /// and for an authorization the caller fails.
+    /// A `first` the agent declines opens no stream: it fails the call like
+    /// any other, and so does a call that fails for the reasons
+    /// [`send_live`](Self::send_live) does, or for an authorization the caller
+    /// fails.
     ///
     /// The default is `MethodNotFound`: a handler opts in by implementing it,
     /// as a handler that wraps another forwards it.
@@ -1762,24 +1763,6 @@ pub trait RequestHandler: Send + Sync + 'static {
         first: StreamRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         let _ = (ctx, first);
-        Err(A2AError::method_not_found(a2a::methods::SEND_LIVE_MESSAGE))
-    }
-
-    /// The call of an HTTP binding that carries input (§5.9): a `request` that
-    /// names the task it applies to. The answer is the task once the request
-    /// is applied, or the `StreamError` that rejects it; the task's events
-    /// reach its downlinks, if there are any. `Err` is a `request` that could
-    /// not be read, which is rejected too, and a whole call that fails like an
-    /// [`open_live`](Self::open_live) call or for a task that does not exist.
-    ///
-    /// The default is `MethodNotFound`: a handler opts in by implementing it,
-    /// as a handler that wraps another forwards it.
-    async fn live_input(
-        &self,
-        ctx: &CallContext,
-        request: Result<StreamRequest, A2AError>,
-    ) -> Result<StreamResponse, A2AError> {
-        let _ = (ctx, request);
         Err(A2AError::method_not_found(a2a::methods::SEND_LIVE_MESSAGE))
     }
 
@@ -2827,14 +2810,6 @@ impl RequestHandler for DefaultRequestHandler {
         first: StreamRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
         self.live_downlink(ctx, first).await
-    }
-
-    async fn live_input(
-        &self,
-        ctx: &CallContext,
-        request: Result<StreamRequest, A2AError>,
-    ) -> Result<StreamResponse, A2AError> {
-        self.live_answer(ctx, request).await
     }
 
     async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {

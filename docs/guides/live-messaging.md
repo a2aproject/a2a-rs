@@ -123,8 +123,9 @@ task do on any stream. The task id in the declined line differs from run to run.
 - **Read the downlink.** The requests after the first are read once the downlink
   has yielded its first event, and a client that sends faster than it reads is
   slowed down, so a caller that never reads never gets its requests sent.
-- **A first request that the agent declines is one `StreamError`.** The session
-  then ends.
+- **A first request that the agent declines opens no session.** On JSON-RPC and
+  REST `send_live_message` fails with the error a unary call would have. On gRPC
+  and SLIM RPC the session opens, with that one `StreamError`, and then ends.
 - **The session ends when the task does.** The server ends the call at a terminal
   state with status OK. A request sent just before may not be applied.
 - **It needs 1.1 and a streaming agent.** A 1.0 caller is refused, with
@@ -139,9 +140,11 @@ task do on any stream. The task id in the declined line differs from run to run.
 
 gRPC and SLIM RPC carry the exchange as one duplex call. JSON-RPC and REST have no
 duplex stream, so the client makes the session of calls: the downlink is the
-response to a call that opens one, and each later request is a call of its own,
-sent in order. The same `LiveSession` code works on all of them, and the example's
-test runs it on JSON-RPC, REST and gRPC.
+response to the call that opens it, and each later request is a `SendMessage` of
+its own that returns at once, sent in order. A request the agent declines is the
+error of its call there, which the session shows as the same `StreamError`. The
+same `LiveSession` code works on all of them, and the example's test runs it on
+JSON-RPC, REST and gRPC.
 
 The server guide lists where the bindings differ, which is not repeated here: see
 "Where these bindings differ from gRPC" in

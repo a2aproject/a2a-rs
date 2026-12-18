@@ -260,35 +260,46 @@ caller is refused with `VersionNotSupportedError`.
 A `Message` that answers a later request is not delivered on the downlink.
 
 JSON-RPC (`SendLiveMessage`) and REST (`POST /message:live`) have no duplex
-stream (section 5.9), so each call carries one `StreamRequest`, and its payload
-decides how it is answered. A `subscribe`, or a `request` that names no task,
+stream (section 5.9), so each call carries one `StreamRequest`, and every call
 opens a downlink: the response is the stream of the task's events, under the
-rules above. A `request` that names a task is an uplink: the response is one
-`StreamResponse` that holds the `task` with the request applied, or the `error`
-that declines it, and the events it causes go to the downlinks. A payload that
-is missing or of an unknown kind is a single `error`. What the first bullet
-leaves to the call (a task that does not exist, an operation or a version the
-server does not serve) is the binding's own error response. A body that cannot
-be read at all is an invalid-params error.
+rules above. A `request` that names a task continues it, as on gRPC, and the
+downlink opens with the task with the request applied. Input to the task goes
+in a `SendMessage` of its own, with `returnImmediately`. The server decides on
+it before it responds: the response is the `Task` as the request left it, or
+the ordinary error, and the events it causes go to the downlinks. Nothing about
+it is a `StreamError`. What the first bullet above leaves to the call (a task
+that does not exist, an operation or a version the server does not serve) is the
+binding's own error response, and so is everything else that refuses the first
+request: the call opens no downlink.
 
 Where these bindings differ from gRPC:
 
-- An uplink to a task that is already terminal fails the call with
-  `UnsupportedOperationError`, as the specification lists it. On gRPC a later
-  request to such a task is a `StreamError`.
-- A `request` that does not convert, such as one with no `message`, is a body
-  that cannot be read, so it fails the call. On gRPC it is a `StreamError`.
-- Nothing paces an uplink against the downlinks: a downlink whose reader falls
+- A first request that the agent declines, or that a guard refuses, fails the
+  call with the error a unary call would have. On gRPC it is a `StreamError`.
+- A payload that is missing or of a kind the server does not know, and a
+  `request` that does not convert, such as one with no `message`, are bodies that
+  cannot be read: the call fails with an invalid-params error. On gRPC each is a
+  `StreamError`.
+- Input to a task that is already terminal fails with
+  `UnsupportedOperationError`, as for any `SendMessage`. On gRPC a later request
+  to such a task is a `StreamError`.
+- Nothing paces input against the downlinks: a downlink whose reader falls
   behind its task by more than the execution buffer ends with an internal error,
   as a `SubscribeToTask` stream does. The reader resumes with a `subscribe` and
   `lastSeenGeneration`. The client's session paces its own requests.
+- The default admission declines input to a task that runs with
+  `InvalidRequestError`. A2A#2592 asks for the temporary-unavailability error
+  of section 3.3.2 (HTTP 503, JSON-RPC -32603, gRPC `UNAVAILABLE`), which this
+  crate has no error for. An executor's `admit` decides on any input, and
+  declines with the error it chooses.
 - The route and the method exist in a default build too: a 1.0 caller is
   refused with `VersionNotSupportedError` (JSON-RPC -32009, REST 400), not with
   method not found.
 
-`RequestHandler::open_live` and `live_input` serve the two kinds of call, with
-the same checks as `send_live`. A handler that wraps another forwards them, as
-it forwards `send_live`; `DefaultRequestHandler` serves all three.
+`RequestHandler::open_live` serves the call that opens a downlink, with the same
+checks as `send_live`. A handler that wraps another forwards it, as it forwards
+`send_live`; `DefaultRequestHandler` serves both. Input is the `send_message` of
+the handler: no method of its own.
 
 ## The store
 

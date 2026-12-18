@@ -2,9 +2,10 @@
 // Copyright A2A Contributors (https://github.com/a2aproject)
 // SPDX-License-Identifier: Apache-2.0
 //! `SendLiveMessage` on JSON-RPC and REST (A2A 1.1, §5.9): the calls of an
-//! exchange on the wire, and the client's session over them. It lives in this
-//! crate because it is the one that depends on both ends. gRPC is tested in
-//! `live_message.rs`.
+//! exchange on the wire, and the client's session over them. Every live call
+//! opens a downlink, and input is a `SendMessage` that returns at once. It
+//! lives in this crate because it is the one that depends on both ends. gRPC is
+//! tested in `live_message.rs`.
 #![cfg(feature = "unstable-1-1")]
 
 use std::sync::Arc;
@@ -163,18 +164,34 @@ impl Server {
         task.unwrap().history.map_or(0, |history| history.len())
     }
 
-    /// One call of the live operation as `binding` spells it, for a caller at
+    /// One call of `operation` as `binding` spells it, for a caller at
     /// `version` that accepts `accept`.
-    async fn call(&self, binding: Binding, version: &str, accept: &str, body: Value) -> Reply {
+    async fn call(
+        &self,
+        binding: Binding,
+        operation: Operation,
+        (version, accept): (&str, &str),
+        body: Value,
+    ) -> Reply {
         let (uri, body) = match binding {
             Binding::JsonRpc => {
-                let call = json!({"jsonrpc": "2.0", "id": 7, "method": "SendLiveMessage"});
+                let call = json!({"jsonrpc": "2.0", "id": 7, "method": operation.method()});
                 let mut call = call;
                 call["params"] = body;
-                ("/rpc", call)
+                ("/rpc".to_owned(), call)
             }
-            Binding::Rest => ("/rest/message:live", body),
+            Binding::Rest => (format!("/rest/{}", operation.path()), body),
         };
+        self.post(binding, &uri, (version, accept), body).await
+    }
+
+    async fn post(
+        &self,
+        binding: Binding,
+        uri: &str,
+        (version, accept): (&str, &str),
+        body: Value,
+    ) -> Reply {
         let request = http::Request::builder()
             .method("POST")
             .uri(uri)
@@ -187,25 +204,46 @@ impl Server {
         Reply { binding, response }
     }
 
-    /// A REST call under the tenant `tenant` of the path.
-    async fn in_tenant(&self, tenant: &str, body: Value) -> Reply {
-        let request = http::Request::builder()
-            .method("POST")
-            .uri(format!("/rest/{tenant}/message:live"))
-            .header("content-type", "application/json")
-            .header("a2a-version", "1.1")
-            .body(Body::from(Value::to_string(&body)))
-            .unwrap();
-        let response = self.app.clone().oneshot(request).await.unwrap();
-        Reply {
-            binding: Binding::Rest,
-            response,
+    /// A REST call of `operation` under the tenant `tenant` of the path.
+    async fn in_tenant(&self, tenant: &str, operation: Operation, body: Value) -> Reply {
+        let uri = format!("/rest/{tenant}/{}", operation.path());
+        self.post(Binding::Rest, &uri, ("1.1", "application/json"), body)
+            .await
+    }
+
+    /// A call of the live operation, which opens a downlink, or fails.
+    async fn live(&self, binding: Binding, body: Value) -> Reply {
+        let version = ("1.1", "text/event-stream");
+        self.call(binding, Operation::Live, version, body).await
+    }
+
+    /// A `SendMessage` that carries input: it returns at once.
+    async fn send(&self, binding: Binding, body: Value) -> Reply {
+        let version = ("1.1", "application/json");
+        self.call(binding, Operation::Send, version, body).await
+    }
+}
+
+/// The two operations of the tests, as the bindings spell them.
+#[derive(Clone, Copy)]
+enum Operation {
+    Live,
+    Send,
+}
+
+impl Operation {
+    fn method(self) -> &'static str {
+        match self {
+            Operation::Live => "SendLiveMessage",
+            Operation::Send => "SendMessage",
         }
     }
 
-    /// A call that carries input, or one that cannot be read.
-    async fn input(&self, binding: Binding, body: Value) -> Reply {
-        self.call(binding, "1.1", "application/json", body).await
+    fn path(self) -> &'static str {
+        match self {
+            Operation::Live => "message:live",
+            Operation::Send => "message:send",
+        }
     }
 }
 
@@ -221,7 +259,7 @@ impl Reply {
         content_type.is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream"))
     }
 
-    /// The `StreamResponse` of a call answered with one.
+    /// The response of a call answered with one.
     async fn answer(self) -> Value {
         assert!(!self.is_stream());
         assert_eq!(self.response.status(), 200);
@@ -335,61 +373,58 @@ fn user(text: &str) -> Message {
     Message::new(Role::User, vec![Part::text(text)])
 }
 
-/// The JSON of a `request` payload: a message to `task_id`, if there is one.
-fn request(text: &str, task_id: Option<&str>) -> Value {
+/// The JSON of a `SendMessageRequest`: a message to `task_id`, if there is one.
+fn message(text: &str, task_id: Option<&str>) -> Value {
     let mut message = json!({"role": "ROLE_USER", "messageId": text, "parts": [{"text": text}]});
     if let Some(task_id) = task_id {
         message["taskId"] = json!(task_id);
     }
-    json!({"request": {"message": message}})
+    json!({"message": message})
+}
+
+/// The JSON of a `request` payload: a message to `task_id`, if there is one.
+fn request(text: &str, task_id: Option<&str>) -> Value {
+    json!({"request": message(text, task_id)})
+}
+
+/// The JSON of the input to `task_id`: a message that returns at once.
+fn input(text: &str, task_id: &str) -> Value {
+    let mut body = message(text, Some(task_id));
+    body["configuration"] = json!({"returnImmediately": true});
+    body
 }
 
 fn echo(event: &Value) -> Option<&str> {
     event["statusUpdate"]["status"]["message"]["parts"][0]["text"].as_str()
 }
 
-/// An uplink call to a task that has no downlink: one response, which holds
-/// the task as it is with the request applied, and nothing else. The call's
-/// role comes from its payload, whatever it accepts.
+/// Input to a task is a `SendMessage` that returns at once: its response holds
+/// the task as it is with the request applied, and nothing is on any downlink
+/// for it to be answered on.
 #[tokio::test]
-async fn an_uplink_needs_no_downlink_and_is_answered_with_the_task() {
+async fn an_input_is_a_send_message_that_returns_the_task() {
     let server = Server::start(true).await;
     for binding in BINDINGS {
         let task = server.start_task().await;
-        for (n, accept) in ["application/json", "text/event-stream"].iter().enumerate() {
-            let body = request(&format!("hello {n}"), Some(&task.id));
-            let answer = server
-                .call(binding, "1.1", accept, body)
-                .await
-                .answer()
-                .await;
-            assert_eq!(answer["task"]["id"], task.id.as_str(), "{binding:?}");
-            assert!(answer.get("error").is_none(), "{answer}");
-            let history = answer["task"]["history"].as_array().unwrap();
-            assert!(
-                history
-                    .iter()
-                    .any(|m| m["messageId"] == format!("hello {n}"))
-            );
-        }
+        let body = input("hello", &task.id);
+        let answer = server.send(binding, body).await.answer().await;
+        assert_eq!(answer["task"]["id"], task.id.as_str(), "{binding:?}");
+        let history = answer["task"]["history"].as_array().unwrap();
+        assert!(history.iter().any(|m| m["messageId"] == "hello"));
     }
 }
 
-/// A declined uplink is a `StreamError` in the response of its own call, and
-/// changes nothing.
+/// An input the agent declines is the ordinary error of the call, and changes
+/// nothing.
 #[tokio::test]
-async fn a_declined_uplink_is_a_stream_error_and_changes_nothing() {
+async fn a_declined_input_is_the_ordinary_error_and_changes_nothing() {
     let server = Server::start(true).await;
     for binding in BINDINGS {
         let task = server.start_task().await;
         let before = server.history(&task.id).await;
-        let body = request("reject this", Some(&task.id));
-        let answer = server.input(binding, body).await.answer().await;
-        let error = &answer["error"];
-        assert_eq!(error["code"], "INVALID_ARGUMENT", "{binding:?}");
-        assert_eq!(error["taskId"], task.id.as_str());
-        assert_eq!(error["referenceId"], "reject this");
-        assert!(answer.get("task").is_none());
+        let body = input("reject this", &task.id);
+        let failed = server.send(binding, body).await.failure().await;
+        assert_eq!(failed, "INVALID_PARAMS", "{binding:?}");
         assert_eq!(server.history(&task.id).await, before);
     }
 }
@@ -401,10 +436,11 @@ async fn a_caller_at_1_0_is_refused_before_anything_happens() {
     for binding in BINDINGS {
         let task = server.start_task().await;
         let before = server.history(&task.id).await;
-        let uplink = request("hello", Some(&task.id));
+        let continued = request("hello", Some(&task.id));
         let subscribe = json!({"subscribe": {"id": task.id}});
-        for body in [uplink, subscribe, request("hello", None), json!({})] {
-            let refused = server.call(binding, "1.0", "application/json", body).await;
+        for body in [continued, subscribe, request("hello", None)] {
+            let version = ("1.0", "text/event-stream");
+            let refused = server.call(binding, Operation::Live, version, body).await;
             assert_eq!(
                 refused.failure().await,
                 "VERSION_NOT_SUPPORTED",
@@ -415,24 +451,25 @@ async fn a_caller_at_1_0_is_refused_before_anything_happens() {
     }
 }
 
-/// A body with no payload, or one of a kind the server does not know, is a
-/// `StreamError` in a single response; one that cannot be read at all fails
-/// the call.
+/// A body with no payload, or one of a kind the server does not know, or one
+/// that cannot be read, fails the call as invalid.
 #[tokio::test]
-async fn a_payload_of_no_known_kind_is_rejected_in_a_single_response() {
+async fn a_payload_of_no_known_kind_fails_the_call() {
     let server = Server::start(true).await;
     for binding in BINDINGS {
-        for body in [json!({}), json!({"nope": {"id": "t"}})] {
-            let answer = server.input(binding, body).await.answer().await;
-            assert_eq!(answer["error"]["code"], "INVALID_ARGUMENT", "{binding:?}");
+        for body in [
+            json!({}),
+            json!({"nope": {"id": "t"}}),
+            json!({"request": 5}),
+        ] {
+            let failed = server.live(binding, body).await.failure().await;
+            assert_eq!(failed, "INVALID_PARAMS", "{binding:?}");
         }
-        let unreadable = server.input(binding, json!({"request": 5})).await;
-        assert_eq!(unreadable.failure().await, "INVALID_PARAMS", "{binding:?}");
     }
 }
 
 /// A task that does not exist, and an agent that does not stream, fail the
-/// call, whichever role it has.
+/// call, whichever kind of request opens it.
 #[tokio::test]
 async fn a_call_that_cannot_be_served_fails() {
     let server = Server::start(true).await;
@@ -442,7 +479,7 @@ async fn a_call_that_cannot_be_served_fails() {
     ];
     for binding in BINDINGS {
         for body in &missing {
-            let failed = server.input(binding, body.clone()).await.failure().await;
+            let failed = server.live(binding, body.clone()).await.failure().await;
             assert_eq!(failed, "TASK_NOT_FOUND", "{binding:?}");
         }
     }
@@ -450,41 +487,59 @@ async fn a_call_that_cannot_be_served_fails() {
     let server = Server::start(false).await;
     for binding in BINDINGS {
         for body in [request("hello", Some("t")), request("hello", None)] {
-            let failed = server.input(binding, body).await.failure().await;
+            let failed = server.live(binding, body).await.failure().await;
             assert_eq!(failed, "UNSUPPORTED_OPERATION", "{binding:?}");
         }
     }
 }
 
 /// A `request` that names no task opens a downlink for the task it creates,
-/// which carries what other callers' uplinks do, and ends with the task.
+/// which carries what other callers' input does, and ends with the task. A
+/// declined input is the error of its own call, and not on the downlink.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_downlink_carries_the_events_of_uplinks_and_ends_with_the_task() {
+async fn a_downlink_carries_the_events_of_inputs_and_ends_with_the_task() {
     let server = Server::start(true).await;
     for binding in BINDINGS {
-        let opened = server.input(binding, request("hello", None)).await;
+        let opened = server.live(binding, request("hello", None)).await;
         let mut downlink = opened.events();
         let task = downlink.event().await["task"].clone();
         let task_id = task["id"].as_str().unwrap();
         for n in 1..=2 {
-            let uplink = server.input(binding, request("again", Some(task_id))).await;
-            assert_eq!(uplink.answer().await["task"]["id"], task_id);
+            let body = input("again", task_id);
+            let answer = server.send(binding, body).await.answer().await;
+            assert_eq!(answer["task"]["id"], task_id);
             assert_eq!(downlink.echo().await, format!("echo:{n}"), "{binding:?}");
         }
-        // A rejection is the answer to its call, and not on the downlink.
-        let rejected = server
-            .input(binding, request("reject", Some(task_id)))
-            .await;
-        assert!(rejected.answer().await.get("error").is_some());
-        let done = server.input(binding, request("done", Some(task_id))).await;
+        let rejected = server.send(binding, input("reject", task_id)).await;
+        assert_eq!(rejected.failure().await, "INVALID_PARAMS");
+        let done = server.send(binding, input("done", task_id)).await;
         assert_eq!(done.answer().await["task"]["id"], task_id);
         loop {
             let event = downlink.event().await;
+            assert!(event.get("error").is_none(), "{event}");
             if event["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED" {
                 break;
             }
         }
         assert!(downlink.next().await.is_none(), "{binding:?}");
+    }
+}
+
+/// A `request` that names a task continues it, as on gRPC: the call opens a
+/// downlink, whose first event is the task with the request applied, and whose
+/// events follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_names_a_task_opens_a_downlink_for_it() {
+    let server = Server::start(true).await;
+    for binding in BINDINGS {
+        let task = server.start_task().await;
+        let opened = server.live(binding, request("hi", Some(&task.id))).await;
+        let mut downlink = opened.events();
+        let snapshot = downlink.event().await["task"].clone();
+        assert_eq!(snapshot["id"], task.id.as_str(), "{binding:?}");
+        let history = snapshot["history"].as_array().unwrap();
+        assert!(history.iter().any(|m| m["messageId"] == "hi"));
+        assert_eq!(downlink.echo().await, "echo:1", "{binding:?}");
     }
 }
 
@@ -497,27 +552,30 @@ async fn a_tenant_in_the_path_must_agree_with_the_request() {
     let mut agreeing = request("hello", None);
     agreeing["tenant"] = json!("acme");
     agreeing["request"]["tenant"] = json!("acme");
-    server.in_tenant("acme", agreeing).await.events();
-    let uplink = request("again", Some(&task.id));
-    let answer = server.in_tenant("acme", uplink).await.answer().await;
-    assert_eq!(answer["task"]["id"], task.id.as_str());
+    server
+        .in_tenant("acme", Operation::Live, agreeing)
+        .await
+        .events();
+    let body = input("again", &task.id);
+    let reply = server.in_tenant("acme", Operation::Send, body).await;
+    assert_eq!(reply.answer().await["task"]["id"], task.id.as_str());
 
     let mut bodies = [request("hello", None), request("hello", None)];
     bodies[0]["tenant"] = json!("other");
     bodies[1]["request"]["tenant"] = json!("other");
     let subscribe = json!({"subscribe": {"id": task.id, "tenant": "other"}});
     for body in bodies.into_iter().chain([subscribe]) {
-        let reply = server.in_tenant("acme", body).await;
+        let reply = server.in_tenant("acme", Operation::Live, body).await;
         assert!(!reply.is_stream());
         assert_eq!(reply.response.status(), 400);
     }
 }
 
-/// An uplink of artifact updates and no message names its task by them: its
+/// An input of artifact updates and no message names its task by them: its
 /// response holds the task, a task that does not exist fails the call, and an
-/// update that names none is a `StreamError`.
+/// update that names none is refused.
 #[tokio::test]
-async fn an_uplink_of_artifact_updates_names_its_task_by_them() {
+async fn an_input_of_artifact_updates_names_its_task_by_them() {
     let server = Server::start(true).await;
     let update = |task_id: &str, artifact_id: &str| {
         let artifact = json!({"artifactId": artifact_id, "parts": [{"text": "A"}]});
@@ -525,84 +583,65 @@ async fn an_uplink_of_artifact_updates_names_its_task_by_them() {
     };
     for binding in BINDINGS {
         let task = server.start_task().await;
-        let body = |task_id: &str| json!({"request": {"artifactUpdates": [update(task_id, "a1")]}});
-        let answer = server.input(binding, body(&task.id)).await.answer().await;
+        let body = |task_id: &str| {
+            let updates = json!([update(task_id, "a1")]);
+            json!({"artifactUpdates": updates, "configuration": {"returnImmediately": true}})
+        };
+        let answer = server.send(binding, body(&task.id)).await.answer().await;
         assert_eq!(answer["task"]["id"], task.id.as_str(), "{binding:?}");
         assert_eq!(answer["task"]["artifacts"][0]["artifactId"], "a1");
 
-        let missing = server.input(binding, body("missing")).await.failure().await;
+        let missing = server.send(binding, body("missing")).await.failure().await;
         assert_eq!(missing, "TASK_NOT_FOUND", "{binding:?}");
 
-        let answer = server.input(binding, body("")).await.answer().await;
-        assert_eq!(answer["error"]["code"], "INVALID_ARGUMENT", "{binding:?}");
-        assert!(answer.get("task").is_none());
+        let none = server.send(binding, body("")).await.failure().await;
+        assert_eq!(none, "INVALID_PARAMS", "{binding:?}");
     }
 }
 
-/// The tenant of a live call reaches the agent with each input: the one of the
-/// stream request, of its payload, and on REST of the path, on an uplink and
-/// on the call that opens a downlink.
+/// The tenant of a call reaches the agent with each input: the one of the
+/// request, and on REST of the path, on the call that carries input and on the
+/// call that opens a downlink.
 #[tokio::test]
 async fn the_tenant_of_a_call_reaches_the_agent() {
     let server = Server::start(true).await;
     let task = server.start_task().await;
-    let with = |text: &str, outer: Option<&str>, inner: Option<&str>| {
-        let mut body = request(text, Some(&task.id));
-        if let Some(outer) = outer {
-            body["tenant"] = json!(outer);
-        }
-        if let Some(inner) = inner {
-            body["request"]["tenant"] = json!(inner);
-        }
-        body
-    };
-    let calls = [
-        ("outer", with("outer", Some("t-outer"), None), "t-outer"),
-        ("inner", with("inner", None, Some("t-inner")), "t-inner"),
-        (
-            "both",
-            with("both", Some("t-both"), Some("t-both")),
-            "t-both",
-        ),
-    ];
     for binding in BINDINGS {
-        for (text, body, tenant) in &calls {
-            let text = format!("{text} {binding:?}");
-            let mut body = body.clone();
-            body["request"]["message"]["parts"] = json!([{"text": text}]);
-            let answer = server.input(binding, body).await.answer().await;
-            assert!(answer.get("task").is_some(), "{text}: {answer}");
-            assert_eq!(tenant_of(&text).await.as_deref(), Some(*tenant), "{text}");
-        }
+        let text = format!("in the request {binding:?}");
+        let mut body = input(&text, &task.id);
+        body["tenant"] = json!("t-request");
+        let answer = server.send(binding, body).await.answer().await;
+        assert!(answer.get("task").is_some(), "{text}: {answer}");
+        let tenant = tenant_of(&text).await;
+        assert_eq!(tenant.as_deref(), Some("t-request"), "{text}");
     }
-    let body = request("on the path", Some(&task.id));
-    server.in_tenant("acme", body).await.answer().await;
+    let body = input("on the path", &task.id);
+    let reply = server.in_tenant("acme", Operation::Send, body).await;
+    reply.answer().await;
     assert_eq!(tenant_of("on the path").await.as_deref(), Some("acme"));
 
     // The call that opens a downlink carries it to the task it creates.
     let mut opening = request("opened outer", None);
     opening["tenant"] = json!("t-open");
-    let mut downlink = server.input(Binding::JsonRpc, opening).await.events();
+    let mut downlink = server.live(Binding::JsonRpc, opening).await.events();
     let opened = downlink.event().await["task"]["id"].clone();
     let opened = format!("opened {}", opened.as_str().unwrap());
     assert_eq!(tenant_of(&opened).await.as_deref(), Some("t-open"));
 }
 
-/// A downlink whose opening request the agent declines is that rejection
-/// alone, and ends.
+/// A call whose opening request the agent declines opens no downlink: it fails
+/// with the error of the request.
 #[tokio::test]
-async fn a_declined_opening_is_the_only_event_of_its_downlink() {
+async fn a_declined_opening_fails_the_call() {
     let server = Server::start(true).await;
     for binding in BINDINGS {
         // The agent has no push notifications to configure.
         let mut body = request("hello", None);
         let hook = json!({"url": "https://example.com/hook"});
         body["request"]["configuration"] = json!({"taskPushNotificationConfig": hook});
-        let mut downlink = server.input(binding, body).await.events();
-        let error = downlink.event().await;
-        assert_eq!(error["error"]["code"], "FAILED_PRECONDITION", "{binding:?}");
-        assert_eq!(error["error"]["referenceId"], "hello");
-        assert!(downlink.next().await.is_none());
+        let reply = server.live(binding, body).await;
+        assert!(!reply.is_stream(), "{binding:?}");
+        assert_eq!(reply.failure().await, "PUSH_NOTIFICATION_NOT_SUPPORTED");
     }
 }
 
@@ -632,9 +671,9 @@ async fn echoes(session: &mut LiveSession, wanted: &str) {
     while said(&next(session).await) != Some(wanted) {}
 }
 
-/// Two clients share a task: the one that opened it has the downlink, and the
-/// other, whose first request names the task, is input with a downlink the
-/// session attaches. Each sees the effect of both, and the end of the task.
+/// Two clients share a task: the one that opened it has a downlink, and the
+/// other, whose first request names the task, opens one of its own. Each sees
+/// the effect of both, and the end of the task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_clients_see_each_others_input_until_the_task_ends() {
     let server = Server::start(true).await;
@@ -651,7 +690,10 @@ async fn two_clients_see_each_others_input_until_the_task_ends() {
             panic!("the downlink does not open with the task");
         };
         assert_eq!(snapshot.id, task.id, "{binding:?}");
-        // Its own first request is on both downlinks.
+        // Its own first request is in the task its downlink opens with, and its
+        // effect is on both.
+        let applied = snapshot.history.as_deref().unwrap_or_default();
+        assert!(applied.iter().any(|m| m.text() == Some("from the second")));
         echoes(&mut guest, "echo:1").await;
         echoes(&mut owner, "echo:1").await;
 
@@ -749,22 +791,19 @@ async fn a_session_rejects_a_later_request_that_is_not_for_its_task() {
     }
 }
 
-/// A first request that names a task and is rejected leaves a session of that
-/// rejection alone, which takes no more requests.
+/// A first request the agent declines opens no session: the call fails with
+/// the error a unary call would have.
 #[tokio::test]
-async fn a_first_request_the_agent_declines_ends_the_session_with_the_rejection() {
+async fn a_first_request_the_agent_declines_fails_to_open() {
     let server = Server::start(true).await;
     for binding in BINDINGS {
         let task = server.start_task().await;
         let client = server.client(binding);
         let reject = say("reject", Some(&task.id));
-        let mut session = client.send_live_message(&reject).await.unwrap();
-        let StreamResponse::Error(error) = next(&mut session).await else {
-            panic!("not a stream error");
-        };
-        assert_eq!(error.reference_id.as_deref(), Some("reject"), "{binding:?}");
-        assert!(session.send(say("one", None)).await.is_err());
-        assert!(session.next().await.is_none());
+        let error = client.send_live_message(&reject).await.err().unwrap();
+        assert_eq!(error.code, error_code::INVALID_PARAMS, "{binding:?}");
+        assert_eq!(error.message, "rejected");
+        assert_eq!(server.history(&task.id).await, 1);
     }
 }
 

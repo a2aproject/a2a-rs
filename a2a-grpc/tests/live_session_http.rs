@@ -289,10 +289,10 @@ async fn requests_reach_the_task_in_the_order_they_were_sent() {
     }
 }
 
-/// A first request with no message is input, as the server decides it: with
-/// no task to name, it is rejected, and the rejection is the whole session.
+/// A first request with no message and no task to name opens nothing: the
+/// server refuses it, and the call fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_first_request_with_no_message_and_no_task_is_rejected() {
+async fn a_first_request_with_no_message_and_no_task_fails_to_open() {
     let server = Server::start().await;
     for binding in BINDINGS {
         let artifact = Artifact::new("a", vec![Part::text("x")]);
@@ -300,12 +300,8 @@ async fn a_first_request_with_no_message_and_no_task_is_rejected() {
         let request = SendMessageRequest::from_artifact_updates(vec![update]);
         let first = StreamRequest::new(StreamRequestPayload::Request(request));
         let client = server.client(binding);
-        let mut session = client.send_live_message(&first).await.unwrap();
-        let items = read_to_the_end(&mut session).await;
-        let [Ok(StreamResponse::Error(rejected))] = &items[..] else {
-            panic!("{binding:?}: {items:?}");
-        };
-        assert_eq!(rejected.code, "INVALID_ARGUMENT", "{binding:?}");
+        let opened = client.send_live_message(&first).await;
+        assert!(opened.is_err(), "{binding:?}");
     }
 }
 

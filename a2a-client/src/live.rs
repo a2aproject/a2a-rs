@@ -21,23 +21,24 @@ use tokio::sync::mpsc;
 /// sends the others, and [`close_uplink`](Self::close_uplink) half-closes:
 /// the exchange goes on delivering until the task is terminal.
 ///
-/// On JSON-RPC and REST (§5.9) the downlink is the response to a call that
-/// opens one, and each request after the first is a call of its own:
+/// On JSON-RPC and REST (§5.9) the downlink is the response to the call that
+/// opens it, and each request after the first is a `SendMessage` of its own,
+/// with `returnImmediately`:
 ///
 /// - The session reads the downlink into a buffer of its own, whether or not
 ///   the caller polls it. The later requests are ordered calls, each sent once
 ///   the one before it is answered, and only while that buffer has room for
 ///   the events it causes: a caller that sends faster than it reads waits in
 ///   [`send`](Self::send) instead of lagging the task's channel on the server.
-/// - A first request that names a task is input with no downlink of its own:
-///   the session attaches one with a `subscribe` before the request goes in,
-///   so none of the events it causes is missed. The first event is then the
-///   `subscribe` snapshot, the task as it was before the request was applied.
-///   A first request that names none opens the downlink, and the first event
-///   is the task it creates.
+/// - Every first request opens the downlink, as on gRPC. One that names a task
+///   continues it, and the first event is the task with the request applied.
+///   One that names none creates a task, and the first event is that task. A
+///   first request the server refuses opens no session: the call fails with
+///   the error a unary call would have.
 /// - An accepted request is not answered on the downlink, whose events are
-///   those it causes. A rejection is, as on gRPC, and so is the failure of a
-///   call.
+///   those it causes. A rejection is, as on gRPC, as a `StreamError` with the
+///   `google.rpc.Code` of the error of the call, and so is the failure of a
+///   call that is not the request's own, such as a task that does not exist.
 /// - [`send`](Self::send) fails once the downlink has ended, and no request
 ///   is sent after that: one still waiting is dropped, and the outcome of a
 ///   call in flight is delivered before the end.

@@ -114,17 +114,6 @@ impl RequestHandler for Recorded {
         self.inner.open_live(ctx, first).await
     }
 
-    async fn live_input(
-        &self,
-        ctx: &CallContext,
-        request: Result<StreamRequest, A2AError>,
-    ) -> Result<StreamResponse, A2AError> {
-        if let Ok(request) = &request {
-            self.note(Seen::Live(ctx.version, request.clone()));
-        }
-        self.inner.live_input(ctx, request).await
-    }
-
     async fn get_task(&self, ctx: &CallContext, req: GetTaskRequest) -> Result<Task, A2AError> {
         self.note(Seen::Get(ctx.version, req.clone()));
         self.inner.get_task(ctx, req).await
@@ -1084,7 +1073,15 @@ async fn a_live_message_exchange_is_answered_message_by_message() {
         );
         assert!(!said.contains("task-finished"), "{said:?}");
 
-        // The messages were sent on the exchange, and it ended by cancel.
+        // The messages were sent on the exchange, which on JSON-RPC and REST
+        // is a `SendMessage` of each that returns at once, and it ended by
+        // cancel.
+        let returns_at_once = |req: &SendMessageRequest| {
+            req.configuration
+                .as_ref()
+                .and_then(|c| c.return_immediately)
+                == Some(true)
+        };
         let sent: Vec<_> = b
             .seen()
             .into_iter()
@@ -1097,6 +1094,10 @@ async fn a_live_message_exchange_is_answered_message_by_message() {
                         }
                         _ => None,
                     }
+                }
+                Seen::Send(version, req) if returns_at_once(&req) => {
+                    assert_eq!(version, A2AVersion::V1_1, "{transport}");
+                    req.message?.text().map(str::to_string)
                 }
                 _ => None,
             })
