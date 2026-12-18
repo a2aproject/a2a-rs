@@ -321,9 +321,6 @@ Three things in that signature are worth more than a skim:
 - **`get` returns `Option`, not an error, for a missing task.** Absence is a
   normal answer; an error means the store itself failed.
 
-`task_store::contract::check` runs these rules, a race between two writers
-among them, against a store; call it from a test of your own.
-
 ### Migrating a store from 0.6
 
 The trait changed so that a store without compare-and-swap no longer compiles:
@@ -342,6 +339,32 @@ The trait changed so that a store without compare-and-swap no longer compiles:
 is the one to start with: it is correct, and it loses every task when the process
 ends. Reach for a custom store when tasks must outlive a restart, or when more
 than one instance must see the same tasks.
+
+### Check your migrated store
+
+Run the write contract against the in-memory store first. From the repository
+root, run `cargo test -p a2a-server-lf --test task_store_contract`.
+
+```rust title="a2a-server/tests/task_store_contract.rs"
+--8<-- "a2a-server/tests/task_store_contract.rs:store-contract"
+```
+
+Copy the test into your crate and replace `InMemoryTaskStore::new` with a
+function or closure that returns your store. The suite calls it once per
+check. Use an isolated test database because the checks write tasks and
+leave them behind.
+
+Check these two failure modes during migration.
+
+- **Two writers both succeed.** They read the same version and save different
+  artifacts. Make the version check and the write one atomic operation. The
+  losing write must return `task_store::conflict`.
+- **An update from before cancellation succeeds.** Advance the version in the
+  same transaction that sets the task to `Canceled`. A writer holding the old
+  version must get a conflict even though the task is now terminal.
+
+Test `list` separately. The write contract does not check ordering or page
+tokens.
 
 ## Task listing and pagination
 
