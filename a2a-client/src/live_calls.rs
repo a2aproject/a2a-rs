@@ -108,8 +108,8 @@ pub(crate) async fn open<C: Calls>(
 /// Serves a session until its downlink ends or the caller leaves: reads the
 /// downlink into the `outbox`, and sends each request of the session as a
 /// call, one at a time, so they reach the task in order. What the downlink
-/// does not carry goes to the outbox in its place: the rejection of a request,
-/// and the failure of a call. `task_id` is the task the session is bound to,
+/// does not carry goes to the outbox in its place: the error of a request's
+/// call, as a `StreamError`. `task_id` is the task the session is bound to,
 /// which a session whose first request names none learns from the first task
 /// on the downlink.
 async fn serve<C: Calls>(
@@ -202,7 +202,7 @@ async fn post<C: Calls>(
         // Any answer that is not an error is the task, or a message, that
         // the request was applied to.
         Ok(_) => None,
-        Err(error) => Some(refused(&task_id, reference, error)),
+        Err(error) => Some(Ok(refused(&task_id, reference, error))),
     }
 }
 
@@ -249,37 +249,35 @@ fn bind(request: StreamRequest, task_id: &str) -> Result<SendMessageRequest, Box
     Ok(req)
 }
 
-/// What an error of a call that carries input leaves for the caller to read.
-/// What is wrong with the call itself, as on the server's side of a duplex
-/// stream, is the failure of the call: a task that does not exist, an
-/// operation or a version the server does not serve. The agent declining the
-/// request, or the task refusing it, is the request's own: a `StreamError`
-/// with the `google.rpc.Code` of the error, as the server writes it on a
-/// duplex stream.
-fn refused(task_id: &str, reference: Option<String>, error: A2AError) -> Item {
+/// What the session shows of an error of a call that carries input: a
+/// `StreamError` with the `google.rpc.Code` of the error, as the server writes
+/// it on a duplex stream, whatever the error is. The caller reads the same on
+/// every binding, a task that ended before the request arrived included.
+fn refused(task_id: &str, reference: Option<String>, error: A2AError) -> StreamResponse {
     use a2a::error_code::*;
     let code = match error.code {
-        TASK_NOT_FOUND | UNSUPPORTED_OPERATION | VERSION_NOT_SUPPORTED | METHOD_NOT_FOUND => {
-            return Err(error);
-        }
+        TASK_NOT_FOUND => "NOT_FOUND",
         TASK_NOT_CANCELABLE
         | PUSH_NOTIFICATION_NOT_SUPPORTED
+        | UNSUPPORTED_OPERATION
         | EXTENDED_CARD_NOT_CONFIGURED
-        | EXTENSION_SUPPORT_REQUIRED => "FAILED_PRECONDITION",
+        | EXTENSION_SUPPORT_REQUIRED
+        | VERSION_NOT_SUPPORTED => "FAILED_PRECONDITION",
         CONTENT_TYPE_NOT_SUPPORTED | PARSE_ERROR | INVALID_REQUEST | INVALID_PARAMS => {
             "INVALID_ARGUMENT"
         }
         INVALID_AGENT_RESPONSE | INTERNAL_ERROR => "INTERNAL",
         TASK_GENERATION_MISMATCH => "ABORTED",
+        METHOD_NOT_FOUND => "UNIMPLEMENTED",
         _ => "UNKNOWN",
     };
     let rejection = StreamError::new(code)
         .with_task_id(task_id)
         .with_message(error.message);
-    Ok(StreamResponse::Error(match reference {
+    StreamResponse::Error(match reference {
         Some(reference) => rejection.with_reference_id(reference),
         None => rejection,
-    }))
+    })
 }
 
 /// What a `StreamError` names of its request, as the server does: the
@@ -512,7 +510,11 @@ mod tests {
         for _ in 0..3 {
             session.send(request(None)).await.unwrap();
         }
-        assert_eq!(session.next().await.unwrap().unwrap_err().message, "gone");
+        let Some(Ok(StreamResponse::Error(gone))) = session.next().await else {
+            panic!("expected the failure as a StreamError");
+        };
+        assert_eq!(gone.code, "NOT_FOUND");
+        assert_eq!(gone.message.as_deref(), Some("gone"));
         assert_eq!(session.next().await.unwrap().unwrap(), rejection());
         let log = script.log();
         assert_eq!(log[0], Call::Downlink(request(None)));
@@ -624,8 +626,10 @@ mod tests {
 
         let error = session.send(say("b", None)).await.unwrap_err();
         assert_eq!(error.code, error_code::INVALID_REQUEST);
-        let outcome = session.next().await.unwrap();
-        assert_eq!(outcome.unwrap_err().message, "late failure");
+        let Some(Ok(StreamResponse::Error(outcome))) = session.next().await else {
+            panic!("expected the failure as a StreamError");
+        };
+        assert_eq!(outcome.message.as_deref(), Some("late failure"));
         assert!(session.next().await.is_none());
         assert_eq!(script.sent(), [input("a", "t")]);
     }
@@ -644,7 +648,10 @@ mod tests {
             session.next().await,
             Some(Ok(StreamResponse::Task(_)))
         ));
-        assert_eq!(session.next().await.unwrap().unwrap_err().message, "down");
+        let Some(Ok(StreamResponse::Error(outcome))) = session.next().await else {
+            panic!("expected the failure as a StreamError");
+        };
+        assert_eq!(outcome.message.as_deref(), Some("down"));
         drop(events);
         assert!(session.next().await.is_none());
     }
@@ -794,35 +801,31 @@ mod tests {
         assert_eq!(configuration.1.return_immediately, Some(true));
     }
 
-    /// What the server refuses a request that carries input with is the
-    /// request's own, a `StreamError` of the unary error's `google.rpc.Code`,
-    /// unless it is what is wrong with the call.
+    /// What an error of a call that carries input is shown as: the same
+    /// `StreamError` the server writes on a duplex stream for it.
     #[test]
-    fn a_refusal_is_the_requests_own_unless_it_fails_the_call() {
+    fn a_refusal_is_a_stream_error_of_the_code_of_the_error() {
         let cases = [
-            (error_code::INVALID_REQUEST, Some("INVALID_ARGUMENT")),
-            (error_code::INVALID_PARAMS, Some("INVALID_ARGUMENT")),
-            (error_code::TASK_NOT_CANCELABLE, Some("FAILED_PRECONDITION")),
-            (error_code::TASK_GENERATION_MISMATCH, Some("ABORTED")),
-            (error_code::INTERNAL_ERROR, Some("INTERNAL")),
-            (-32099, Some("UNKNOWN")),
-            (error_code::TASK_NOT_FOUND, None),
-            (error_code::UNSUPPORTED_OPERATION, None),
-            (error_code::VERSION_NOT_SUPPORTED, None),
-            (error_code::METHOD_NOT_FOUND, None),
+            (error_code::INVALID_REQUEST, "INVALID_ARGUMENT"),
+            (error_code::INVALID_PARAMS, "INVALID_ARGUMENT"),
+            (error_code::TASK_NOT_CANCELABLE, "FAILED_PRECONDITION"),
+            (error_code::TASK_GENERATION_MISMATCH, "ABORTED"),
+            (error_code::INTERNAL_ERROR, "INTERNAL"),
+            (-32099, "UNKNOWN"),
+            (error_code::TASK_NOT_FOUND, "NOT_FOUND"),
+            (error_code::UNSUPPORTED_OPERATION, "FAILED_PRECONDITION"),
+            (error_code::VERSION_NOT_SUPPORTED, "FAILED_PRECONDITION"),
+            (error_code::METHOD_NOT_FOUND, "UNIMPLEMENTED"),
         ];
         for (code, expected) in cases {
             let error = A2AError::new(code, "why");
-            match (refused("t", Some("m".into()), error), expected) {
-                (Err(error), None) => assert_eq!(error.code, code),
-                (Ok(StreamResponse::Error(rejected)), Some(expected)) => {
-                    assert_eq!(rejected.code, expected);
-                    assert_eq!(rejected.task_id.as_deref(), Some("t"));
-                    assert_eq!(rejected.reference_id.as_deref(), Some("m"));
-                    assert_eq!(rejected.message.as_deref(), Some("why"));
-                }
-                (other, _) => panic!("{code}: {other:?}"),
-            }
+            let StreamResponse::Error(rejected) = refused("t", Some("m".into()), error) else {
+                panic!("{code}: not a StreamError");
+            };
+            assert_eq!(rejected.code, expected, "{code}");
+            assert_eq!(rejected.task_id.as_deref(), Some("t"));
+            assert_eq!(rejected.reference_id.as_deref(), Some("m"));
+            assert_eq!(rejected.message.as_deref(), Some("why"));
         }
     }
 }

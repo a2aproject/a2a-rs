@@ -282,7 +282,11 @@ Where these bindings differ from gRPC:
   `StreamError`.
 - Input to a task that is already terminal fails with
   `UnsupportedOperationError`, as for any `SendMessage`. On gRPC a later request
-  to such a task is a `StreamError`.
+  to such a task is a `StreamError`, and the client's session shows the error of
+  that call as one.
+- A `SendMessage` with `returnImmediately` to a task that exists, at 1.1, is
+  answered with the task as the request left it, before the agent's first event
+  of the turn it starts. A 1.0 caller's waits for that event.
 - Nothing paces input against the downlinks: a downlink whose reader falls
   behind its task by more than the execution buffer ends with an internal error,
   as a `SubscribeToTask` stream does. The reader resumes with a `subscribe` and

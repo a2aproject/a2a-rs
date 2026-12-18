@@ -36,9 +36,9 @@ use tokio::sync::mpsc;
 ///   first request the server refuses opens no session: the call fails with
 ///   the error a unary call would have.
 /// - An accepted request is not answered on the downlink, whose events are
-///   those it causes. A rejection is, as on gRPC, as a `StreamError` with the
-///   `google.rpc.Code` of the error of the call, and so is the failure of a
-///   call that is not the request's own, such as a task that does not exist.
+///   those it causes. A request that fails is, as on gRPC, a `StreamError`
+///   with the `google.rpc.Code` of the error of its call, whatever the error:
+///   a task that has ended or does not exist included.
 /// - [`send`](Self::send) fails once the downlink has ended, and no request
 ///   is sent after that: one still waiting is dropped, and the outcome of a
 ///   call in flight is delivered before the end.

@@ -2754,8 +2754,20 @@ impl RequestHandler for DefaultRequestHandler {
             compat::apply_view(&mut task, view);
             SendMessageResponse::Task(compat::task(task, ctx.version))
         };
+        let returns_immediately = req
+            .configuration
+            .as_ref()
+            .and_then(|configuration| configuration.return_immediately)
+            .unwrap_or(false)
+            && compat::answers_at_once_for_a_task_that_exists(ctx.version);
         let (task_id, _, mut stream) = self
-            .start_execution(ctx, req.clone(), true, ClosePolicy::Turn, false)
+            .start_execution(
+                ctx,
+                req.clone(),
+                true,
+                ClosePolicy::Turn,
+                returns_immediately,
+            )
             .await?;
         let mut last_event = None;
 
@@ -7206,6 +7218,87 @@ mod tests {
         assert_eq!(handler.execution_manager.channels.len(), 1);
         drop(subscription);
         assert!(handler.execution_manager.channels.is_empty());
+    }
+
+    /// A turn that asks for input, and a next one that takes its time.
+    struct SlowSecondTurn;
+
+    impl crate::AgentExecutor for SlowSecondTurn {
+        fn execute(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            let waiting = ctx.stored_task.as_ref().map(|task| &task.status.state)
+                == Some(&TaskState::InputRequired);
+            Box::pin(stream::once(async move {
+                let state = if waiting {
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                    TaskState::Completed
+                } else {
+                    TaskState::InputRequired
+                };
+                Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
+                    ctx.task_id,
+                    ctx.context_id,
+                    TaskStatus::new(state),
+                )))
+            }))
+        }
+
+        fn cancel(
+            &self,
+            _ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            Box::pin(stream::empty())
+        }
+    }
+
+    /// Input to a task that awaits it is answered once the server has applied
+    /// it, not once the agent has produced its first event of the next turn.
+    #[tokio::test(start_paused = true)]
+    async fn test_send_message_return_immediately_on_a_task_awaiting_input_does_not_wait_for_the_agent()
+     {
+        let handler = DefaultRequestHandler::new(SlowSecondTurn, InMemoryTaskStore::new());
+        let task = task_awaiting_input(&handler).await;
+        let mut message = make_message();
+        message.message_id = "follow-up".into();
+        message.task_id = Some(task.id.clone());
+        message.context_id = Some(task.context_id.clone());
+        let request = SendMessageRequest::new(message)
+            .with_configuration(SendMessageConfiguration::default().with_return_immediately(true));
+
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handler.send_message(&context(A2AVersion::V1_1), request),
+        )
+        .await;
+
+        let response = answered.expect("the call waited for the agent").unwrap();
+        let SendMessageResponse::Task(task) = response else {
+            panic!("expected Task response");
+        };
+        let history = task.history.as_deref().unwrap_or_default();
+        assert!(history.iter().any(|m| m.message_id == "follow-up"));
+    }
+
+    /// A 1.0 caller's answer is what the agent's first event makes of the task.
+    #[tokio::test(start_paused = true)]
+    async fn test_send_message_return_immediately_at_1_0_waits_for_the_agent() {
+        let handler = DefaultRequestHandler::new(SlowSecondTurn, InMemoryTaskStore::new());
+        let task = task_awaiting_input(&handler).await;
+        let mut message = make_message();
+        message.task_id = Some(task.id.clone());
+        message.context_id = Some(task.context_id.clone());
+        let request = SendMessageRequest::new(message)
+            .with_configuration(SendMessageConfiguration::default().with_return_immediately(true));
+
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handler.send_message(&CallContext::default(), request),
+        )
+        .await;
+
+        assert!(answered.is_err());
     }
 
     #[tokio::test]

@@ -19,16 +19,16 @@ downlink, and input to the task is a `SendMessage` with `returnImmediately`.
 The corpus predates it. Its runner sends each later request of an exchange as
 a second `SendLiveMessage` call and refuses the event stream that call is
 answered with, so the tests with such a request fail on JSON-RPC and REST. They
-are expected from the runner's source, not from a run. `STREAM-LIVE-014`, which
-the earlier rule failed, is expected to pass now: a request that names a task
-opens a downlink for it.
+are measured: the runner reports that the SUT answered a later request of a
+live exchange with an event stream. `STREAM-LIVE-014`, which the earlier rule
+failed, passes now: a request that names a task opens a downlink for it.
 
 | Test | A2A | Bindings | Level | Reason | Fixed by |
 | --- | --- | --- | --- | --- | --- |
 | `STREAM-LIVE-001` | 1.1 | jsonrpc, rest | must | the runner sends the later request as a second `SendLiveMessage` call, which opens a downlink, and refuses the stream | a runner change |
 | `STREAM-LIVE-002` | 1.1 | jsonrpc, rest | must | the runner sends the later requests as second `SendLiveMessage` calls, which open downlinks, and refuses the streams | a runner change |
 | `STREAM-LIVE-003` | 1.1 | jsonrpc, rest | should | the runner sends the later request as a second `SendLiveMessage` call and reads a bare Task as the acknowledgment, where a `SendMessage` answers `{task: ...}` | a corpus change |
-| `STREAM-LIVE-011` | 1.1 | all | should | the snapshot that opens a new task lacks the client's artifacts, which follow as events | a follow-up |
+| `STREAM-LIVE-011` | 1.1 | all | should | the snapshot that opens a new task lacks the client's artifacts, which follow as events; on JSON-RPC and REST the runner also sends the later request as a second `SendLiveMessage` call and refuses the stream | a follow-up, and a runner change |
 
 ## User artifacts
 
@@ -47,8 +47,13 @@ runs of 2026-12-12 and 2026-12-13; "after" is #658 and #660, run on
 JSON-RPC and REST, and `CLIENT-PARSE-011` on gRPC. `PUSH-VER-003`, which failed
 on REST in the earlier run, passed on all three. No test was skipped.
 
-| Binding | 1.0 before | 1.0 after | 1.1 before | 1.1 after |
-| --- | --- | --- | --- | --- |
-| jsonrpc | 102/102 | 102/102 | 175/186 | 183/186 |
-| grpc | 89/89 | 89/89 | 160/181 | 179/181 |
-| rest | 95/95 | 95/95 | 165/178 | 174/178 |
+The change to A2A#2592 at 875cc2b7 (#746), run on 2026-12-18, moves JSON-RPC
+to 182/186 and REST to 173/178 at 1.1: `STREAM-LIVE-001` and `-002` fail again,
+because the runner sends a later request as a second `SendLiveMessage` call,
+and `STREAM-LIVE-014` passes. gRPC and 1.0 are as before.
+
+| Binding | 1.0 before | 1.0 after | 1.1 before | 1.1 after | 1.1 at #746 |
+| --- | --- | --- | --- | --- | --- |
+| jsonrpc | 102/102 | 102/102 | 175/186 | 183/186 | 182/186 |
+| grpc | 89/89 | 89/89 | 160/181 | 179/181 | 179/181 |
+| rest | 95/95 | 95/95 | 165/178 | 174/178 | 173/178 |

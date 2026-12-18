@@ -82,7 +82,9 @@ struct Server {
 
 impl Server {
     async fn start() -> Server {
-        let capabilities = AgentCapabilities::default().with_streaming(true);
+        let capabilities = AgentCapabilities::default()
+            .with_streaming(true)
+            .with_user_artifacts(true);
         let handler = DefaultRequestHandler::new(Echo, InMemoryTaskStore::new())
             .with_capabilities(capabilities)
             .with_protocol_versions([A2AVersion::V1_0, A2AVersion::V1_1]);
@@ -290,7 +292,7 @@ async fn requests_reach_the_task_in_the_order_they_were_sent() {
 }
 
 /// A first request with no message and no task to name opens nothing: the
-/// server refuses it, and the call fails.
+/// server refuses it as invalid, and the call fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_request_with_no_message_and_no_task_fails_to_open() {
     let server = Server::start().await;
@@ -300,8 +302,9 @@ async fn a_first_request_with_no_message_and_no_task_fails_to_open() {
         let request = SendMessageRequest::from_artifact_updates(vec![update]);
         let first = StreamRequest::new(StreamRequestPayload::Request(request));
         let client = server.client(binding);
-        let opened = client.send_live_message(&first).await;
-        assert!(opened.is_err(), "{binding:?}");
+        let refused = client.send_live_message(&first).await.err();
+        let code = refused.map(|error| error.code);
+        assert_eq!(code, Some(error_code::INVALID_PARAMS), "{binding:?}");
     }
 }
 

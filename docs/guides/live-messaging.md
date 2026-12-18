@@ -141,8 +141,9 @@ task do on any stream. The task id in the declined line differs from run to run.
 gRPC and SLIM RPC carry the exchange as one duplex call. JSON-RPC and REST have no
 duplex stream, so the client makes the session of calls: the downlink is the
 response to the call that opens it, and each later request is a `SendMessage` of
-its own that returns at once, sent in order. A request the agent declines is the
-error of its call there, which the session shows as the same `StreamError`. The
+its own that returns at once, sent in order. A request the server refuses is the
+error of its call there, which the session shows as the same `StreamError`,
+whatever the error. The
 same `LiveSession` code works on all of them, and the example's test runs it on
 JSON-RPC, REST and gRPC.
 

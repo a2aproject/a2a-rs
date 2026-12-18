@@ -47,6 +47,13 @@ pub fn checks_if_generation_match(version: A2AVersion) -> bool {
     version >= A2AVersion::V1_1
 }
 
+/// Whether a `returnImmediately` request for a task that exists is answered
+/// with the task as the request left it. A 1.0 caller's waits for the agent's
+/// first event.
+pub fn answers_at_once_for_a_task_that_exists(version: A2AVersion) -> bool {
+    version >= A2AVersion::V1_1
+}
+
 /// Whether the agent may take a message that arrives while a turn of its task
 /// runs (`AgentExecutor::admit`). A 1.0 caller's is refused as in progress.
 pub fn admits_input_while_running(version: A2AVersion) -> bool {

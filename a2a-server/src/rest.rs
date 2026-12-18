@@ -1967,12 +1967,12 @@ mod tests {
     async fn test_live_calls_that_cannot_be_served_fail_as_a2a_json() {
         let (handler, _) = CapturingHandler::new();
         let message = r#"{"role":"ROLE_USER","messageId":"m","taskId":"t","parts":[]}"#;
-        let uplink = format!(r#"{{"request":{{"message":{message}}}}}"#);
+        let request = format!(r#"{{"request":{{"message":{message}}}}}"#);
         let calls = [
             ("{not json", 400),
             ("{}", 400),
             (r#"{"subscribe":{"id":"t"}}"#, 501),
-            (uplink.as_str(), 501),
+            (request.as_str(), 501),
         ];
         for (body, status) in calls {
             let req = Request::builder()

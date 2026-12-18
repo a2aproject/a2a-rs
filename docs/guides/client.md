@@ -191,10 +191,10 @@ request opens the downlink, one that names a task included: its first event is
 the task with the request applied. A first request that the server refuses
 opens no session, so `send_live_message` fails with the error a unary call
 would have, where on gRPC the refusal is a `StreamError`. An accepted later
-request is answered by the events it causes. A later request the agent declines
-arrives on the downlink as a `StreamError`, as on gRPC, with the code of the
-error of the call; a call that fails for what is wrong with it, such as a task
-that does not exist, arrives as an `Err`. A later `subscribe`, a request for
+request is answered by the events it causes. A later request the server
+refuses, whatever the error, arrives on the downlink as a `StreamError`, as on
+gRPC, with the code of the error of the call: a task that has ended or does not
+exist included. A later `subscribe`, a request for
 another task and one that is not a message are rejected on the session, as they
 are on gRPC, with no call. The session reads the downlink whether or not the
 caller does, and sends a request only once the downlink has room for the events
