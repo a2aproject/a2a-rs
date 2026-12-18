@@ -200,8 +200,9 @@ needs the `unstable-1-1` feature and `DefaultRequestHandler::with_protocol_versi
   updates in list order, one generation each, in one write. A new task saves
   them with its first event, so a `Message` answer saves neither.
 - **They are the client's.** An artifact the client creates has `role` `User`.
-  The server sets each update's `taskId`, `contextId` and `generation`, whatever
-  the client sent.
+  An update may leave `taskId` and `contextId` empty, and the server fills in
+  the task's; one that names another task is refused with `InvalidParamsError`.
+  The client's `generation` is dropped.
 - **Artifacts alone continue a task.** A request with no message must name an
   existing task on every update. It runs the executor as a message does, with
   `ExecutorContext::message` unset.

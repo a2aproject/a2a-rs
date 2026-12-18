@@ -10,8 +10,24 @@ use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use tokio_stream::wrappers::ReceiverStream;
 
+pub mod migration;
+
 #[path = "quickstart/agent.rs"]
 pub mod quickstart;
+
+// The A2A 1.1 examples, which need the `unstable-1-1` feature.
+#[cfg(feature = "unstable-1-1")]
+pub mod admit;
+#[cfg(feature = "unstable-1-1")]
+pub mod conditional_updates;
+#[cfg(feature = "unstable-1-1")]
+pub mod live_messaging;
+#[cfg(feature = "unstable-1-1")]
+pub mod long_poll;
+#[cfg(feature = "unstable-1-1")]
+pub mod scaffold;
+#[cfg(feature = "unstable-1-1")]
+pub mod user_artifacts;
 
 // ---------------------------------------------------------------------------
 // EchoExecutor — shared across plain and TLS server examples

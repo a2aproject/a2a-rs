@@ -32,6 +32,31 @@ path = "src/helloworld_tls/server.rs"
 name = "helloworld-tls-client"
 path = "src/helloworld_tls/client.rs"
 
+[[bin]]
+name = "conditional-updates"
+path = "src/conditional_updates/main.rs"
+required-features = ["unstable-1-1"]
+
+[[bin]]
+name = "long-poll"
+path = "src/long_poll/main.rs"
+required-features = ["unstable-1-1"]
+
+[[bin]]
+name = "user-artifacts"
+path = "src/user_artifacts/main.rs"
+required-features = ["unstable-1-1"]
+
+[[bin]]
+name = "admit"
+path = "src/admit/main.rs"
+required-features = ["unstable-1-1"]
+
+[[bin]]
+name = "live-messaging"
+path = "src/live_messaging/main.rs"
+required-features = ["unstable-1-1"]
+
 [dependencies]
 a2a = { workspace = true }
 a2a-client = { workspace = true, features = ["rustls-tls"] }
@@ -49,10 +74,18 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 chrono = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+# --8<-- [start:features]
+# Serve and speak A2A 1.1, unstable until 1.1 is declared.
+unstable-1-1 = [
+    "a2a-client/unstable-1-1",
+    "a2a-grpc/unstable-1-1",
+    "a2a-server/unstable-1-1",
+]
+# --8<-- [end:features]
 
 [build-dependencies]
 rcgen = { workspace = true }
 time = { version = "0.3", features = ["std"] }
-
-[dev-dependencies]
-serde_json = { workspace = true }
