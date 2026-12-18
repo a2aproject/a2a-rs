@@ -13,7 +13,7 @@ path = "src/main.rs"
 a2a        = { package = "a2a-lf",        path = "../a2a" }
 # The agent serves A2A 1.1 as well as 1.0.
 a2a-server = { package = "a2a-server-lf", path = "../a2a-server", default-features = false, features = ["unstable-1-1"] }
-a2a-client = { package = "a2a-client-lf", path = "../a2a-client", default-features = false }
+a2a-client = { package = "a2a-client-lf", path = "../a2a-client", default-features = false, features = ["unstable-1-1"] }
 a2a-grpc   = { package = "a2a-grpc",      path = "../a2a-grpc",   default-features = false }
 a2a-pb     = { package = "a2a-pb",        path = "../a2a-pb" }
 

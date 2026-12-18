@@ -77,6 +77,8 @@ mod generation;
 pub mod jsonrpc;
 #[cfg(feature = "unstable-1-1")]
 mod live;
+#[cfg(feature = "unstable-1-1")]
+mod live_calls;
 pub mod middleware;
 mod push_config_compat;
 pub mod rest;

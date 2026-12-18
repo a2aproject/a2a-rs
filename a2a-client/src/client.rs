@@ -224,13 +224,14 @@ impl<T: Transport> A2AClient<T> {
 
     /// Opens a live exchange (`SendLiveMessage`, A2A 1.1, §3.1.12) with
     /// `first`, which binds it to a task: a `request` sends a message, a
-    /// `subscribe` attaches to a task. Needs a transport with a duplex
-    /// stream, and a client that speaks 1.1: a call that goes out as 1.0 is
-    /// refused with `UnsupportedOperationError`.
+    /// `subscribe` attaches to a task. A client that speaks 1.1 is needed: a
+    /// call that goes out as 1.0 is refused with `UnsupportedOperationError`.
     ///
-    /// A binding without a duplex stream (HTTP) can serve it as an uplink of
-    /// calls plus a `subscribe`, for a first `request` that names a task has
-    /// no downlink of its own.
+    /// gRPC, JSON-RPC and REST serve it. Without a duplex stream (JSON-RPC and
+    /// REST, §5.9) the downlink is the response to a call that opens one, and
+    /// each later request is a call of its own, which has the session wait,
+    /// as [`LiveSession`] says. The interceptors run once, for the opening: a
+    /// later request is sent with the parameters of that call.
     #[cfg(feature = "unstable-1-1")]
     pub async fn send_live_message(&self, first: &StreamRequest) -> Result<LiveSession, A2AError> {
         let params = self.apply_before(methods::SEND_LIVE_MESSAGE).await?;

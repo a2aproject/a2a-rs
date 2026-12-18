@@ -258,6 +258,37 @@ caller is refused with `VersionNotSupportedError`.
 
 A `Message` that answers a later request is not delivered on the downlink.
 
+JSON-RPC (`SendLiveMessage`) and REST (`POST /message:live`) have no duplex
+stream (section 5.9), so each call carries one `StreamRequest`, and its payload
+decides how it is answered. A `subscribe`, or a `request` that names no task,
+opens a downlink: the response is the stream of the task's events, under the
+rules above. A `request` that names a task is an uplink: the response is one
+`StreamResponse` that holds the `task` with the request applied, or the `error`
+that declines it, and the events it causes go to the downlinks. A payload that
+is missing or of an unknown kind is a single `error`. What the first bullet
+leaves to the call (a task that does not exist, an operation or a version the
+server does not serve) is the binding's own error response. A body that cannot
+be read at all is an invalid-params error.
+
+Where these bindings differ from gRPC:
+
+- An uplink to a task that is already terminal fails the call with
+  `UnsupportedOperationError`, as the specification lists it. On gRPC a later
+  request to such a task is a `StreamError`.
+- A `request` that does not convert, such as one with no `message`, is a body
+  that cannot be read, so it fails the call. On gRPC it is a `StreamError`.
+- Nothing paces an uplink against the downlinks: a downlink whose reader falls
+  behind its task by more than the execution buffer ends with an internal error,
+  as a `SubscribeToTask` stream does. The reader resumes with a `subscribe` and
+  `lastSeenGeneration`. The client's session paces its own requests.
+- The route and the method exist in a default build too: a 1.0 caller is
+  refused with `VersionNotSupportedError` (JSON-RPC -32009, REST 400), not with
+  method not found.
+
+`RequestHandler::open_live` and `live_input` serve the two kinds of call, with
+the same checks as `send_live`. A handler that wraps another forwards them, as
+it forwards `send_live`; `DefaultRequestHandler` serves all three.
+
 ## The store
 
 Every task the server keeps lives in a

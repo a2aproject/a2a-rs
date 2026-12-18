@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use a2a::*;
-use a2a_pb::protojson_conv::{self, ProtoJsonPayload};
+use a2a_pb::protojson_conv::{self, ProtoJsonPayload, ProtoJsonPayloadError};
 use axum::{
     Json,
     body::Bytes,
@@ -15,7 +15,7 @@ use axum::{
 use futures::{StreamExt, stream::BoxStream};
 use serde_json::Value;
 
-use crate::handler::RequestHandler;
+use crate::handler::{LiveCall, RequestHandler, serve_call, unrecognised};
 use crate::middleware::{
     CallContext, add_query_version, extract_service_params, negotiate_version,
 };
@@ -82,6 +82,10 @@ async fn handle_jsonrpc<H: RequestHandler>(
         Err(error) => return error_response(id, error),
     };
     let ctx = CallContext::new(method, params).with_version(version);
+
+    if method == methods::SEND_LIVE_MESSAGE {
+        return handle_live_request(&state, &ctx, &request).await;
+    }
 
     if methods::is_streaming(method) {
         return handle_streaming_request(&state, &ctx, &request).await;
@@ -253,6 +257,33 @@ async fn handle_streaming_request<H: RequestHandler>(
     }
 }
 
+/// `SendLiveMessage` (§9.4.9): the call's payload decides whether it is
+/// answered with an event stream or with one response.
+async fn handle_live_request<H: RequestHandler>(
+    state: &JsonRpcState<H>,
+    ctx: &CallContext,
+    request: &JsonRpcRequest,
+) -> axum::response::Response {
+    let id = request.id.clone();
+    let first = match protojson_conv::from_value::<StreamRequest>(params_or_empty(request)) {
+        Ok(first) => Ok(first),
+        // No payload, or a kind this server does not know: the request's own.
+        Err(ProtoJsonPayloadError::MissingPayload(_)) => Err(unrecognised()),
+        Err(e) => return error_response(id, invalid_params(e)),
+    };
+    let answer = match serve_call(&*state.handler, ctx, first).await {
+        Ok(LiveCall::Downlink(stream)) => {
+            return sse::sse_jsonrpc_stream(id, protojson_stream(stream)).into_response();
+        }
+        Ok(LiveCall::Answer(answer)) => protojson_value(answer.as_ref()),
+        Err(e) => Err(e),
+    };
+    match answer {
+        Ok(value) => Json(JsonRpcResponse::success(id, value)).into_response(),
+        Err(e) => error_response(id, e),
+    }
+}
+
 fn error_response(id: JsonRpcId, err: A2AError) -> axum::response::Response {
     let resp = JsonRpcResponse::error(id, err.to_jsonrpc_error());
     (StatusCode::OK, Json(resp)).into_response()
@@ -380,6 +411,26 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    /// A handler that does not serve a live exchange refuses both kinds of
+    /// call, as it refuses the call that is a whole exchange.
+    #[tokio::test]
+    async fn test_a_handler_without_live_messaging_refuses_both_kinds_of_call() {
+        let (handler, _) = CapturingHandler::new();
+        let message =
+            serde_json::json!({"role": "ROLE_USER", "messageId": "m", "taskId": "t", "parts": []});
+        let subscribe = serde_json::json!({"subscribe": {"id": "t"}});
+        let calls = [
+            subscribe,
+            serde_json::json!({"request": {"message": message}}),
+        ];
+        for params in calls {
+            let app = jsonrpc_router(handler.clone());
+            let response = post_jsonrpc(app, methods::SEND_LIVE_MESSAGE, params).await;
+            let error = response.error.expect("an error");
+            assert_eq!(error.code, -32601);
+        }
     }
 
     /// An unbounded body is read into memory; the limit rejects it at the

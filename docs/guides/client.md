@@ -158,11 +158,10 @@ A ping is sent only while a call or stream is open. A channel passed to
 
 ## Live messaging
 
-`A2AClient::send_live_message` opens an exchange on a transport with a duplex
-stream (gRPC and SLIM RPC) and returns a `LiveSession`. The session is a
-`Stream` of the downlink: the task's events, and a `StreamError` for each later
-request the agent declined. It ends when the server ends the call, at a
-terminal state.
+`A2AClient::send_live_message` opens an exchange and returns a `LiveSession`.
+The session is a `Stream` of the downlink: the task's events, and a
+`StreamError` for each later request the agent declined. It ends when the
+server ends the call, at a terminal state.
 
 ```rust
 let first = StreamRequest::new(StreamRequestPayload::Request(request));
@@ -178,11 +177,26 @@ A later request that names no task goes to the task the first request bound.
 A first request that the agent declines arrives as one `StreamError`, and the
 session then ends. The tenant of the interface the client selected replaces the
 tenant of every request. A client that speaks 1.0 is refused with
-`UnsupportedOperationError`, and a transport without a duplex stream refuses it
+`UnsupportedOperationError`, and a transport that cannot carry it refuses it
 too. A call the server refuses as a whole, such as a `subscribe` to a task that
-does not exist, fails `send_live_message` on gRPC. SLIM RPC has no reply before
-the first event, so there the session opens and the failure is the one `Err` it
-yields before it ends. It needs the `unstable-1-1` feature.
+does not exist, fails `send_live_message` on gRPC and on JSON-RPC and REST.
+SLIM RPC has no reply before the first event, so there the session opens and
+the failure is the one `Err` it yields before it ends. It needs the
+`unstable-1-1` feature.
+
+JSON-RPC and REST have no duplex stream, so the session is made of calls: the
+downlink is the response to a call that opens one, and each later request is a
+call of its own, sent in order. A first request that names a task has no
+downlink of its own, so a `subscribe` to that task is opened first and the
+request follows it. An accepted request is answered by the events it causes,
+and a `StreamError`, or a call that failed, arrives on the downlink. A later
+`subscribe`, a request for another task and one that is not a message are
+rejected on the session, as they are on gRPC, with no call. The session reads
+the downlink whether or not the caller does, and sends a request only once the
+downlink has room for the events it causes, so a caller that sends faster than
+it reads is slowed down. Once the downlink has ended, `send` fails, and a
+request still waiting is not sent. Interceptors run once, when the session
+opens: a later request reuses the params of the opening.
 
 ## A refused guard
 

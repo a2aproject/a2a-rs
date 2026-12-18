@@ -13,22 +13,16 @@ Corpus: `scenarios/acts` of a2aproject/a2a-itk@15574694c7e1, a mirror of
 
 ## Live messages
 
-gRPC serves `SendLiveMessage` and its client opens one (#658). The JSON-RPC and
-REST bindings do not yet (#660).
+All three bindings serve `SendLiveMessage` and their clients open one (#658,
+#660). JSON-RPC and REST follow A2A#2592 at 6f38fc6b, which the corpus predates:
+a call that names a task is an uplink, answered with a `StreamResponse` that
+holds the task.
 
 | Test | A2A | Bindings | Level | Reason | Fixed by |
 | --- | --- | --- | --- | --- | --- |
-| `STREAM-LIVE-001` | 1.1 | jsonrpc, rest | must | no live exchange | #660 |
-| `STREAM-LIVE-002` | 1.1 | jsonrpc, rest | must | no live exchange | #660 |
-| `STREAM-LIVE-003` | 1.1 | jsonrpc, rest | should | no live exchange | #660 |
-| `STREAM-LIVE-004` | 1.1 | jsonrpc, rest | must | no live exchange | #660 |
-| `STREAM-LIVE-009` | 1.1 | jsonrpc, rest | must | method not found instead of UnsupportedOperationError | #660 |
-| `STREAM-LIVE-010` | 1.1 | jsonrpc, rest | must | method not found instead of TaskNotFoundError | #660 |
-| `STREAM-LIVE-011` | 1.1 | all | should | grpc: the snapshot that opens a new task lacks the client's artifacts, which follow as events; jsonrpc, rest: no live exchange | #660, a follow-up |
-| `STREAM-LIVE-013` | 1.1 | jsonrpc, rest | must | no live exchange | #660 |
-| `STREAM-LIVE-014` | 1.1 | jsonrpc, rest | should | no live exchange | #660 |
-| `STREAM-LIVE-017` | 1.1 | jsonrpc, rest | must | no live exchange | #660 |
-| `CLIENT-PARSE-011` | 1.1 | all | must | the fixture is a JSON-RPC stream, which the client cannot send a live message over yet | #660 |
+| `STREAM-LIVE-003` | 1.1 | jsonrpc, rest | should | the uplink answer is `{task: ...}`, as A2A#2592 says, and the test reads a bare Task | a corpus change |
+| `STREAM-LIVE-011` | 1.1 | all | should | the snapshot that opens a new task lacks the client's artifacts, which follow as events | a follow-up |
+| `STREAM-LIVE-014` | 1.1 | jsonrpc, rest | should | a request that names a task is an uplink answered with one JSON response, as A2A#2592 says, and the test expects a downlink | a corpus change |
 
 ## User artifacts
 
@@ -40,13 +34,15 @@ REST bindings do not yet (#660).
 
 Passed of run, local runs with `ITK_ACTS_TRANSPORTS=jsonrpc,grpc,rest` and
 `ITK_ACTS_SPEC_VERSIONS=1.0,1.1`. "Before" is `dev-1.1` at aa6dc9f, from the
-runs of 2026-12-12 and 2026-12-13; "after" is #658, run on 2026-12-16. It fixes
-18 tests on gRPC: `STREAM-LIVE-001`, `-002`, `-004` to `-010` and `-012` to
-`-019`, and `PUSH-DELIV-004`. `PUSH-VER-003`, which failed on REST in the
-earlier run, passed on all three. No test was skipped.
+runs of 2026-12-12 and 2026-12-13; "after" is #658 and #660, run on
+2026-12-16. #658 fixes 18 tests on gRPC: `STREAM-LIVE-001`, `-002`, `-004` to
+`-010` and `-012` to `-019`, and `PUSH-DELIV-004`. #660 fixes `STREAM-LIVE-001`,
+`-002`, `-004`, `-009`, `-010`, `-013`, `-017` and `CLIENT-PARSE-011` on
+JSON-RPC and REST, and `CLIENT-PARSE-011` on gRPC. `PUSH-VER-003`, which failed
+on REST in the earlier run, passed on all three. No test was skipped.
 
 | Binding | 1.0 before | 1.0 after | 1.1 before | 1.1 after |
 | --- | --- | --- | --- | --- |
-| jsonrpc | 102/102 | 102/102 | 175/186 | 175/186 |
-| grpc | 89/89 | 89/89 | 160/181 | 178/181 |
-| rest | 95/95 | 95/95 | 165/178 | 166/178 |
+| jsonrpc | 102/102 | 102/102 | 175/186 | 183/186 |
+| grpc | 89/89 | 89/89 | 160/181 | 179/181 |
+| rest | 95/95 | 95/95 | 165/178 | 174/178 |
