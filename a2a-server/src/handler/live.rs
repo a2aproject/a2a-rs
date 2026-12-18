@@ -755,11 +755,15 @@ mod tests {
             req.message.as_mut().unwrap().task_id = Some(task.id.clone());
         }
         let mut downlink = handler.open_live(&v1_1(), named).await.unwrap();
-        let Some(Ok(StreamResponse::Task(opened))) = downlink.next().await else {
-            panic!("the downlink did not open with the task");
-        };
-        assert_eq!(opened.id, task.id);
-        assert_eq!(opened.history.unwrap().len(), 2);
+        let opened = downlink.next().await;
+        assert!(
+            matches!(
+                &opened,
+                Some(Ok(StreamResponse::Task(t)))
+                    if t.id == task.id && t.history.as_ref().is_some_and(|h| h.len() == 2)
+            ),
+            "{opened:?}"
+        );
     }
 
     /// A first request the server refuses opens no downlink: the call fails

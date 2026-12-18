@@ -473,10 +473,19 @@ mod tests {
 
     /// What the session shows for it.
     fn rejection() -> StreamResponse {
-        let error = StreamError::new("INVALID_ARGUMENT")
+        let message = "task execution is already in progress: t";
+        rejected("INVALID_ARGUMENT", message, Some("m"))
+    }
+
+    /// What the session shows for an error of a call that carries input to
+    /// task `t`.
+    fn rejected(code: &str, message: &str, reference: Option<&str>) -> StreamResponse {
+        let error = StreamError::new(code)
             .with_task_id("t")
-            .with_message("task execution is already in progress: t")
-            .with_reference_id("m");
+            .with_message(message);
+        let error = reference
+            .into_iter()
+            .fold(error, |error, id| error.with_reference_id(id));
         StreamResponse::Error(error)
     }
 
@@ -510,11 +519,8 @@ mod tests {
         for _ in 0..3 {
             session.send(request(None)).await.unwrap();
         }
-        let Some(Ok(StreamResponse::Error(gone))) = session.next().await else {
-            panic!("expected the failure as a StreamError");
-        };
-        assert_eq!(gone.code, "NOT_FOUND");
-        assert_eq!(gone.message.as_deref(), Some("gone"));
+        let gone = session.next().await.unwrap().unwrap();
+        assert_eq!(gone, rejected("NOT_FOUND", "gone", Some("m")));
         assert_eq!(session.next().await.unwrap().unwrap(), rejection());
         let log = script.log();
         assert_eq!(log[0], Call::Downlink(request(None)));
@@ -626,10 +632,8 @@ mod tests {
 
         let error = session.send(say("b", None)).await.unwrap_err();
         assert_eq!(error.code, error_code::INVALID_REQUEST);
-        let Some(Ok(StreamResponse::Error(outcome))) = session.next().await else {
-            panic!("expected the failure as a StreamError");
-        };
-        assert_eq!(outcome.message.as_deref(), Some("late failure"));
+        let outcome = session.next().await.unwrap().unwrap();
+        assert_eq!(outcome, rejected("NOT_FOUND", "late failure", Some("a")));
         assert!(session.next().await.is_none());
         assert_eq!(script.sent(), [input("a", "t")]);
     }
@@ -648,10 +652,8 @@ mod tests {
             session.next().await,
             Some(Ok(StreamResponse::Task(_)))
         ));
-        let Some(Ok(StreamResponse::Error(outcome))) = session.next().await else {
-            panic!("expected the failure as a StreamError");
-        };
-        assert_eq!(outcome.message.as_deref(), Some("down"));
+        let outcome = session.next().await.unwrap().unwrap();
+        assert_eq!(outcome, rejected("NOT_FOUND", "down", Some("a")));
         drop(events);
         assert!(session.next().await.is_none());
     }
@@ -746,12 +748,17 @@ mod tests {
         ];
         for (other, reference) in others {
             session.send(other).await.unwrap();
-            let Some(Ok(StreamResponse::Error(error))) = session.next().await else {
-                panic!("not rejected");
-            };
-            assert_eq!(error.code, "INVALID_ARGUMENT");
-            assert_eq!(error.task_id.as_deref(), Some("t"));
-            assert_eq!(error.reference_id.as_deref(), reference);
+            let event = session.next().await.unwrap().unwrap();
+            assert!(
+                matches!(
+                    &event,
+                    StreamResponse::Error(e)
+                        if e.code == "INVALID_ARGUMENT"
+                            && e.task_id.as_deref() == Some("t")
+                            && e.reference_id.as_deref() == reference
+                ),
+                "{event:?}"
+            );
         }
         assert_eq!(script.log().len(), 1);
     }
@@ -818,14 +825,15 @@ mod tests {
             (error_code::METHOD_NOT_FOUND, "UNIMPLEMENTED"),
         ];
         for (code, expected) in cases {
-            let error = A2AError::new(code, "why");
-            let StreamResponse::Error(rejected) = refused("t", Some("m".into()), error) else {
-                panic!("{code}: not a StreamError");
-            };
-            assert_eq!(rejected.code, expected, "{code}");
-            assert_eq!(rejected.task_id.as_deref(), Some("t"));
-            assert_eq!(rejected.reference_id.as_deref(), Some("m"));
-            assert_eq!(rejected.message.as_deref(), Some("why"));
+            let event = refused("t", Some("m".into()), A2AError::new(code, "why"));
+            assert_eq!(event, rejected(expected, "why", Some("m")), "{code}");
         }
+    }
+
+    /// A request that names no message and no artifact has no reference to give.
+    #[test]
+    fn a_refusal_of_a_request_with_no_reference_names_none() {
+        let event = refused("t", None, A2AError::invalid_request("why"));
+        assert_eq!(event, rejected("INVALID_ARGUMENT", "why", None));
     }
 }

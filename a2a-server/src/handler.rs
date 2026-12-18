@@ -7220,37 +7220,33 @@ mod tests {
         assert!(handler.execution_manager.channels.is_empty());
     }
 
-    /// A turn that asks for input, and a next one that takes its time.
-    struct SlowSecondTurn;
+    /// Asks for input on the first turn, and on the next never yields an event.
+    struct StallsOnInput(InputRequiredExecutor);
 
-    impl crate::AgentExecutor for SlowSecondTurn {
+    impl crate::AgentExecutor for StallsOnInput {
         fn execute(
             &self,
             ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            let waiting = ctx.stored_task.as_ref().map(|task| &task.status.state)
-                == Some(&TaskState::InputRequired);
-            Box::pin(stream::once(async move {
-                let state = if waiting {
-                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-                    TaskState::Completed
-                } else {
-                    TaskState::InputRequired
-                };
-                Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent::new(
-                    ctx.task_id,
-                    ctx.context_id,
-                    TaskStatus::new(state),
-                )))
-            }))
+            match ctx.stored_task.as_ref().map(|task| &task.status.state) {
+                Some(TaskState::InputRequired) => Box::pin(stream::pending()),
+                _ => self.0.execute(ctx),
+            }
         }
 
         fn cancel(
             &self,
-            _ctx: ExecutorContext,
+            ctx: ExecutorContext,
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-            Box::pin(stream::empty())
+            self.0.cancel(ctx)
         }
+    }
+
+    fn make_stalling_handler() -> DefaultRequestHandler {
+        let executor = InputRequiredExecutor {
+            cancel: Cancel::Cancels,
+        };
+        DefaultRequestHandler::new(StallsOnInput(executor), InMemoryTaskStore::new())
     }
 
     /// Input to a task that awaits it is answered once the server has applied
@@ -7258,7 +7254,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_send_message_return_immediately_on_a_task_awaiting_input_does_not_wait_for_the_agent()
      {
-        let handler = DefaultRequestHandler::new(SlowSecondTurn, InMemoryTaskStore::new());
+        let handler = make_stalling_handler();
         let task = task_awaiting_input(&handler).await;
         let mut message = make_message();
         message.message_id = "follow-up".into();
@@ -7274,17 +7270,23 @@ mod tests {
         .await;
 
         let response = answered.expect("the call waited for the agent").unwrap();
-        let SendMessageResponse::Task(task) = response else {
-            panic!("expected Task response");
-        };
-        let history = task.history.as_deref().unwrap_or_default();
-        assert!(history.iter().any(|m| m.message_id == "follow-up"));
+        assert!(matches!(
+            &response,
+            SendMessageResponse::Task(answer)
+                if answer.history.iter().flatten().any(|m| m.message_id == "follow-up")
+        ));
+        // The turn the call started is still there, and can be canceled.
+        let canceled = handler
+            .cancel_task(&CallContext::default(), CancelTaskRequest::new(task.id))
+            .await
+            .unwrap();
+        assert_eq!(canceled.status.state, TaskState::Canceled);
     }
 
     /// A 1.0 caller's answer is what the agent's first event makes of the task.
     #[tokio::test(start_paused = true)]
     async fn test_send_message_return_immediately_at_1_0_waits_for_the_agent() {
-        let handler = DefaultRequestHandler::new(SlowSecondTurn, InMemoryTaskStore::new());
+        let handler = make_stalling_handler();
         let task = task_awaiting_input(&handler).await;
         let mut message = make_message();
         message.task_id = Some(task.id.clone());
