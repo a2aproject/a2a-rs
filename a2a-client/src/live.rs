@@ -4,6 +4,7 @@
 //! The caller's end of a live exchange (`SendLiveMessage`, A2A 1.1, §3.1.12).
 
 use std::pin::Pin;
+use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use a2a::{A2AError, StreamRequest, StreamRequestPayload, StreamResponse};
@@ -45,7 +46,9 @@ use tokio::sync::mpsc;
 ///   opening, so a short-lived token can go stale on a long session.
 pub struct LiveSession {
     uplink: Option<mpsc::Sender<StreamRequest>>,
-    downlink: BoxStream<'static, Result<StreamResponse, A2AError>>,
+    // Behind a mutex only to make the session `Sync`: `send` takes `&self`, so
+    // a future that sends on a session is `Send` only if `&LiveSession` is.
+    downlink: Mutex<BoxStream<'static, Result<StreamResponse, A2AError>>>,
     tenant: Option<String>,
 }
 
@@ -58,7 +61,7 @@ impl LiveSession {
     ) -> Self {
         LiveSession {
             uplink: Some(uplink),
-            downlink,
+            downlink: Mutex::new(downlink),
             tenant: None,
         }
     }
@@ -107,7 +110,11 @@ impl Stream for LiveSession {
     type Item = Result<StreamResponse, A2AError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.downlink.as_mut().poll_next(cx)
+        let downlink = self.downlink.get_mut();
+        downlink
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .poll_next(cx)
     }
 }
 
@@ -152,6 +159,18 @@ mod tests {
         let (session, mut requests) = open_session(4);
         session.send(request("caller-chosen")).await.unwrap();
         assert_eq!(requests.recv().await.unwrap(), request("caller-chosen"));
+    }
+
+    /// A future that sends on a session is `Send`, so an agent can drive an
+    /// exchange from a task it spawns.
+    #[tokio::test]
+    async fn a_session_can_send_from_a_send_future() {
+        fn is_send<T: Send>(_: &T) {}
+        let (session, mut requests) = open_session(1);
+        let sending = async move { session.send(request("t")).await };
+        is_send(&sending);
+        sending.await.unwrap();
+        assert_eq!(requests.recv().await.unwrap(), request("t"));
     }
 
     /// Half-closing twice is the same as once, and a request after it is

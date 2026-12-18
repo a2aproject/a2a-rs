@@ -41,6 +41,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    prost_build::compile_protos(&[format!("{proto_dir}/instruction.proto")], &[proto_dir])?;
+    // The vendored protoc, as in a2a-pb, so a build needs none installed.
+    let mut config = prost_build::Config::new();
+    if std::env::var_os("PROTOC").is_none() {
+        config.protoc_executable(protoc_bin_vendored::protoc_bin_path()?);
+    }
+    config.compile_protos(&[format!("{proto_dir}/instruction.proto")], &[proto_dir])?;
     Ok(())
 }
