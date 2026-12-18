@@ -99,6 +99,8 @@ struct LiveExchange {
     outbox: Option<mpsc::Sender<Item>>,
     /// The outbox as the pump holds it, which a request waits for room in.
     pace: Option<mpsc::WeakSender<Item>>,
+    /// Asks the pump to move the events published so far to the outbox.
+    settle: Option<mpsc::Sender<oneshot::Sender<()>>>,
     /// Fires when the downlink has yielded its first event.
     opened: Option<oneshot::Receiver<()>>,
 }
@@ -116,6 +118,7 @@ impl LiveExchange {
             answered_overflow: false,
             outbox: Some(outbox),
             pace: None,
+            settle: None,
             opened: Some(opened),
         };
         (exchange, downlink(events, queue, opens))
@@ -130,7 +133,9 @@ impl LiveExchange {
         if !bound.opens_with_task {
             self.opened = None;
         }
-        tokio::spawn(pump(bound.events, outbox));
+        let (settle, settles) = mpsc::channel(1);
+        self.settle = Some(settle);
+        tokio::spawn(pump(bound.events, outbox, settles));
     }
 
     /// Queues `error` for the caller, without waiting for it to read.
@@ -218,8 +223,9 @@ impl LiveExchange {
                 Some(Ok(request)) => {
                     let reference = request_reference(&request);
                     let input = handler.exchange_input(&self.ctx, &task_id, request).await;
-                    if let Err(error) = input {
-                        self.reject(rejection(Some(&task_id), reference, error));
+                    match input {
+                        Ok(_) => self.settle().await,
+                        Err(error) => self.reject(rejection(Some(&task_id), reference, error)),
                     }
                 }
                 Some(Err(error)) => self.reject(rejection(Some(&task_id), None, error)),
@@ -249,19 +255,50 @@ impl LiveExchange {
             room = outbox.reserve_many(OUTBOX_HEADROOM) => room.is_ok(),
         }
     }
+
+    /// Waits until the pump has moved the events a request published to the
+    /// outbox, so the next request is paced by what the caller has yet to
+    /// read. Otherwise a pump that falls behind lets the task's broadcast
+    /// buffer overflow, which ends the downlink.
+    async fn settle(&self) {
+        let Some(settle) = &self.settle else { return };
+        let (done, settled) = oneshot::channel();
+        if settle.send(done).await.is_ok() {
+            tokio::select! {
+                biased;
+                _ = self.rejections.closed() => {}
+                _ = settled => {}
+            }
+        }
+    }
 }
 
 /// Moves the task's `events` to the `outbox`, as fast as the caller lets it.
-async fn pump(mut events: Downlink, outbox: mpsc::Sender<Item>) {
+/// On a `settles` request it first moves what is already published.
+async fn pump(
+    mut events: Downlink,
+    outbox: mpsc::Sender<Item>,
+    mut settles: mpsc::Receiver<oneshot::Sender<()>>,
+) {
     loop {
-        let item = tokio::select! {
+        tokio::select! {
             biased;
             _ = outbox.closed() => return,
-            item = events.next() => item,
-        };
-        let Some(item) = item else { return };
-        // A send that fails is a caller that has left, which the next turn sees.
-        let _ = outbox.send(item).await;
+            Some(settled) = settles.recv() => {
+                while let Some(item) = events.next().now_or_never() {
+                    let Some(item) = item else { return };
+                    if outbox.send(item).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = settled.send(());
+            }
+            item = events.next() => {
+                let Some(item) = item else { return };
+                // A send that fails is a caller that has left, which the next turn sees.
+                let _ = outbox.send(item).await;
+            }
+        }
     }
 }
 
@@ -663,6 +700,30 @@ pub(crate) async fn serve_call<H: RequestHandler>(
 mod tests {
     use super::*;
     use crate::task_store::InMemoryTaskStore;
+
+    /// What was published before a settle is in the outbox when it returns,
+    /// though the pump has not run since.
+    #[tokio::test]
+    async fn the_pump_moves_what_is_published_before_it_settles() {
+        let (source, published) = mpsc::unbounded_channel::<Item>();
+        let events = tokio_stream::wrappers::UnboundedReceiverStream::new(published).boxed();
+        let (outbox, mut queue) = mpsc::channel(OUTBOX_CAPACITY);
+        let (settle, settles) = mpsc::channel(1);
+        tokio::spawn(pump(events, outbox, settles));
+        for number in 0..10 {
+            source
+                .send(Err(A2AError::invalid_params(number.to_string())))
+                .unwrap();
+        }
+        let (done, settled) = oneshot::channel();
+        settle.send(done).await.unwrap();
+        settled.await.unwrap();
+        for number in 0..10 {
+            let event = queue.try_recv().unwrap();
+            assert_eq!(event.unwrap_err().message, number.to_string());
+        }
+        assert!(queue.try_recv().is_err());
+    }
 
     /// Works, until canceled, and takes every input live.
     struct Idle;
