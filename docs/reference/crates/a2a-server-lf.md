@@ -16,6 +16,10 @@ JSON-RPC and REST bindings as axum routers.
 
 The [server guide](../../guides/server.md) walks through these.
 
+The crate enables only the axum features it uses. An application that calls
+`axum::serve` depends on `axum` itself with `http1`, which axum's default
+features include.
+
 ## Feature flags
 
 | Feature | Default | What it does |

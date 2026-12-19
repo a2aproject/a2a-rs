@@ -39,7 +39,7 @@ rustls-tls = ["a2a-client/rustls-tls", "reqwest/rustls"]
 [dev-dependencies]
 a2a-server = { workspace = true }
 assert_cmd = "2"
-axum = { workspace = true }
+axum = { workspace = true, features = ["http1"] }
 base64 = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }

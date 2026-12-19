@@ -58,7 +58,7 @@ async-trait = "0.1"
 pin-project-lite = "0.2"
 
 # HTTP
-axum = { version = "0.8", features = ["macros"] }
+axum = { version = "0.8", default-features = false, features = ["json", "original-uri", "query", "tokio", "macros"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "charset", "http2", "system-proxy", "query"] }
 tower = { version = "0.5", features = ["util"] }
 http = "1"

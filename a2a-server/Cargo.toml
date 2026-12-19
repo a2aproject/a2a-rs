@@ -53,5 +53,6 @@ rustls-no-provider = [
 fuzzing = []
 
 [dev-dependencies]
+axum = { workspace = true, features = ["http1"] }
 http-body-util = "0.1"
 rustls = { workspace = true }

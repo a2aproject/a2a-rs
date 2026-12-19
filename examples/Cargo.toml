@@ -44,7 +44,7 @@ tonic-tls = { workspace = true, features = ["rustls"] }
 async-trait = { workspace = true }
 reqwest = { workspace = true, features = ["rustls"] }
 futures = { workspace = true }
-axum = { workspace = true }
+axum = { workspace = true, features = ["http1"] }
 tonic = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
