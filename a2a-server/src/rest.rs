@@ -413,8 +413,13 @@ async fn handle_cancel_task_inner<H: RequestHandler>(
     body: Bytes,
 ) -> axum::response::Response {
     // Reject non-JSON media types before parsing. A cancel with no
-    // Content-Type is a CORS simple request, so it is refused too.
-    if !is_json_content_type(headers) {
+    // Content-Type is a CORS simple request, so it is refused too, unless it has
+    // no body and names `A2A-Version`: that header is not CORS-safelisted, so a
+    // browser must preflight it, and the SDK clients cancel this way.
+    let bodyless = body.is_empty()
+        && !headers.contains_key(header::CONTENT_TYPE)
+        && headers.contains_key("a2a-version");
+    if !is_json_content_type(headers) && !bodyless {
         return rest_error_response(A2AError::content_type_not_supported());
     }
 
@@ -2823,8 +2828,6 @@ mod encoded_task_action_regression {
             ("/tasks/t1:cancel", Some("text/plain"), ""),
             ("/tasks/t1/cancel", Some("text/plain"), r#"{"metadata":{}}"#),
             ("/tasks/t1/cancel", None, r#"{"metadata":{}}"#),
-            ("/tasks/t1:cancel", None, ""),
-            ("/tasks/t1/cancel", None, ""),
         ] {
             let (handler, _) = CapturingHandler::new();
             let mut builder = Request::builder()
@@ -2879,6 +2882,69 @@ mod encoded_task_action_regression {
                 handler.take_id("cancel_task").as_deref(),
                 Some("t1"),
                 "ct={ct:?} body={body:?}"
+            );
+        }
+    }
+
+    /// A bodyless cancel with no `Content-Type` is allowed only with the
+    /// `A2A-Version` header, which a browser cannot add to a CORS simple request.
+    /// The query form of the version, which a cross-origin page can add, is not
+    /// enough.
+    #[tokio::test]
+    async fn test_bodyless_cancel_needs_the_version_header() {
+        for path in ["/tasks/t1:cancel", "/tasks/t1/cancel"] {
+            for (query, header, accepted) in [
+                ("", true, true),
+                ("?A2A-Version=1.0", false, false),
+                ("?A2A-Version=1.0", true, true),
+            ] {
+                let (handler, _) = CapturingHandler::new();
+                let mut builder = Request::builder()
+                    .uri(format!("{path}{query}"))
+                    .method("POST");
+                if header {
+                    builder = builder.header("a2a-version", "1.0");
+                }
+                let req = builder.body(Body::empty()).unwrap();
+                let resp = rest_router(handler.clone()).oneshot(req).await.unwrap();
+                let label = format!("path={path} query={query:?} header={header}");
+                assert_eq!(
+                    handler.take_id("cancel_task").is_some(),
+                    accepted,
+                    "{label}"
+                );
+                if !accepted {
+                    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{label}");
+                    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                    let json: Value = serde_json::from_slice(&bytes).unwrap();
+                    let reason = &json["error"]["details"][0]["reason"];
+                    assert_eq!(reason, "CONTENT_TYPE_NOT_SUPPORTED", "{label}");
+                }
+            }
+        }
+    }
+
+    /// The handlers that take `Json<Value>` answer a missing or non-JSON
+    /// `Content-Type` as the cancel handler does.
+    #[tokio::test]
+    async fn test_json_post_handlers_answer_a_missing_content_type_as_unsupported() {
+        for ct in [None, Some("text/plain")] {
+            let (handler, _) = CapturingHandler::new();
+            let mut builder = Request::builder()
+                .uri("/message:send")
+                .method("POST")
+                .header("a2a-version", "1.0");
+            if let Some(ct) = ct {
+                builder = builder.header("content-type", ct);
+            }
+            let req = builder.body(Body::from("{}")).unwrap();
+            let resp = rest_router(handler).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "ct={ct:?}");
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                json["error"]["details"][0]["reason"], "CONTENT_TYPE_NOT_SUPPORTED",
+                "ct={ct:?}"
             );
         }
     }
