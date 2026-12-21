@@ -12,7 +12,7 @@ use axum::{
         OriginalUri, Path, Query, Request, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -167,6 +167,10 @@ pub fn rest_router<H: RequestHandler>(handler: Arc<H>) -> axum::Router {
             "/{tenant}/extendedAgentCard",
             axum::routing::get(handle_get_extended_agent_card::<H>),
         )
+        // Unmatched paths and methods answer in the same google.rpc.Status
+        // shape as every other HTTP+JSON error (§11.6).
+        .fallback(handle_route_not_found)
+        .method_not_allowed_fallback(handle_method_not_allowed)
         .route_layer(axum::middleware::from_fn(validate_protocol_version))
         .layer(axum::extract::DefaultBodyLimit::max(
             crate::jsonrpc::MAX_REQUEST_BODY_BYTES,
@@ -182,6 +186,32 @@ async fn validate_protocol_version(request: Request, next: Next) -> Response {
         Ok(()) => next.run(request).await,
         Err(error) => rest_error_response(error),
     }
+}
+
+/// An unknown path has no A2A error type of its own. The envelope uses the
+/// HTTP status as its code with NOT_FOUND as its status, and a distinct
+/// ROUTE_NOT_FOUND reason so a client can tell it from a task that is
+/// missing.
+async fn handle_route_not_found(OriginalUri(uri): OriginalUri) -> Response {
+    rest_http_error_response(
+        StatusCode::NOT_FOUND,
+        "NOT_FOUND",
+        "ROUTE_NOT_FOUND",
+        format!("route not found: {}", uri.path()),
+    )
+}
+
+/// The path matched but the method did not. The router sets the Allow header
+/// from the methods the path serves. UNIMPLEMENTED is the gRPC status of the
+/// METHOD_NOT_FOUND JSON-RPC error, and METHOD_NOT_ALLOWED names the HTTP
+/// level failure.
+async fn handle_method_not_allowed(method: Method, OriginalUri(uri): OriginalUri) -> Response {
+    rest_http_error_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "UNIMPLEMENTED",
+        "METHOD_NOT_ALLOWED",
+        format!("method not allowed: {method} {}", uri.path()),
+    )
 }
 
 /// The path of a task route; `tenant` is set on its `/{tenant}/…` binding.
@@ -673,9 +703,16 @@ fn parse_create_push_config_request(
 
 /// A body over `DefaultBodyLimit` keeps axum's 413; any other body the `Json`
 /// extractor rejects is an invalid request body like an undecodable one.
+/// The 413 carries the same google.rpc.Status body as every other error:
+/// RESOURCE_EXHAUSTED with a PAYLOAD_TOO_LARGE reason.
 fn json_rejection_response(rejection: JsonRejection) -> axum::response::Response {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        return rejection.into_response();
+        return rest_http_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "RESOURCE_EXHAUSTED",
+            "PAYLOAD_TOO_LARGE",
+            rejection.body_text(),
+        );
     }
     rest_payload_error_response(rejection.body_text())
 }
@@ -710,6 +747,32 @@ fn rest_error_response(err: A2AError) -> axum::response::Response {
     // Every official client reads an error from it: Go and .NET accept
     // either JSON type, and Java, Python and this crate's client parse the
     // body whatever its type.
+    with_content_type((status, Json(body)).into_response(), "application/a2a+json")
+}
+
+/// Builds the google.rpc.Status envelope for an HTTP level failure that the
+/// A2A error table does not name. The caller chooses the HTTP status, the gRPC
+/// status name and the ErrorInfo reason; the timestamp metadata matches the
+/// envelope every other REST error carries.
+fn rest_http_error_response(
+    status: StatusCode,
+    grpc_status: &'static str,
+    reason: &'static str,
+    message: impl Into<String>,
+) -> axum::response::Response {
+    let metadata = HashMap::from([("timestamp".to_string(), a2a::format_timestamp(&Utc::now()))]);
+    let body = RestErrorEnvelope {
+        error: RestErrorStatus {
+            code: status.as_u16(),
+            status: grpc_status,
+            message: message.into(),
+            details: vec![TypedDetail::error_info(
+                reason,
+                errordetails::PROTOCOL_DOMAIN,
+                Some(metadata),
+            )],
+        },
+    };
     with_content_type((status, Json(body)).into_response(), "application/a2a+json")
 }
 
@@ -1035,6 +1098,92 @@ mod tests {
             let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert!(payload["error"]["code"].is_number(), "{uri}: {payload}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_unknown_route_answers_google_rpc_status() {
+        let req = Request::builder()
+            .header("a2a-version", "1.0")
+            .uri("/no/such/route")
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+        let resp = make_app().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "application/a2a+json"
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["error"]["code"], 404);
+        assert_eq!(payload["error"]["status"], "NOT_FOUND");
+        assert_eq!(payload["error"]["details"][0]["reason"], "ROUTE_NOT_FOUND");
+        assert_eq!(payload["error"]["details"][0]["domain"], "a2a-protocol.org");
+    }
+
+    #[tokio::test]
+    async fn test_wrong_method_answers_google_rpc_status_and_keeps_allow() {
+        let req = Request::builder()
+            .header("a2a-version", "1.0")
+            .uri("/tasks")
+            .method("PUT")
+            .body(Body::empty())
+            .unwrap();
+        let resp = make_app().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "application/a2a+json"
+        );
+        let allow = resp.headers().get("allow").unwrap().to_str().unwrap();
+        assert!(allow.contains("GET") && allow.contains("HEAD"), "{allow}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["error"]["code"], 405);
+        assert_eq!(payload["error"]["status"], "UNIMPLEMENTED");
+        assert_eq!(
+            payload["error"]["details"][0]["reason"],
+            "METHOD_NOT_ALLOWED"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_oversize_body_answers_google_rpc_status() {
+        let oversized = Body::from("x".repeat(crate::jsonrpc::MAX_REQUEST_BODY_BYTES + 1));
+        let req = Request::builder()
+            .header("a2a-version", "1.0")
+            .uri(REST_SEND_MESSAGE_PATH)
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(oversized)
+            .unwrap();
+        let resp = make_app().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "application/a2a+json"
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["error"]["code"], 413);
+        assert_eq!(payload["error"]["status"], "RESOURCE_EXHAUSTED");
+        assert_eq!(
+            payload["error"]["details"][0]["reason"],
+            "PAYLOAD_TOO_LARGE"
+        );
     }
 
     #[tokio::test]
