@@ -36,6 +36,7 @@ nav:
   - Guides:
       - Transports: guides/transports.md
       - The server: guides/server.md
+      - The client: guides/client.md
   - Reference:
       - Crates:
           - reference/crates/index.md
