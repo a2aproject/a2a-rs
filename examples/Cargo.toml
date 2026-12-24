@@ -32,6 +32,10 @@ path = "src/helloworld_tls/server.rs"
 name = "helloworld-tls-client"
 path = "src/helloworld_tls/client.rs"
 
+[[bin]]
+name = "reconnect-client"
+path = "src/quickstart/reconnect.rs"
+
 [dependencies]
 a2a = { workspace = true }
 a2a-client = { workspace = true, features = ["rustls-tls"] }
