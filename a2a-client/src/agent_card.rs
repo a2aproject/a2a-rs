@@ -19,11 +19,12 @@ impl AgentCardResolver {
 
     /// Resolve an agent card from the given base URL.
     ///
-    /// Fetches `{base_url}/.well-known/agent-card.json`.
+    /// Appends `/.well-known/agent-card.json` to the base path and preserves the query.
     pub async fn resolve(&self, base_url: &str) -> Result<AgentCard, A2AError> {
+        let (base, suffix) = base_url.split_at(base_url.find(['?', '#']).unwrap_or(base_url.len()));
         let url = format!(
-            "{}/.well-known/agent-card.json",
-            base_url.trim_end_matches('/')
+            "{}/.well-known/agent-card.json{suffix}",
+            base.trim_end_matches('/')
         );
 
         let resp = self
@@ -49,55 +50,97 @@ impl AgentCardResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    async fn spawn_agent_card_server(body: &'static str) -> String {
+    const TEST_CARD: &str = r#"{
+        "name": "Test Agent",
+        "description": "A test agent",
+        "version": "1.0.0",
+        "supportedInterfaces": [
+            {
+                "url": "http://127.0.0.1:3000/jsonrpc",
+                "protocolBinding": "JSONRPC",
+                "protocolVersion": "1.0"
+            }
+        ],
+        "capabilities": { "streaming": true },
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": null
+    }"#;
+
+    async fn spawn_agent_card_server(
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buffer = [0_u8; 4096];
-            let _ = socket.read(&mut buffer).await;
+        let request = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut request_line = String::new();
+            stream.read_line(&mut request_line).await.unwrap();
+            let mut header = String::new();
+            loop {
+                header.clear();
+                if stream.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
 
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                 body.len(),
                 body,
             );
-            socket.write_all(response.as_bytes()).await.unwrap();
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            request_line.trim_end().to_owned()
         });
 
-        format!("http://{addr}")
+        (format!("http://{addr}"), request)
     }
 
     #[tokio::test]
     async fn test_resolve_accepts_null_skills() {
-        let server = spawn_agent_card_server(
-            r#"{
-                "name": "Test Agent",
-                "description": "A test agent",
-                "version": "1.0.0",
-                "supportedInterfaces": [
-                    {
-                        "url": "http://127.0.0.1:3000/jsonrpc",
-                        "protocolBinding": "JSONRPC",
-                        "protocolVersion": "1.0"
-                    }
-                ],
-                "capabilities": { "streaming": true },
-                "defaultInputModes": ["text/plain"],
-                "defaultOutputModes": ["text/plain"],
-                "skills": null
-            }"#,
-        )
-        .await;
+        let (server, request) = spawn_agent_card_server(TEST_CARD).await;
 
         let resolver = AgentCardResolver::new(None);
         let card = resolver.resolve(&server).await.unwrap();
 
+        assert_eq!(
+            request.await.unwrap(),
+            "GET /.well-known/agent-card.json HTTP/1.1"
+        );
         assert!(card.skills.is_empty());
         assert_eq!(card.supported_interfaces[0].protocol_binding, "JSONRPC");
+    }
+
+    #[tokio::test]
+    async fn test_resolve_appends_card_path_before_query_and_fragment() {
+        for (suffix, expected) in [
+            (
+                "/a2a/?route=eu%2Fwest&prefix=/&route=backup",
+                "/a2a/.well-known/agent-card.json?route=eu%2Fwest&prefix=/&route=backup",
+            ),
+            ("/a2a#agent", "/a2a/.well-known/agent-card.json"),
+            ("?route=eu#agent", "/.well-known/agent-card.json?route=eu"),
+        ] {
+            let (server, request) = spawn_agent_card_server(TEST_CARD).await;
+            let card = AgentCardResolver::new(None)
+                .resolve(&format!("{server}{suffix}"))
+                .await
+                .unwrap();
+            assert_eq!(card.name, "Test Agent");
+            assert_eq!(
+                request.await.unwrap(),
+                format!("GET {expected} HTTP/1.1"),
+                "base URL suffix {suffix}"
+            );
+        }
     }
 }
