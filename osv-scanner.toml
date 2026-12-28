@@ -10,14 +10,6 @@
 #
 # Every entry expires, so the debt resurfaces instead of being buried. Convention
 # follows agntcy/shadi's osv-scanner.toml.
-#
-# Not listed here, deliberately: RUSTSEC-2026-0285 (rustls). That one is
-# reachable — rustls is compiled — and is left visible as the single true
-# finding. It is unfixable today because rustls >= 0.23.45 needs aws-lc-rs ^1.18
-# while mls-rs-crypto-awslc pins it exactly via agntcy-slim-auth. Tracked in
-# #236 and upstream at agntcy/slim#2057. shadi ignores it because it gates CI on
-# cargo-audit and would otherwise fail every build; this repo has no such gate,
-# so suppressing it here would buy a score and cost the signal.
 
 # --- rust-openssl: not in the resolve graph ----------------------------------
 # openssl, openssl-sys, native-tls, hyper-tls and tokio-native-tls are all
