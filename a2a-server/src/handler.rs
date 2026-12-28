@@ -9,6 +9,7 @@ use futures::{
 };
 use std::{
     collections::HashMap,
+    panic::AssertUnwindSafe,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -62,7 +63,7 @@ enum Turn {
     Published { until: Instant },
     /// The execution is no longer registered.
     Over,
-    /// The driver stopped without deregistering the execution: its executor
+    /// The driver stopped without deregistering the execution: a store
     /// panicked.
     Abandoned,
 }
@@ -366,8 +367,8 @@ impl ExecutionManager {
 }
 
 /// Marks a turn abandoned if its driver stops without deregistering the
-/// execution, as when the executor panics: a message that waits for the turn
-/// must not wait for a driver that is gone.
+/// execution, as when a store panics: a message that waits for the turn must
+/// not wait for a driver that is gone.
 struct AbandonOnDrop(Arc<ActiveExecution>);
 
 impl Drop for AbandonOnDrop {
@@ -848,6 +849,20 @@ fn open_with_task(
         .boxed()
 }
 
+/// The events of the executor call `start` makes. A panic in the executor ends
+/// them with an error, so it is handled like an error the executor returned.
+/// The panic's own message may hold internal data and stays on the server.
+fn executor_events(
+    start: impl FnOnce() -> BoxStream<'static, Result<StreamResponse, A2AError>> + Send + 'static,
+) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+    AssertUnwindSafe(stream::once(async move { start() }).flatten())
+        .catch_unwind()
+        .map(|item| {
+            item.unwrap_or_else(|_| Err(crate::sanitized_internal_error("the executor panicked")))
+        })
+        .boxed()
+}
+
 async fn drive_execution(
     runtime: ExecutionRuntime,
     task_id: TaskId,
@@ -859,7 +874,8 @@ async fn drive_execution(
         let state = active.state.read().await;
         state.snapshot_task.clone()
     };
-    let mut stream = runtime.executor.execute(exec_ctx);
+    let executor = Arc::clone(&runtime.executor);
+    let mut stream = executor_events(move || executor.execute(exec_ctx));
     let mut failure = None;
     // §3.1.2: a response is one Message, or a Task and its updates, not both.
     let (mut answered, mut tracked) = (false, false);
@@ -1646,7 +1662,8 @@ impl RequestHandler for DefaultRequestHandler {
             tenant: req.tenant,
         };
 
-        let mut stream = self.executor.cancel(exec_ctx);
+        let executor = Arc::clone(&self.executor);
+        let mut stream = executor_events(move || executor.cancel(exec_ctx));
         let mut current_task = Some(task);
         let mut terminal_pushed = false;
 
@@ -7128,6 +7145,137 @@ mod tests {
 
         shutdown_tx.send(()).unwrap();
         server.await.unwrap();
+    }
+
+    /// Panics in `execute` and `cancel` themselves, or in the streams they
+    /// return.
+    struct PanickingExecutor {
+        in_stream: bool,
+    }
+
+    impl PanickingExecutor {
+        fn run(&self) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            assert!(self.in_stream, "secret from execute");
+            stream::once(async { panic!("secret from the stream") }).boxed()
+        }
+    }
+
+    impl crate::AgentExecutor for PanickingExecutor {
+        fn execute(
+            &self,
+            _ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            self.run()
+        }
+
+        fn cancel(
+            &self,
+            _ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            self.run()
+        }
+    }
+
+    /// A panic in the executor ends the turn like an error it returned: the
+    /// caller is answered, the task is FAILED and pushed, and the execution is
+    /// deregistered. The panic's message reaches nobody.
+    #[tokio::test]
+    async fn test_executor_panic_leaves_the_task_failed() {
+        install_crypto_provider();
+        for in_stream in [false, true] {
+            let (url, mut receiver, shutdown_tx, server) = start_push_webhook().await;
+            let handler = push_delivery_handler(PanickingExecutor { in_stream });
+            let params = ServiceParams::new();
+            let mut request = send_request();
+            request.configuration = Some(SendMessageConfiguration {
+                accepted_output_modes: None,
+                task_push_notification_config: Some(TaskPushNotificationConfig {
+                    url: url.clone(),
+                    ..push_config("")
+                }),
+                history_length: None,
+                return_immediately: None,
+            });
+
+            let error = timeout(
+                Duration::from_secs(5),
+                handler.send_message(&params, request),
+            )
+            .await
+            .expect("SendMessage did not return")
+            .unwrap_err();
+            assert_eq!(error.code, error_code::INTERNAL_ERROR);
+            assert_eq!(error.message, "Internal error");
+
+            let StreamResponse::StatusUpdate(pushed) = next_push(&mut receiver).await.event else {
+                panic!("expected a status update");
+            };
+            assert_eq!(pushed.status.state, TaskState::Failed);
+            let stored = handler.load_task(&pushed.task_id).await.unwrap();
+            assert_eq!(stored.status.state, TaskState::Failed);
+            assert_eq!(
+                stored.status.message.as_ref().and_then(Message::text),
+                Some("Internal error")
+            );
+
+            let mut follow_up = send_request();
+            follow_up.message.task_id = Some(pushed.task_id);
+            let refused = handler.send_message(&params, follow_up).await.unwrap_err();
+            assert_eq!(refused.code, error_code::UNSUPPORTED_OPERATION);
+
+            shutdown_tx.send(()).unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    /// A panic in the executor's cancel is answered like an error it returned:
+    /// the task is CANCELED already, so the webhook gets that state.
+    #[tokio::test]
+    async fn test_panicking_cancel_still_pushes_the_canceled_state() {
+        install_crypto_provider();
+        for in_stream in [false, true] {
+            let (url, mut receiver, shutdown_tx, server) = start_push_webhook().await;
+            let handler = push_delivery_handler(PanickingExecutor { in_stream });
+            let params = ServiceParams::new();
+            seed_task(&handler, "t-cancel-panic", "c-cancel-panic").await;
+            handler
+                .create_push_config(
+                    &params,
+                    TaskPushNotificationConfig {
+                        url: url.clone(),
+                        ..push_config("t-cancel-panic")
+                    },
+                )
+                .await
+                .unwrap();
+
+            let error = handler
+                .cancel_task(
+                    &params,
+                    CancelTaskRequest {
+                        id: "t-cancel-panic".into(),
+                        metadata: None,
+                        tenant: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, error_code::INTERNAL_ERROR);
+            assert_eq!(error.message, "Internal error");
+
+            let pushed = next_push(&mut receiver).await.event;
+            assert!(
+                matches!(
+                    pushed,
+                    StreamResponse::StatusUpdate(ref update)
+                        if update.status.state == TaskState::Canceled
+                ),
+                "{pushed:?}"
+            );
+
+            shutdown_tx.send(()).unwrap();
+            server.await.unwrap();
+        }
     }
 
     struct PausedPushStore {
