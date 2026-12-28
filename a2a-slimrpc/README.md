@@ -8,7 +8,7 @@ This crate is published as `a2a-slimrpc` and imported in Rust as `a2a_slimrpc`.
 
 - `Transport` implementation for A2A over SLIMRPC
 - `TransportFactory` integration for agent cards that advertise `SLIMRPC`
-- Registration helpers that expose an `a2a_server::RequestHandler` through `slim_bindings::Server`
+- Registration helpers that expose an `a2a_server::RequestHandler` through `slim_rpc::Server`
 
 ## Agent Card Target Format
 

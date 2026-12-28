@@ -17,7 +17,7 @@ The workspace supports:
 - JSON-RPC 2.0 over HTTP
 - REST / HTTP+JSON
 - gRPC via `tonic`
-- SLIMRPC via `slim_bindings`
+- SLIMRPC via `slim_rpc`
 - Server-Sent Events for streaming responses
 - Protobuf-based interop with other SDKs and runtimes
 
@@ -30,7 +30,7 @@ The workspace supports:
 | `a2a-server` | Async server framework with REST and JSON-RPC bindings built on `axum` |
 | `a2a-pb` | Protobuf schema, generated types, ProtoJSON-capable generated types, and native <-> protobuf conversion helpers |
 | `a2a-grpc` | gRPC client and server bindings built on `tonic` |
-| `a2a-slimrpc` | SLIMRPC client and server bindings built on `slim_bindings` |
+| `a2a-slimrpc` | SLIMRPC client and server bindings built on `slim_rpc` |
 | [`a2acli-transport-slimrpc`](a2acli-transport-slimrpc/README.md) | SLIMRPC transport plugin for the Go `a2a-cli`, built as `a2a-transport-slimrpc` |
 | `a2acli` | Standalone A2A client CLI, published as `a2a-cli`, for inspecting agent cards, sending messages, managing tasks, and handling push configs |
 | `examples` | Runnable example agents and clients: hello world (JSON-RPC, REST and gRPC) and the quickstart agent |

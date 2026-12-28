@@ -6,7 +6,7 @@ send A2A requests over SLIMRPC from the Go CLI's `a2a` command.
 
 This plugin is separate from the Rust [`a2acli`](../a2acli/README.md) executable
 in this workspace. It wraps [`a2a-slimrpc`](../a2a-slimrpc/README.md) using the
-Go CLI's [transport-plugin contract](https://github.com/a2aproject/a2a-cli/blob/main/docs/transport-plugins.md).
+Go CLI's [transport-plugin contract](https://a2aproject.github.io/a2a-cli/reference/transport-plugin-protocol/).
 
 ## What It Provides
 
@@ -187,12 +187,12 @@ authentication settings.
 | `app.identity_verifier` | How the plugin verifies incoming SLIM messages. |
 
 `client` is a SLIM
-[`ClientConfig`](https://docs.rs/agntcy-slim-config/0.16.2/slim_config/client/struct.ClientConfig.html),
+[`ClientConfig`](https://docs.rs/agntcy-slim-config/latest/slim_config/client/struct.ClientConfig.html),
 including gateway authentication, TLS, timeouts, and retry settings.
 The identity fields use SLIM's
-[`IdentityProviderConfig`](https://docs.rs/agntcy-slim-config/0.16.2/slim_config/auth/identity/enum.IdentityProviderConfig.html)
+[`IdentityProviderConfig`](https://docs.rs/agntcy-slim-config/latest/slim_config/auth/identity/enum.IdentityProviderConfig.html)
 and
-[`IdentityVerifierConfig`](https://docs.rs/agntcy-slim-config/0.16.2/slim_config/auth/identity/enum.IdentityVerifierConfig.html).
+[`IdentityVerifierConfig`](https://docs.rs/agntcy-slim-config/latest/slim_config/auth/identity/enum.IdentityVerifierConfig.html).
 The `shared_secret` example requires a secret of at least 32 bytes; both peers
 must use the same secret. These public demo credentials and plaintext gateway
 settings are for local testing only. Configure gateway TLS and appropriate
