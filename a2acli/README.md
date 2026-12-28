@@ -246,7 +246,10 @@ used and `--tenant` has no effect.
 pass `--async` to get the task identifiers back immediately instead. `task
 get` is one-shot by default — add `--wait` to poll it the same way. Tune the
 loop with `--poll-interval` (default `2s`) and `--timeout` (default `30s`,
-after which the command exits with a timeout error).
+after which the command exits with a timeout error, even if the agent stopped
+answering; the last poll gets one more second). `--timeout` counts from the
+agent's answer to `send` itself, a request that has no limit of its own.
+Fetching the agent card and opening the first subscription have no limit either.
 
 ### Stream resumption
 
@@ -258,7 +261,8 @@ them. That covers a stream that ends and one whose connection fails partway
 through. `--poll-interval` and `--timeout` apply here too: `--poll-interval`
 is the delay between reconnect attempts, and `--timeout` bounds one outage —
 from its first interruption until an event is printed again — across all its
-attempts, not any single attempt, and not a stream that stays open. Each
+attempts, not any single attempt, and not a stream that stays open. An
+attempt the agent does not answer is given up at that limit too. Each
 attempt is reported on stderr with its cause; stdout carries only the
 protocol events.
 

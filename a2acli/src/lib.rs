@@ -1051,7 +1051,12 @@ async fn settle_task<T: a2a_client::Transport>(
     timeout: Duration,
 ) -> Result<Task, CliError> {
     let outcome = if wait && !is_settled(&task.status.state) {
-        wait_for_task_settled(&client, &task.id, tenant, poll_interval, timeout).await
+        let request = GetTaskRequest {
+            id: task.id,
+            history_length: None,
+            tenant,
+        };
+        wait_for_task_settled(&client, &request, poll_interval, timeout).await
     } else {
         Ok(task)
     };
@@ -1068,35 +1073,35 @@ async fn settle_task<T: a2a_client::Transport>(
     }
 }
 
+/// The least time a request sent during a wait gets to be answered. The last
+/// one is sent at the wait's deadline, so the wait ends this much later at most.
+const MIN_ANSWER_TIME: Duration = Duration::from_secs(1);
+
 /// Poll `task get` until the task reaches a terminal or interrupted state
 /// (§9.1/§9.3), sleeping `poll_interval` between attempts and giving up with
-/// [`CliError::Timeout`] once `timeout` has elapsed. `TASK_STATE_UNSPECIFIED`
-/// is treated as neither terminal nor interrupted, so it keeps polling.
+/// [`CliError::Timeout`] once `timeout` has elapsed, whether the task has not
+/// settled or the agent does not answer. `TASK_STATE_UNSPECIFIED` is treated
+/// as neither terminal nor interrupted, so it keeps polling.
 async fn wait_for_task_settled<T: a2a_client::Transport>(
     client: &A2AClient<T>,
-    task_id: &str,
-    tenant: Option<String>,
+    request: &GetTaskRequest,
     poll_interval: Duration,
     timeout: Duration,
 ) -> Result<Task, CliError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let task = client
-            .get_task(&GetTaskRequest {
-                id: task_id.to_string(),
-                history_length: None,
-                tenant: tenant.clone(),
-            })
-            .await?;
-
-        if is_settled(&task.status.state) {
-            return Ok(task);
+        let answer_by = deadline.max(tokio::time::Instant::now() + MIN_ANSWER_TIME);
+        if let Ok(task) = tokio::time::timeout_at(answer_by, client.get_task(request)).await {
+            let task = task?;
+            if is_settled(&task.status.state) {
+                return Ok(task);
+            }
         }
 
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return Err(CliError::Timeout {
-                task_id: task_id.to_string(),
+                task_id: request.id.clone(),
                 timeout,
             });
         }
@@ -1242,29 +1247,17 @@ async fn run_task_command(
         TaskCommand::Get(command) => {
             let mut saver = file_part_saver(command.save_fileparts.as_deref())?;
             let ResolvedClient { client, tenant, .. } = resolve_client(cli, matches).await?;
-            let result = client
-                .get_task(&GetTaskRequest {
-                    id: command.id.clone(),
-                    history_length: command.history_length,
-                    tenant: tenant.clone(),
-                })
-                .await;
-            let task = match result {
-                Ok(task) => task,
-                Err(error) => {
-                    let _ = client.destroy().await;
-                    return Err(error.into());
-                }
-            };
-            let task = settle_task(
-                client,
-                task,
-                cli.wait,
+            let request = GetTaskRequest {
+                id: command.id.clone(),
+                history_length: command.history_length,
                 tenant,
-                cli.poll_interval,
-                cli.timeout,
-            )
-            .await?;
+            };
+            let result = if cli.wait {
+                wait_for_task_settled(&client, &request, cli.poll_interval, cli.timeout).await
+            } else {
+                client.get_task(&request).await.map_err(CliError::from)
+            };
+            let task = finish_client_call(client, result).await?;
             report(&task, cli, &mut saver)?;
         }
         TaskCommand::List(command) => {
@@ -3194,7 +3187,7 @@ fn parse_header(input: &str) -> Result<HeaderArg, String> {
 
 async fn finish_client_call<T: a2a_client::Transport, V>(
     client: A2AClient<T>,
-    result: Result<V, A2AError>,
+    result: Result<V, impl Into<CliError>>,
 ) -> Result<V, CliError> {
     match result {
         Ok(value) => {
@@ -3294,6 +3287,7 @@ fn is_connection_failure(error: &A2AError) -> bool {
 /// event reconciles state (no `task get` needed) and is suppressed if
 /// unchanged from before the cut. `--timeout` bounds one outage, from its
 /// first interruption until an event is printed again, not a healthy stream.
+/// A re-subscribe the agent does not answer is given up at the same deadline.
 async fn subscribe_with_resumption<T: a2a_client::Transport>(
     client: A2AClient<T>,
     mut stream: BoxStream<'static, Result<StreamResponse, A2AError>>,
@@ -3377,18 +3371,19 @@ async fn subscribe_with_resumption<T: a2a_client::Transport>(
             )
             .await;
 
-            match client
-                .subscribe_to_task(&SubscribeToTaskRequest {
-                    id: task_id.clone(),
-                    tenant: tenant.clone(),
-                })
-                .await
-            {
-                Ok(new_stream) => {
+            let request = SubscribeToTaskRequest {
+                id: task_id.clone(),
+                tenant: tenant.clone(),
+            };
+            let answer_by = deadline.max(tokio::time::Instant::now() + MIN_ANSWER_TIME);
+            match tokio::time::timeout_at(answer_by, client.subscribe_to_task(&request)).await {
+                Ok(Ok(new_stream)) => {
                     stream = new_stream;
                     break;
                 }
-                Err(error) => cause = error.message,
+                Ok(Err(error)) => cause = error.message,
+                // Past the deadline: the next round reports the timeout.
+                Err(_) => {}
             }
         }
     }
@@ -4419,7 +4414,7 @@ mod tests {
     async fn test_finish_client_call_propagates_destroy_error() {
         let err = finish_client_call(
             make_test_client(Some(A2AError::internal("destroy failed"))),
-            Ok(serde_json::json!({ "ok": true })),
+            Ok::<_, A2AError>(serde_json::json!({ "ok": true })),
         )
         .await
         .unwrap_err();
