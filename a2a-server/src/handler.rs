@@ -9,7 +9,10 @@ use futures::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{OwnedMutexGuard, RwLock, broadcast, oneshot, watch};
@@ -71,12 +74,11 @@ struct ActiveExecution {
     sender: broadcast::Sender<ExecutionEvent>,
     state: RwLock<ActiveExecutionState>,
     /// Push admission: `true` once a cancel has committed. The execution
-    /// decides and schedules each push under this lock, and a cancel sets it
-    /// before it pushes, publishes and returns, so no push of the execution
-    /// is admitted after the cancel has committed (one admitted before may
-    /// still be sent after it returns). A cancel waits at most for a push
-    /// decision in progress, never for a configuration lookup.
-    push_gate: tokio::sync::Mutex<bool>,
+    /// reads it before each push, and a cancel sets it before it pushes,
+    /// publishes and returns, so no push of the execution is admitted after
+    /// the cancel has committed (one admitted before may still be sent after
+    /// it returns). A cancel never waits for the execution's pushes.
+    push_gate: AtomicBool,
     turn: watch::Sender<Turn>,
 }
 
@@ -89,7 +91,7 @@ impl ActiveExecution {
                 sequence: 0,
                 snapshot_task: Some(task),
             }),
-            push_gate: tokio::sync::Mutex::new(false),
+            push_gate: AtomicBool::new(false),
             turn: watch::Sender::new(Turn::Working),
         })
     }
@@ -622,15 +624,15 @@ async fn send_push_notifications(
     Ok(())
 }
 
-/// `send_push_notifications` for an execution's own event: the configuration
-/// lookup runs outside the push gate; each push is admitted under it and
+/// `send_push_notifications` for an execution's own event: the push gate is
+/// read after the configuration lookup, before each push, and the push is
 /// skipped once a cancel has committed. A push admitted before that may still
 /// be sent and delivered after the cancel returns.
 async fn send_execution_push(
     active: &ActiveExecution,
     task_id: &str,
     push_config_store: Option<&dyn crate::PushConfigStore>,
-    push_sender: Option<&Arc<crate::HttpPushSender>>,
+    push_sender: Option<&crate::HttpPushSender>,
     event: &StreamResponse,
 ) -> Result<(), A2AError> {
     let Some(push_config_store) = push_config_store else {
@@ -642,17 +644,10 @@ async fn send_execution_push(
 
     let configs = push_config_store.list(task_id).await?;
     for config in configs {
-        let gate = active.push_gate.lock().await;
-        if *gate {
+        if active.push_gate.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let sender = Arc::clone(push_sender);
-        let event = event.clone();
-        let delivery = tokio::spawn(async move { sender.send_push(&config, event).await });
-        drop(gate);
-        delivery
-            .await
-            .map_err(|error| A2AError::internal(format!("push task failed: {error}")))??;
+        push_sender.send_push(&config, event.clone()).await?;
     }
 
     Ok(())
@@ -935,7 +930,7 @@ async fn drive_execution(
                             &active,
                             &task_id,
                             runtime.push_config_store.as_deref(),
-                            runtime.push_sender.as_ref(),
+                            runtime.push_sender.as_deref(),
                             &event,
                         )
                         .await
@@ -1681,7 +1676,7 @@ impl RequestHandler for DefaultRequestHandler {
         finish_cancel_guard.active = active_execution.clone();
         // No push of the execution is admitted from here on (see `push_gate`).
         if let Some(active) = &active_execution {
-            *active.push_gate.lock().await = true;
+            active.push_gate.store(true, Ordering::SeqCst);
         }
 
         let exec_ctx = crate::ExecutorContext {
@@ -8661,18 +8656,18 @@ mod tests {
     }
 
     /// AT-10 (A2A cancel form): after cancel_task has returned the CANCELED task, no event of the task other than
-    /// CANCELED is POSTed to the client's webhook. 20 trials.
+    /// CANCELED is POSTed to the client's webhook. 4 trials: the store holds the window open, so each trial decides.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn at10_no_push_after_the_cancel_returned() {
         let mut failed = 0;
-        for i in 0..20 {
+        for i in 0..4 {
             let (late_other, late_canceled, kinds) = at10_trial().await;
             println!(
                 "AT10 trial {i}: late_non_canceled={late_other} late_canceled={late_canceled} pushes={kinds:?}"
             );
             failed += usize::from(late_other > 0);
         }
-        println!("AT10 trials with a non-CANCELED push after the cancel returned: {failed} of 20");
+        println!("AT10 trials with a non-CANCELED push after the cancel returned: {failed} of 4");
         assert_eq!(
             failed, 0,
             "a push of the task was POSTed after its cancel was acknowledged"
@@ -8735,7 +8730,7 @@ mod tests {
     #[tokio::test]
     async fn at10_execution_push_is_skipped_once_the_gate_is_closed() {
         install_crypto_provider();
-        let sender = Arc::new(crate::HttpPushSender::new(None));
+        let sender = crate::HttpPushSender::new(None);
         let event = StreamResponse::Task(task_with_history("t-gate", "c-gate", 0));
         let config = TaskPushNotificationConfig {
             url: "http://127.0.0.1:1/".into(),
@@ -8743,7 +8738,7 @@ mod tests {
         };
         for closed in [false, true] {
             let active = ActiveExecution::new(task_with_history("t-gate", "c-gate", 0));
-            *active.push_gate.lock().await = closed;
+            active.push_gate.store(closed, Ordering::SeqCst);
             let store = at10_store(false);
             store.save(config.clone()).await.unwrap();
             let result =
@@ -8792,7 +8787,7 @@ mod tests {
             }
         };
         let active = handler.execution_manager.get(&task_id).await.unwrap();
-        assert!(!*active.push_gate.lock().await);
+        assert!(!active.push_gate.load(Ordering::SeqCst));
         let canceled = handler
             .cancel_task(
                 &ServiceParams::new(),
@@ -8805,7 +8800,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(canceled.status.state, TaskState::Canceled);
-        assert!(*active.push_gate.lock().await);
+        assert!(active.push_gate.load(Ordering::SeqCst));
     }
 }
 
