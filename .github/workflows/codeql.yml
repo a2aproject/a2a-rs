@@ -3,10 +3,12 @@ name: CodeQL
 on:
   # Required checks must report on queue entries too, or every entry stalls.
   merge_group:
+  # dev-1.1 collects the A2A 1.1 work until the spec is published; its
+  # pushes give its pull requests a base analysis.
   push:
-    branches: [main]
+    branches: [main, dev-1.1]
   pull_request:
-    branches: [main]
+    branches: [main, dev-1.1]
   schedule:
     # Offset from the Scorecard run so the two do not contend for runners.
     - cron: '30 3 * * 6'
@@ -61,13 +63,13 @@ jobs:
 
       - name: Initialize CodeQL
         if: steps.changes.outputs.code == 'true'
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
 
       - name: Perform CodeQL analysis
         if: steps.changes.outputs.code == 'true'
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: '/language:${{ matrix.language }}'

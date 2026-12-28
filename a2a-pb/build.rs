@@ -183,13 +183,14 @@ fn nullable_oneof_members(
     fn collect(message: &DescriptorProto, members: &mut Vec<(String, String)>) {
         for field in &message.field {
             // A proto3 `optional` field is a oneof in the descriptor only.
-            if let Some(index) = field.oneof_index
-                && !field.proto3_optional()
-                && field.type_name() != ".google.protobuf.Value"
-            {
-                let oneof = message.oneof_decl[index as usize].name();
-                members.push((oneof.to_string(), field.json_name().to_string()));
+            let Some(index) = field.oneof_index else {
+                continue;
+            };
+            if field.proto3_optional() || field.type_name() == ".google.protobuf.Value" {
+                continue;
             }
+            let oneof = message.oneof_decl[index as usize].name();
+            members.push((oneof.to_string(), field.json_name().to_string()));
         }
         for nested in &message.nested_type {
             collect(nested, members);

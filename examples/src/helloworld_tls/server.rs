@@ -37,19 +37,27 @@ fn load_cert_and_key() -> (
 fn load_rustls_config() -> Arc<rustls::ServerConfig> {
     let (certs, key) = load_cert_and_key();
     Arc::new(
-        rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("invalid cert/key"),
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("invalid cert/key"),
     )
 }
 
 fn load_grpc_tls_config() -> Arc<rustls::ServerConfig> {
     let (certs, key) = load_cert_and_key();
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .expect("invalid cert/key");
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .expect("invalid cert/key");
     config.alpn_protocols = vec![tonic_tls::ALPN_H2.to_vec()];
     Arc::new(config)
 }
@@ -88,6 +96,7 @@ async fn main() {
 
     let grpc_service = A2aServiceServer::new(GrpcHandler::new(handler));
 
+    // --8<-- [start:tls-config]
     let rustls_config = load_rustls_config();
     let https_config = axum_server::tls_rustls::RustlsConfig::from_config(rustls_config);
     let https_addr: std::net::SocketAddr = "0.0.0.0:3443".parse().unwrap();
@@ -96,6 +105,7 @@ async fn main() {
     let grpc_addr: std::net::SocketAddr = "0.0.0.0:50052".parse().unwrap();
     let tcp_incoming = TcpIncoming::bind(grpc_addr).expect("bind gRPC address");
     let tls_incoming = TlsIncoming::new(tcp_incoming, grpc_tls_config);
+    // --8<-- [end:tls-config]
 
     tracing::info!("Hello World Agent starting (TLS)");
     tracing::info!("Agent card:  https://localhost:3443/.well-known/agent-card.json");

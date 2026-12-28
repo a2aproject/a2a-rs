@@ -31,6 +31,7 @@ use prost::Message as _;
 use tokio::net::TcpListener;
 use tokio::time::sleep;
 use tonic::transport::Server;
+use tower_http::normalize_path::NormalizePath;
 use tracing::info;
 
 mod acts;
@@ -817,6 +818,34 @@ fn parse_args() -> Args {
 // main
 // ---------------------------------------------------------------------------
 
+fn http_router(
+    handler: Arc<ItkHandler>,
+    card_producer: Arc<StaticAgentCard>,
+) -> NormalizePath<Router> {
+    // HTTP app mirrors Python agent layout:
+    //   /jsonrpc  → JSON-RPC handler + agent card
+    //   /rest     → HTTP+JSON REST handler + agent card
+    //
+    // Use canonical non-trailing prefixes.
+    // Normalize before routing so both trailing-slash conventions reach the same handler.
+    let jsonrpc_sub = Router::new()
+        .merge(a2a_server::jsonrpc::jsonrpc_router(handler.clone()))
+        .merge(a2a_server::agent_card::agent_card_router(
+            card_producer.clone(),
+        ));
+    let rest_sub = Router::new()
+        .merge(a2a_server::rest::rest_router(handler.clone()))
+        .merge(a2a_server::agent_card::agent_card_router(
+            card_producer.clone(),
+        ));
+    let app = Router::new()
+        .merge(a2a_server::agent_card::agent_card_router(card_producer))
+        .nest("/jsonrpc", jsonrpc_sub)
+        .nest("/rest", rest_sub)
+        .layer(axum::middleware::from_fn(acts_auth::credential_middleware));
+    NormalizePath::trim_trailing_slash(app)
+}
+
 #[tokio::main]
 async fn main() {
     let log_level = env::var("ITK_LOG_LEVEL").unwrap_or_else(|_| "INFO".to_string());
@@ -838,28 +867,7 @@ async fn main() {
     let handler = Arc::new(ItkHandler::new(card.clone()));
     let card_producer = Arc::new(StaticAgentCard::new(card));
 
-    // HTTP app mirrors Python agent layout:
-    //   /jsonrpc  → JSON-RPC handler + agent card
-    //   /rest     → HTTP+JSON REST handler + agent card
-    //
-    // Use canonical non-trailing prefixes.
-    // Register both with and without trailing slash to support all client conventions.
-    let jsonrpc_sub = Router::new()
-        .merge(a2a_server::jsonrpc::jsonrpc_router(handler.clone()))
-        .merge(a2a_server::agent_card::agent_card_router(
-            card_producer.clone(),
-        ));
-    let rest_sub = Router::new()
-        .merge(a2a_server::rest::rest_router(handler.clone()))
-        .merge(a2a_server::agent_card::agent_card_router(
-            card_producer.clone(),
-        ));
-    let http_app = Router::new()
-        .merge(a2a_server::agent_card::agent_card_router(card_producer))
-        .nest("/jsonrpc", jsonrpc_sub)
-        .nest("/rest", rest_sub)
-        .layer(axum::middleware::from_fn(acts_auth::credential_middleware))
-        .layer(tower_http::normalize_path::NormalizePathLayer::trim_trailing_slash());
+    let http_app = http_router(handler.clone(), card_producer);
 
     // gRPC service
     let grpc_service =
@@ -876,9 +884,12 @@ async fn main() {
     );
 
     let http_server = tokio::spawn(async move {
-        axum::serve(http_listener, http_app)
-            .await
-            .expect("HTTP server should run");
+        axum::serve(
+            http_listener,
+            axum::ServiceExt::<axum::extract::Request>::into_make_service(http_app),
+        )
+        .await
+        .expect("HTTP server should run");
     });
 
     let grpc_listener = TcpListener::bind(("127.0.0.1", args.grpc_port))
@@ -903,4 +914,57 @@ async fn main() {
     info!("Shutdown signal received");
     http_server.abort();
     grpc_server.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn http_routes_accept_trailing_slashes() {
+        let card = build_agent_card(8080, 8081);
+        let app = http_router(
+            Arc::new(ItkHandler::new(card.clone())),
+            Arc::new(StaticAgentCard::new(card)),
+        );
+        for (method, path, payload) in [
+            (
+                "POST",
+                "/jsonrpc",
+                r#"{"jsonrpc":"2.0","id":1,"method":"ListTasks","params":{}}"#,
+            ),
+            ("GET", "/rest/tasks", ""),
+            ("GET", "/.well-known/agent-card.json", ""),
+            ("GET", "/jsonrpc/.well-known/agent-card.json", ""),
+            ("GET", "/rest/.well-known/agent-card.json", ""),
+        ] {
+            let mut expected = None;
+            for suffix in ["", "/", "///"] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("{path}{suffix}"))
+                    .header("Content-Type", "application/json")
+                    .header("A2A-Version", "1.0")
+                    .header("Authorization", "Bearer itk-valid-token")
+                    .body(Body::from(payload))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|err| {
+                    panic!("{method} {path}{suffix}: {status}, invalid JSON: {err}")
+                });
+                assert_eq!(status, StatusCode::OK, "{method} {path}{suffix}");
+                let result = (status, body);
+                if let Some(expected) = &expected {
+                    assert_eq!(&result, expected, "{method} {path}{suffix}");
+                } else {
+                    expected = Some(result);
+                }
+            }
+        }
+    }
 }

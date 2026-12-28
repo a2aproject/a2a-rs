@@ -3,8 +3,9 @@ name: DCO
 on:
   # Required checks must report on queue entries too, or every entry stalls.
   merge_group:
+  # dev-1.1 collects the A2A 1.1 work until the spec is published.
   pull_request:
-    branches: [main]
+    branches: [main, dev-1.1]
 
 permissions:
   contents: read

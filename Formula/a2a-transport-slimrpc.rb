@@ -4,21 +4,13 @@
 class A2aTransportSlimrpc < Formula
   desc "SLIMRPC transport plugin for the Go A2A CLI"
   homepage "https://github.com/a2aproject/a2a-rs"
-  version "0.1.7"
+  version "0.1.10"
+  url "https://github.com/a2aproject/a2a-rs/releases/download/a2acli-transport-slimrpc-v#{version}/a2a-transport-slimrpc-v#{version}-aarch64-apple-darwin.tar.gz"
+  sha256 "64de7735ffa996cbe18e7c5f272d94097acf04e795fc7698c554dda394dc7393"
   license "Apache-2.0"
+
+  depends_on arch: :arm64
   depends_on :macos
-
-  on_macos do
-    on_arm do
-      url "https://github.com/a2aproject/a2a-rs/releases/download/a2acli-transport-slimrpc-v#{version}/a2a-transport-slimrpc-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "05a3ad86133d56653fd43eb07c22ee434d449bba5af4eff3f6b45a15a4b25796"
-    end
-
-    on_intel do
-      url "https://github.com/a2aproject/a2a-rs/releases/download/a2acli-transport-slimrpc-v#{version}/a2a-transport-slimrpc-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "3c28eb2c04f1ffec5834a00bf477e8b5a81d5090ad86412f9344fa04e6d3d716"
-    end
-  end
 
   def install
     bin.install "a2a-transport-slimrpc"

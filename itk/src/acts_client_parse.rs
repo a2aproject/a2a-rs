@@ -66,12 +66,12 @@ async fn respond(State(fixture): State<Fixture>, body: String) -> impl IntoRespo
     // client invented at call time, so a client validating the correlation
     // would reject the payload before parsing any of it — leaving the test
     // measuring correlation rather than parsing.
-    if is_enveloped(&payload)
-        && let Ok(request) = serde_json::from_str::<Value>(&body)
-        && let Some(id) = request.get("id")
-        && let Some(object) = payload.as_object_mut()
-    {
-        object.insert("id".to_string(), id.clone());
+    if is_enveloped(&payload) {
+        if let Ok(request) = serde_json::from_str::<Value>(&body) {
+            if let (Some(id), Some(object)) = (request.get("id"), payload.as_object_mut()) {
+                object.insert("id".to_string(), id.clone());
+            }
+        }
     }
 
     (

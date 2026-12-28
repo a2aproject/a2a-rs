@@ -11,6 +11,9 @@ itk/acts-report-*.json
 itk/acts_results_*.json
 itk/acts_rust.json
 
+# macOS Finder metadata
+.DS_Store
+
 # Python bytecode from running scripts/ helpers locally
 __pycache__/
 *.py[cod]
