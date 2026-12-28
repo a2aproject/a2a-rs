@@ -1,6 +1,7 @@
 // Copyright AGNTCY Contributors (https://github.com/agntcy)
 // Copyright A2A Contributors (https://github.com/a2aproject)
 // SPDX-License-Identifier: Apache-2.0
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -999,6 +1000,24 @@ async fn slimrpc_transport_reports_a_part_without_content_in_a_response_as_inter
             },
         );
     }
+    env.server.register_unary_unary(
+        A2A_SERVICE_NAME,
+        "GetExtendedAgentCard",
+        |_request: Vec<u8>, _context| async move {
+            Ok(proto::AgentCard {
+                security_schemes: HashMap::from([(
+                    "oauth".to_string(),
+                    proto::SecurityScheme {
+                        scheme: Some(proto::security_scheme::Scheme::Oauth2SecurityScheme(
+                            proto::OAuth2SecurityScheme::default(),
+                        )),
+                    },
+                )]),
+                ..Default::default()
+            }
+            .encode_to_vec())
+        },
+    );
     env.start().await;
 
     let transport = env.transport_with_connection("empty-part").await;
@@ -1082,6 +1101,15 @@ async fn slimrpc_transport_reports_a_part_without_content_in_a_response_as_inter
         assert_eq!(events.len(), 1);
         internal(events.into_iter().next().unwrap().unwrap_err(), "task.");
     }
+    let error = transport
+        .get_extended_agent_card(&params, &GetExtendedAgentCardRequest { tenant: None })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, error_code::INTERNAL_ERROR, "{error:?}");
+    assert_eq!(
+        error.message,
+        "invalid response: securitySchemes.oauth.oauth2SecurityScheme.flows: is required"
+    );
 
     env.shutdown().await;
 }

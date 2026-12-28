@@ -823,8 +823,8 @@ async fn grpc_server_rejects_a_missing_message_and_a_part_without_content() {
     handle.abort();
 }
 
-/// A peer whose every response carries a part without content, which the
-/// native types cannot represent.
+/// A peer whose every task carries a part without content, and whose card an
+/// OAuth2 scheme without `flows`: the native types can represent neither.
 struct EmptyPartService;
 
 fn empty_part_task() -> proto::Task {
@@ -930,7 +930,17 @@ impl proto::a2a_service_server::A2aService for EmptyPartService {
         &self,
         _: tonic::Request<proto::GetExtendedAgentCardRequest>,
     ) -> Result<tonic::Response<proto::AgentCard>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not used"))
+        Ok(tonic::Response::new(proto::AgentCard {
+            security_schemes: HashMap::from([(
+                "oauth".to_string(),
+                proto::SecurityScheme {
+                    scheme: Some(proto::security_scheme::Scheme::Oauth2SecurityScheme(
+                        proto::OAuth2SecurityScheme::default(),
+                    )),
+                },
+            )]),
+            ..Default::default()
+        }))
     }
 
     async fn delete_task_push_notification_config(
@@ -1027,6 +1037,15 @@ async fn grpc_transport_reports_a_part_without_content_in_a_response_as_internal
         assert_eq!(events.len(), 1);
         internal(events.into_iter().next().unwrap().unwrap_err(), "task.");
     }
+    let error = transport
+        .get_extended_agent_card(&params, &GetExtendedAgentCardRequest { tenant: None })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, error_code::INTERNAL_ERROR, "{error:?}");
+    assert_eq!(
+        error.message,
+        "invalid response: securitySchemes.oauth.oauth2SecurityScheme.flows: is required"
+    );
 
     transport.destroy().await.unwrap();
     handle.abort();

@@ -241,7 +241,7 @@ impl ProtoJsonPayload for AgentCard {
     }
 
     fn try_from_proto(value: &Self::Proto) -> Result<Self, ProtoJsonPayloadError> {
-        Ok(crate::pbconv::from_proto_agent_card(value))
+        crate::pbconv::from_proto_agent_card(value).map_err(ProtoJsonPayloadError::Invalid)
     }
 
     /// An extended card without skills or input/output modes still carries
@@ -344,6 +344,38 @@ mod tests {
         }
         let decoded: AgentCard = from_value(json).unwrap();
         assert_eq!(decoded, card);
+    }
+
+    /// §5.7: a missing REQUIRED `flows` is an error that names the scheme. A
+    /// flow this version does not know leaves its scheme out and keeps the
+    /// card, as a scheme type it does not know does.
+    #[test]
+    fn test_oauth2_scheme_without_a_known_flow_is_not_given_one() {
+        let card = |oauth2: Value| {
+            from_value::<AgentCard>(serde_json::json!({
+                "name": "agent",
+                "securitySchemes": {
+                    "oauth": {"oauth2SecurityScheme": oauth2},
+                    "bearer": {"httpAuthSecurityScheme": {"scheme": "Bearer"}},
+                }
+            }))
+        };
+
+        assert_eq!(
+            card(serde_json::json!({})).unwrap_err().to_string(),
+            "invalid ProtoJSON payload: \
+             securitySchemes.oauth.oauth2SecurityScheme.flows: is required"
+        );
+        for flows in [
+            serde_json::json!({}),
+            serde_json::json!({"futureFlow": {"tokenUrl": "https://example.com/token"}}),
+        ] {
+            let schemes = card(serde_json::json!({"flows": flows}))
+                .unwrap()
+                .security_schemes
+                .unwrap();
+            assert_eq!(schemes.keys().collect::<Vec<_>>(), ["bearer"], "{flows}");
+        }
     }
 
     #[test]
