@@ -61,13 +61,20 @@ struct RestErrorStatus {
 pub struct RestTransport {
     client: Client,
     base_url: String,
+    url_suffix: String,
 }
 
 impl RestTransport {
     /// Build a `RestTransport` from a pre-constructed `reqwest::Client`.
     pub fn new(client: Client, base_url: String) -> Self {
-        let base_url = base_url.trim_end_matches('/').to_string();
-        RestTransport { client, base_url }
+        // Insert operation paths before any query or fragment. Keep the
+        // suffix verbatim, including trailing slashes in query values.
+        let (base, suffix) = base_url.split_at(base_url.find(['?', '#']).unwrap_or(base_url.len()));
+        RestTransport {
+            client,
+            base_url: base.trim_end_matches('/').to_owned(),
+            url_suffix: suffix.to_owned(),
+        }
     }
 
     fn build_request(
@@ -76,7 +83,7 @@ impl RestTransport {
         path: &str,
         params: &ServiceParams,
     ) -> reqwest::RequestBuilder {
-        let url = format!("{}{}", self.base_url, path);
+        let url = format!("{}{path}{}", self.base_url, self.url_suffix);
         let mut builder = self.client.request(method, &url);
         for (key, values) in params {
             for v in values {
@@ -737,6 +744,38 @@ mod tests {
         };
         let _ = transport.get_task(&params, &req).await;
         assert_eq!(line.await.unwrap(), "GET /a2a/tasks/t1 HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn test_task_path_precedes_interface_query_and_fragment() {
+        let (url, line) = spawn_request_line_server().await;
+        let transport = RestTransport::new(
+            crate::default_reqwest_client(None).unwrap(),
+            format!("{url}/?route=eu%2Fwest&prefix=/"),
+        );
+        let req = GetTaskRequest {
+            id: "a/b".into(),
+            history_length: Some(2),
+            tenant: Some("acme eu".into()),
+        };
+        let _ = transport.get_task(&ServiceParams::new(), &req).await;
+        assert_eq!(
+            line.await.unwrap(),
+            "GET /a2a/acme%20eu/tasks/a%2Fb?route=eu%2Fwest&prefix=/&historyLength=2 HTTP/1.1"
+        );
+
+        let (url, line) = spawn_request_line_server().await;
+        let transport = RestTransport::new(
+            crate::default_reqwest_client(None).unwrap(),
+            format!("{url}#agent"),
+        );
+        let _ = transport
+            .get_extended_agent_card(
+                &ServiceParams::new(),
+                &GetExtendedAgentCardRequest { tenant: None },
+            )
+            .await;
+        assert_eq!(line.await.unwrap(), "GET /a2a/extendedAgentCard HTTP/1.1");
     }
 
     /// §5.6.1: a timestamp on the wire is UTC with the `Z` designator and
