@@ -11,6 +11,10 @@
 //! routes here when it sees a `tck-` prefix and otherwise runs the ITK
 //! instruction path, so one binary serves both suites.
 //!
+//! a2a-tck uses the same `tck-` names but puts them in the `messageId`
+//! (`scenarios/*.feature` there), so a message that names no behaviour in its
+//! text is looked up by its id.
+//!
 //! `acts/sut-behaviors.yaml` is what this SDK claims; this file is what it
 //! does. Nothing here restates the list of names — the prefix is read out of
 //! the message, and one that reaches `dispatch` without a branch fails the
@@ -93,6 +97,26 @@ pub fn behavior_in(text: &str) -> Option<String> {
     (name.len() > "tck-".len()).then(|| name.to_string())
 }
 
+/// The behaviour an a2a-tck `messageId` names: `tck-<name>-<session>`, where the
+/// session is eight hex digits and a follow-up may add an index after it.
+fn behavior_in_id(id: &str) -> Option<String> {
+    let name = behavior_in(id)?;
+    let is_session = |word: &str| word.len() == 8 && word.bytes().all(|b| b.is_ascii_hexdigit());
+    let words: Vec<&str> = name
+        .split('-')
+        .take_while(|word| !is_session(word))
+        .collect();
+    Some(words.join("-"))
+}
+
+/// The text goes first, so an ACTS message that names a behaviour ignores its id.
+fn declared_by(message: &Message) -> Option<String> {
+    message
+        .text()
+        .and_then(behavior_in)
+        .or_else(|| behavior_in_id(&message.message_id))
+}
+
 /// The behaviour this request belongs to, from the incoming message or the
 /// task that opened the conversation.
 ///
@@ -101,20 +125,13 @@ pub fn behavior_in(text: &str) -> Option<String> {
 /// where it was declared. The server writes `history` once, at task creation,
 /// so `history[0]` is that opening message.
 pub fn behavior_for(ctx: &ExecutorContext) -> Option<String> {
-    if let Some(named) = ctx
-        .message
-        .as_ref()
-        .and_then(Message::text)
-        .and_then(behavior_in)
-    {
-        return Some(named);
-    }
-    ctx.stored_task
-        .as_ref()
-        .and_then(|task| task.history.as_ref())
-        .and_then(|history| history.first())
-        .and_then(Message::text)
-        .and_then(behavior_in)
+    ctx.message.as_ref().and_then(declared_by).or_else(|| {
+        ctx.stored_task
+            .as_ref()
+            .and_then(|task| task.history.as_ref())
+            .and_then(|history| history.first())
+            .and_then(declared_by)
+    })
 }
 
 fn status(ctx: &ExecutorContext, state: TaskState, text: Option<&str>) -> StreamResponse {
@@ -346,6 +363,78 @@ mod tests {
             Some("tck-nonesuch".to_string())
         );
         assert!(artifact_parts("tck-nonesuch").is_none());
+    }
+
+    fn behavior_of(incoming: (&str, &str), opening: Option<(&str, &str)>) -> Option<String> {
+        let message = |(id, text): (&str, &str)| Message {
+            message_id: id.to_string(),
+            ..Message::new(Role::User, vec![Part::text(text)])
+        };
+        behavior_for(&ExecutorContext {
+            message: Some(message(incoming)),
+            task_id: "task-1".to_string(),
+            stored_task: opening.map(|opening| Task {
+                id: "task-1".to_string(),
+                context_id: "ctx-1".to_string(),
+                status: TaskStatus {
+                    state: TaskState::InputRequired,
+                    message: None,
+                    timestamp: None,
+                },
+                artifacts: None,
+                history: Some(vec![message(opening)]),
+                metadata: None,
+            }),
+            context_id: "ctx-1".to_string(),
+            metadata: None,
+            user: None,
+            service_params: Default::default(),
+            tenant: None,
+        })
+    }
+
+    #[test]
+    fn an_a2a_tck_message_id_names_the_behaviour() {
+        for (id, behavior) in [
+            ("tck-complete-task-bae246c0", "tck-complete-task"),
+            ("tck-artifact-file-url-bae246c0", "tck-artifact-file-url"),
+            ("tck-stream-001-12345678", "tck-stream-001"),
+            // `create_multiturn_task_with_history` numbers its follow-ups.
+            ("tck-input-required-bae246c0-1", "tck-input-required"),
+            ("tck-cancel", "tck-cancel"),
+        ] {
+            assert_eq!(
+                behavior_of((id, "TCK artifact test"), None).as_deref(),
+                Some(behavior),
+                "{id}"
+            );
+        }
+        assert_eq!(behavior_of(("msg-1", "TCK artifact test"), None), None);
+    }
+
+    #[test]
+    fn an_a2a_tck_follow_up_changes_the_behaviour_of_its_task() {
+        let opening = Some(("tck-input-required-bae246c0", "TCK prerequisite"));
+        assert_eq!(
+            behavior_of(("tck-complete-task-bae246c0", "TCK follow-up"), opening).as_deref(),
+            Some("tck-complete-task")
+        );
+        assert_eq!(
+            behavior_of(("msg-2", "TCK follow-up"), opening).as_deref(),
+            Some("tck-input-required")
+        );
+    }
+
+    #[test]
+    fn the_text_of_an_acts_message_wins_over_its_id() {
+        assert_eq!(
+            behavior_of(("tck-complete-task-bae246c0", "tck-cancel start"), None).as_deref(),
+            Some("tck-cancel")
+        );
+        assert_eq!(
+            behavior_of(("msg-2", "done"), Some(("msg-1", "tck-multi-turn start"))).as_deref(),
+            Some("tck-multi-turn")
+        );
     }
 
     #[test]
