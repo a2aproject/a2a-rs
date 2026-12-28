@@ -12,7 +12,7 @@ This is the whole client:
 
 ## Connect
 
-`AgentCardResolver` fetches the card from `/.well-known/agent-card.json` under the URL. `A2AClientFactory` turns the card into a client: it ranks the card's interfaces against the client's preferred bindings and returns a client for the first transport that connects. JSON-RPC and REST are registered by default, and the `a2a-grpc` and `a2a-slimrpc` crates add the gRPC and SLIM RPC bindings. The greeter's card lists JSON-RPC and REST, so that is what the client talks.
+`AgentCardResolver` appends `/.well-known/agent-card.json` to the base URL’s path and preserves its query parameters. `A2AClientFactory` turns the card into a client: it ranks the card's interfaces against the client's preferred bindings and returns a client for the first transport that connects. JSON-RPC and REST are registered by default, and the `a2a-grpc` and `a2a-slimrpc` crates add the gRPC and SLIM RPC bindings. The greeter's card lists JSON-RPC and REST, so that is what the client talks.
 
 ## Send a message
 
