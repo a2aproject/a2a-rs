@@ -1418,7 +1418,15 @@ impl DefaultRequestHandler {
         } else {
             stored_task
         };
-        let mut message_state = return_immediately.then_some(TaskState::Completed);
+        // A Message answer completes only a task this call created; one that
+        // existed keeps the state the message found it in.
+        let message_state = return_immediately.then(|| {
+            if req.message.task_id.is_some() {
+                task.status.state.clone()
+            } else {
+                TaskState::Completed
+            }
+        });
         if return_immediately
             && matches!(
                 task.status.state,
@@ -1427,9 +1435,7 @@ impl DefaultRequestHandler {
         {
             // The caller gets the task before the executor reports: the
             // question is answered (and in the history), the agent at work.
-            // Stored too, so that polling does not find the old question. A
-            // Message answer leaves the task open for more input, as it was.
-            message_state = Some(task.status.state);
+            // Stored too, so that polling does not find the old question.
             task.status = TaskStatus {
                 state: TaskState::Working,
                 message: None,
@@ -6623,6 +6629,49 @@ mod tests {
             assert_eq!(task.status.state, state);
             assert_eq!(task.status.message.unwrap().text(), Some("answer"));
         }
+    }
+
+    /// A Message answer to a follow-up says nothing about the task being
+    /// done: a task that was WORKING before the call stays WORKING.
+    #[tokio::test]
+    async fn test_return_immediately_message_answer_does_not_complete_a_working_task() {
+        let handler = DefaultRequestHandler::new(
+            ScriptedExecutor(|ctx: &ExecutorContext| {
+                if ctx.message.as_ref().and_then(Message::text) == Some("how is it going?") {
+                    let answer = Message::new(Role::Agent, vec![Part::text("still working on it")]);
+                    return vec![(None, Ok(StreamResponse::Message(answer)))];
+                }
+                vec![(None, Ok(status_event(ctx, TaskState::Working, None)))]
+            }),
+            InMemoryTaskStore::new(),
+        );
+        let response = within(handler.send_message(&ServiceParams::new(), send_request()))
+            .await
+            .unwrap();
+        let SendMessageResponse::Task(task) = response else {
+            panic!("expected a Task response, got {response:?}");
+        };
+        assert_eq!(task.status.state, TaskState::Working);
+        // A message is refused while the first turn is still registered.
+        within(async {
+            while handler.execution_manager.get(&task.id).await.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        within(handler.send_message(
+            &ServiceParams::new(),
+            returning_immediately("how is it going?", Some(task.id.clone())),
+        ))
+        .await
+        .unwrap();
+        let task = poll_status_message(&handler, &task.id).await;
+        assert_eq!(task.status.state, TaskState::Working);
+        assert_eq!(
+            task.status.message.unwrap().text(),
+            Some("still working on it")
+        );
     }
 
     /// A blocking `SendMessage` returns when the task reaches an interrupted
