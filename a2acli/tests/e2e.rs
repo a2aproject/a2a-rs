@@ -95,6 +95,9 @@ struct ServerState {
 const POLLS_UNTIL_SETTLED: u32 = 3;
 /// Fixture task id that never settles, for exercising `--timeout`.
 const STUCK_TASK_ID: &str = "task-stuck";
+/// Fixture task id of an agent that stops answering: `GetTask` never returns,
+/// and `SubscribeToTask` only once, with a stream that ends unsettled.
+const STALLED_TASK_ID: &str = "task-stalled";
 
 /// `task subscribe` resumption fixture ids (§9.4, `A2ACLI_TASK_SUBSCRIBE_002`).
 /// Each first `subscribe_to_task` call ends the stream before the task
@@ -646,6 +649,14 @@ impl RequestHandler for TestHandler {
                 reference_task_ids: None,
             }));
         }
+        if text == "start-stalled" {
+            return Ok(SendMessageResponse::Task(make_task(
+                STALLED_TASK_ID,
+                "ctx-stalled",
+                TaskState::Working,
+                "stalled",
+            )));
+        }
         if text == "start-pending" {
             // A task that starts WORKING and only settles after
             // POLLS_UNTIL_SETTLED calls to get_task, so tests can observe
@@ -772,6 +783,9 @@ impl RequestHandler for TestHandler {
         _params: &ServiceParams,
         req: GetTaskRequest,
     ) -> Result<Task, A2AError> {
+        if req.id == STALLED_TASK_ID {
+            std::future::pending::<()>().await;
+        }
         if req.id == STUCK_TASK_ID {
             return Ok(make_task(&req.id, "ctx-stuck", TaskState::Working, "stuck"));
         }
@@ -867,6 +881,12 @@ impl RequestHandler for TestHandler {
             return Ok(Box::pin(stream::once(async {
                 Err(A2AError::internal("stream failed"))
             })));
+        }
+        if req.id == STALLED_TASK_ID {
+            if self.state.received_calls.lock().unwrap().len() > 1 {
+                std::future::pending::<()>().await;
+            }
+            return Ok(Box::pin(stream::iter([working_status_update(&req.id)])));
         }
         if let Some(result) = subscribe_resumption_events(&self.state, &req.id) {
             return result.map(|events| Box::pin(stream::iter(events)) as _);
@@ -1891,6 +1911,59 @@ async fn task_get_wait_times_out() {
     );
     assert!(stderr.contains("timed out"));
     assert!(stderr.contains(STUCK_TASK_ID));
+}
+
+/// `--timeout` ends a wait even if the agent accepts a request and never
+/// answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_times_out_when_the_agent_stops_answering() {
+    for command in [
+        &["send", "start-stalled"][..],
+        &["task", "get", STALLED_TASK_ID, "--wait"],
+        &["task", "subscribe", STALLED_TASK_ID],
+    ] {
+        let server = TestServer::spawn().await;
+
+        let output = AssertCommand::cargo_bin("a2acli")
+            .unwrap()
+            .args(["--agent-card", server.base_url.as_str(), "--output", "json"])
+            .args(["--poll-interval", "10ms", "--timeout", "50ms"])
+            .args(command)
+            .timeout(std::time::Duration::from_secs(20))
+            .output()
+            .unwrap();
+
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(5), "{command:?}: {stderr}");
+        let envelope = parse_error_envelope(stderr.lines().next_back().unwrap());
+        assert_eq!(envelope["error"]["code"], "A2ACLI_ERR_TIMEOUT");
+    }
+}
+
+/// With a `--timeout` below `--poll-interval`, the only reconnect is sent at
+/// the deadline: it still gets time to be answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconnect_sent_at_the_deadline_can_still_be_answered() {
+    let server = TestServer::spawn().await;
+
+    let output = run_cli_success(
+        &server,
+        &[
+            "--compact",
+            "--timeout",
+            "50ms",
+            "task",
+            "subscribe",
+            SUBSCRIBE_CUT_THEN_SETTLE_ID,
+        ],
+    );
+
+    let events = parse_json_lines(&output);
+    assert_eq!(
+        events.last().unwrap()["task"]["status"]["state"],
+        "TASK_STATE_COMPLETED",
+        "{events:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
