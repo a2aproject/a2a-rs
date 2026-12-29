@@ -25,6 +25,10 @@ name = "quickstart-client"
 path = "src/quickstart/client.rs"
 
 [[bin]]
+name = "push-server"
+path = "src/quickstart/push_server.rs"
+
+[[bin]]
 name = "helloworld-tls-server"
 path = "src/helloworld_tls/server.rs"
 

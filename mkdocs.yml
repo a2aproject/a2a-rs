@@ -36,6 +36,7 @@ nav:
   - Guides:
       - Transports: guides/transports.md
       - The server: guides/server.md
+      - Streaming and push notifications: guides/streaming-and-push.md
   - Reference:
       - Crates:
           - reference/crates/index.md
