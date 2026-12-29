@@ -374,7 +374,7 @@ impl Transport for SlimRpcTransport {
                 "AgentCard",
             )
             .await?;
-        Ok(pbconv::from_proto_agent_card(&response))
+        pbconv::from_proto_agent_card(&response).map_err(pbconv::invalid_response)
     }
 
     async fn destroy(&self) -> Result<(), A2AError> {

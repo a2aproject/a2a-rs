@@ -255,7 +255,7 @@ impl Transport for GrpcTransport {
             .get_extended_agent_card(grpc_req)
             .await
             .map_err(|s| status_to_a2a_error(&s))?;
-        Ok(pbconv::from_proto_agent_card(response.get_ref()))
+        pbconv::from_proto_agent_card(response.get_ref()).map_err(pbconv::invalid_response)
     }
 
     async fn destroy(&self) -> Result<(), A2AError> {

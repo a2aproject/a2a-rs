@@ -1137,8 +1137,13 @@ pub fn to_proto_security_scheme(s: &SecurityScheme) -> proto::SecurityScheme {
     proto::SecurityScheme { scheme }
 }
 
-pub fn from_proto_security_scheme(s: &proto::SecurityScheme) -> Option<SecurityScheme> {
-    match &s.scheme {
+/// `Ok(None)` is a scheme of a type this version does not know, or an OAuth2
+/// scheme whose `flows` holds no flow it knows (`"flows": {}` looks the same
+/// after decoding). An OAuth2 scheme without the REQUIRED `flows` is a violation.
+pub fn from_proto_security_scheme(
+    s: &proto::SecurityScheme,
+) -> Result<Option<SecurityScheme>, FieldViolation> {
+    let scheme = match &s.scheme {
         Some(proto::security_scheme::Scheme::ApiKeySecurityScheme(ak)) => {
             Some(SecurityScheme::ApiKey(ApiKeySecurityScheme {
                 location: ak.location.clone(),
@@ -1154,19 +1159,17 @@ pub fn from_proto_security_scheme(s: &proto::SecurityScheme) -> Option<SecurityS
             }))
         }
         Some(proto::security_scheme::Scheme::Oauth2SecurityScheme(oa)) => {
-            Some(SecurityScheme::OAuth2(OAuth2SecurityScheme {
-                description: empty_to_none(&oa.description),
-                flows: oa
-                    .flows
-                    .as_ref()
-                    .and_then(from_proto_oauth_flows)
-                    .unwrap_or(OAuthFlows::ClientCredentials(ClientCredentialsOAuthFlow {
-                        token_url: String::new(),
-                        scopes: HashMap::new(),
-                        refresh_url: None,
-                    })),
-                oauth2_metadata_url: empty_to_none(&oa.oauth2_metadata_url),
-            }))
+            let flows = oa
+                .flows
+                .as_ref()
+                .ok_or_else(|| required("oauth2SecurityScheme.flows"))?;
+            from_proto_oauth_flows(flows).map(|flows| {
+                SecurityScheme::OAuth2(OAuth2SecurityScheme {
+                    description: empty_to_none(&oa.description),
+                    flows,
+                    oauth2_metadata_url: empty_to_none(&oa.oauth2_metadata_url),
+                })
+            })
         }
         Some(proto::security_scheme::Scheme::OpenIdConnectSecurityScheme(oi)) => {
             Some(SecurityScheme::OpenIdConnect(OpenIdConnectSecurityScheme {
@@ -1180,7 +1183,8 @@ pub fn from_proto_security_scheme(s: &proto::SecurityScheme) -> Option<SecurityS
             }))
         }
         None => None,
-    }
+    };
+    Ok(scheme)
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,8 +1344,8 @@ pub fn to_proto_agent_card(c: &AgentCard) -> proto::AgentCard {
     }
 }
 
-pub fn from_proto_agent_card(c: &proto::AgentCard) -> AgentCard {
-    AgentCard {
+pub fn from_proto_agent_card(c: &proto::AgentCard) -> Result<AgentCard, FieldViolation> {
+    Ok(AgentCard {
         name: c.name.clone(),
         description: c.description.clone(),
         version: c.version.clone(),
@@ -1367,8 +1371,13 @@ pub fn from_proto_agent_card(c: &proto::AgentCard) -> AgentCard {
             Some(
                 c.security_schemes
                     .iter()
-                    .filter_map(|(k, v)| from_proto_security_scheme(v).map(|ss| (k.clone(), ss)))
-                    .collect(),
+                    .filter_map(|(k, v)| {
+                        from_proto_security_scheme(v)
+                            .map_err(|v| within(format!("securitySchemes.{k}"), v))
+                            .transpose()
+                            .map(|scheme| scheme.map(|scheme| (k.clone(), scheme)))
+                    })
+                    .collect::<Result<_, _>>()?,
             )
         },
         security_requirements: if c.security_requirements.is_empty() {
@@ -1391,7 +1400,7 @@ pub fn from_proto_agent_card(c: &proto::AgentCard) -> AgentCard {
                     .collect(),
             )
         },
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1567,7 +1576,7 @@ mod tests {
             description: Some("API key auth".to_string()),
         });
         let proto_ss = to_proto_security_scheme(&ss);
-        let back = from_proto_security_scheme(&proto_ss).unwrap();
+        let back = from_proto_security_scheme(&proto_ss).unwrap().unwrap();
         assert_eq!(ss, back);
     }
 
@@ -1599,7 +1608,7 @@ mod tests {
             signatures: None,
         };
         let proto_card = to_proto_agent_card(&card);
-        let back = from_proto_agent_card(&proto_card);
+        let back = from_proto_agent_card(&proto_card).unwrap();
         assert_eq!(card, back);
     }
 
@@ -1958,7 +1967,7 @@ mod tests {
             bearer_format: Some("JWT".to_string()),
         });
         let proto = to_proto_security_scheme(&ss);
-        let back = from_proto_security_scheme(&proto).unwrap();
+        let back = from_proto_security_scheme(&proto).unwrap().unwrap();
         assert_eq!(ss, back);
     }
 
@@ -1969,7 +1978,7 @@ mod tests {
             description: None,
         });
         let proto = to_proto_security_scheme(&ss);
-        let back = from_proto_security_scheme(&proto).unwrap();
+        let back = from_proto_security_scheme(&proto).unwrap().unwrap();
         assert_eq!(ss, back);
     }
 
@@ -1979,14 +1988,14 @@ mod tests {
             description: Some("mTLS".to_string()),
         });
         let proto = to_proto_security_scheme(&ss);
-        let back = from_proto_security_scheme(&proto).unwrap();
+        let back = from_proto_security_scheme(&proto).unwrap().unwrap();
         assert_eq!(ss, back);
     }
 
     #[test]
     fn test_security_scheme_none() {
         let proto = proto::SecurityScheme { scheme: None };
-        assert!(from_proto_security_scheme(&proto).is_none());
+        assert_eq!(from_proto_security_scheme(&proto).unwrap(), None);
     }
 
     #[test]
@@ -2074,7 +2083,7 @@ mod tests {
             oauth2_metadata_url: Some("https://meta.example.com".to_string()),
         });
         let proto = to_proto_security_scheme(&ss);
-        let back = from_proto_security_scheme(&proto).unwrap();
+        let back = from_proto_security_scheme(&proto).unwrap().unwrap();
         assert_eq!(ss, back);
     }
 
@@ -2175,7 +2184,7 @@ mod tests {
             }]),
         };
         let proto = to_proto_agent_card(&card);
-        let back = from_proto_agent_card(&proto);
+        let back = from_proto_agent_card(&proto).unwrap();
         assert_eq!(card, back);
     }
 
