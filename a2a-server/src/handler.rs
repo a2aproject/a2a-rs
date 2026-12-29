@@ -307,6 +307,13 @@ impl ExecutionManager {
         executions.get(task_id).cloned()
     }
 
+    /// Closes the push gate of the task's registered execution, if any.
+    async fn close_push_gate(&self, task_id: &str) {
+        if let Some(active) = self.get(task_id).await {
+            active.push_gate.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Subscribes to the task's registered execution or, when there is none,
     /// to the next one `start` registers. Decided under the registry lock, so
     /// an execution registering meanwhile is either found here or finds the
@@ -1622,6 +1629,9 @@ impl RequestHandler for DefaultRequestHandler {
         // returns the current task (matching a2a-go). Other terminal states
         // are still not cancelable, per A2A and a2a-cli SPEC.md §10.4.
         if task.status.state == TaskState::Canceled {
+            // The cancel that committed CANCELED may not have closed the
+            // push gate yet; this one must not be acknowledged before it is.
+            self.execution_manager.close_push_gate(&req.id).await;
             return Ok(task);
         }
         if task.status.state.is_terminal() {
@@ -1639,6 +1649,7 @@ impl RequestHandler for DefaultRequestHandler {
                 // other terminal state is still not cancelable.
                 let raced = self.load_task(&req.id).await?;
                 if raced.status.state == TaskState::Canceled {
+                    self.execution_manager.close_push_gate(&req.id).await;
                     return Ok(raced);
                 }
                 return Err(error);
@@ -8426,8 +8437,8 @@ mod tests {
         assert_eq!(card.name, "full");
     }
     // ---- A push after an acknowledged cancel (A2A cancel form), reproduced at 7b6de5d.
-    // drive_execution applies an event (h:641) and then pushes it (h:646-656); a cancel_task that
-    // runs completely in between (h:1306-1436) is acknowledged before that push is POSTed. The window
+    // drive_execution applies an event and then pushes it (`send_execution_push`); a cancel_task that
+    // runs completely in between is acknowledged before that push is POSTed. The window
     // is held open by a push configuration store whose `list` for the execution's artifact waits
     // until the cancel has returned (or 1 s has passed): a slow configuration store or webhook lookup.
 
@@ -8533,7 +8544,52 @@ mod tests {
         (kind, canceled)
     }
 
+    /// A task store whose `begin_cancel` commits and then answers late: it signals
+    /// `committed` and waits for `resume` before it returns.
+    struct At10LateCancelStore {
+        inner: InMemoryTaskStore,
+        committed: Arc<Notify>,
+        resume: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl TaskStore for At10LateCancelStore {
+        async fn create(&self, task: Task) -> Result<TaskVersion, A2AError> {
+            self.inner.create(task).await
+        }
+
+        async fn update(&self, task: Task) -> Result<TaskVersion, A2AError> {
+            self.inner.update(task).await
+        }
+
+        async fn get(&self, id: &str) -> Result<Option<Task>, A2AError> {
+            self.inner.get(id).await
+        }
+
+        async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
+            self.inner.list(req).await
+        }
+
+        async fn begin_cancel(&self, id: &str) -> Result<Task, A2AError> {
+            let task = self.inner.begin_cancel(id).await?;
+            let resume = self.resume.notified();
+            self.committed.notify_one();
+            resume.await;
+            Ok(task)
+        }
+    }
+
     async fn at10_trial() -> (usize, usize, Vec<String>) {
+        at10_trial_with(InMemoryTaskStore::new(), None).await
+    }
+
+    /// One trial. With `first_cancel`, a first cancel is started and left inside
+    /// `begin_cancel` after its commit (`committed`), and the cancel that is measured is a
+    /// second one of the same task; the first is let go (`resume`) once that has returned.
+    async fn at10_trial_with(
+        task_store: impl crate::TaskStore,
+        first_cancel: Option<(Arc<Notify>, Arc<Notify>)>,
+    ) -> (usize, usize, Vec<String>) {
         install_crypto_provider();
         let (sender, mut pushes) = mpsc::unbounded_channel();
         let app = Router::new()
@@ -8564,7 +8620,7 @@ mod tests {
                 At10Executor {
                     release: release.clone(),
                 },
-                InMemoryTaskStore::new(),
+                task_store,
             )
             .with_push_notifications(
                 store,
@@ -8611,11 +8667,32 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // the execution's next event: applied (h:641), then its push waits in `list`
+        // the execution's next event: applied, then its push waits in `list`
         armed.store(true, Ordering::SeqCst);
         let in_list = entered.notified();
         release.notify_one();
         timeout(Duration::from_secs(5), in_list).await.unwrap();
+        // with `first_cancel`: a cancel that has committed and not yet closed the gate
+        let first = match &first_cancel {
+            Some((committed, _)) => {
+                let (h1, tid) = (handler.clone(), task_id.clone());
+                let committed = committed.notified();
+                let first = tokio::spawn(async move {
+                    h1.cancel_task(
+                        &ServiceParams::new(),
+                        CancelTaskRequest {
+                            id: tid,
+                            metadata: None,
+                            tenant: None,
+                        },
+                    )
+                    .await
+                });
+                timeout(Duration::from_secs(5), committed).await.unwrap();
+                Some(first)
+            }
+            None => None,
+        };
         // the cancel, while that push is pending
         let h2 = handler.clone();
         let tid = task_id.clone();
@@ -8640,6 +8717,13 @@ mod tests {
         gate.notify_one();
         let (result, ack) = cancel.await.unwrap();
         assert_eq!(result.unwrap().status.state, TaskState::Canceled);
+        if let (Some(first), Some((_, resume))) = (first, &first_cancel) {
+            // the pending push decides before the first cancel goes on
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            resume.notify_one();
+            let first = timeout(Duration::from_secs(5), first).await.unwrap();
+            assert_eq!(first.unwrap().unwrap().status.state, TaskState::Canceled);
+        }
         // collect the pushes that follow, with their arrival instants
         let mut kinds = Vec::new();
         let (mut late_other, mut late_canceled) = (0, 0);
@@ -8671,6 +8755,35 @@ mod tests {
         assert_eq!(
             failed, 0,
             "a push of the task was POSTed after its cancel was acknowledged"
+        );
+    }
+
+    /// The same for a second cancel of a task whose first cancel has committed CANCELED and
+    /// not yet closed the push gate: the second one is acknowledged at once, and no event of
+    /// the task other than CANCELED is POSTed after it returned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn at10_no_push_after_a_second_cancel_returned() {
+        let mut failed = 0;
+        for i in 0..4 {
+            let (committed, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let store = At10LateCancelStore {
+                inner: InMemoryTaskStore::new(),
+                committed: committed.clone(),
+                resume: resume.clone(),
+            };
+            let (late_other, late_canceled, kinds) =
+                at10_trial_with(store, Some((committed, resume))).await;
+            println!(
+                "AT10 second cancel, trial {i}: late_non_canceled={late_other} late_canceled={late_canceled} pushes={kinds:?}"
+            );
+            failed += usize::from(late_other > 0);
+        }
+        println!(
+            "AT10 trials with a non-CANCELED push after the second cancel returned: {failed} of 4"
+        );
+        assert_eq!(
+            failed, 0,
+            "a push of the task was POSTed after a second cancel was acknowledged"
         );
     }
 
