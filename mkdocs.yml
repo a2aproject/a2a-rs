@@ -36,6 +36,7 @@ nav:
   - Guides:
       - Transports: guides/transports.md
       - The server: guides/server.md
+      - Cards, auth, tenancy and errors: guides/cards-auth-and-errors.md
   - Reference:
       - Crates:
           - reference/crates/index.md
