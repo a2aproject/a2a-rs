@@ -44,7 +44,7 @@ env:
   # Live interop pins. Renovate bumps them together, in one PR, through the
   # regex managers in renovate.json.
   A2A_CLI_VERSION: v0.5.0
-  SLIM_GATEWAY_IMAGE: ghcr.io/agntcy/slim:3.5.2@sha256:b21cc204e0ebc41d8c584fdeb16829df2b8aaeed227094ba574f7122f440d3a1
+  SLIM_GATEWAY_IMAGE: ghcr.io/agntcy/slim:3.6.0@sha256:374a5cf9e3b714b48ded198380993e6f22ec337952908d048c9e499a17580bae
   SLIM_A2A_GO_REF: 64294efdb99b5b2c800b0aa0c9a4ef03e605a985 # v0.5.3
 
 # Least privilege by default; nothing is published from this job.

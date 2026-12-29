@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/a2aproject/a2a-rs/compare/a2a-grpc-v0.4.0...a2a-grpc-v0.4.1) - 2026-12-17
+
+### Fixed
+
+- *(grpc)* send Struct error details to gRPC clients ([#515](https://github.com/a2aproject/a2a-rs/pull/515))
+
+### Other
+
+- *(deps)* update the lockfile and pass rustls a crypto provider ([#738](https://github.com/a2aproject/a2a-rs/pull/738))
+
 ## [0.4.0](https://github.com/a2aproject/a2a-rs/compare/a2a-grpc-v0.3.11...a2a-grpc-v0.4.0) - 2026-11-26
 
 ### Fixed
