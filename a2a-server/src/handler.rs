@@ -557,40 +557,16 @@ fn is_terminal_event(event: &StreamResponse) -> bool {
     }
 }
 
-fn task_id_for_event(event: &StreamResponse) -> Option<&str> {
-    match event {
-        StreamResponse::Task(task) => Some(&task.id),
-        StreamResponse::StatusUpdate(update) => Some(&update.task_id),
-        StreamResponse::ArtifactUpdate(update) => Some(&update.task_id),
-        StreamResponse::Message(_) => None,
-    }
-}
-
-fn should_interrupt_non_streaming(
-    req: &SendMessageRequest,
-    event: &StreamResponse,
-) -> Option<TaskId> {
-    if req
-        .configuration
-        .as_ref()
-        .and_then(|config| config.return_immediately)
-        .unwrap_or(false)
-    {
-        return match event {
-            StreamResponse::Message(_) => None,
-            _ => task_id_for_event(event).map(ToOwned::to_owned),
-        };
-    }
-
-    match event {
-        StreamResponse::Task(task) if task.status.state == TaskState::AuthRequired => {
-            Some(task.id.clone())
-        }
-        StreamResponse::StatusUpdate(update) if update.status.state == TaskState::AuthRequired => {
-            Some(update.task_id.clone())
-        }
-        _ => None,
-    }
+/// The task an event leaves in an interrupted state (`INPUT_REQUIRED`,
+/// `AUTH_REQUIRED`), where a blocking `SendMessage` returns
+/// (`SendMessageConfiguration.return_immediately` in `a2a.proto`).
+fn interrupted_task_id(event: &StreamResponse) -> Option<&str> {
+    let (task_id, state) = match event {
+        StreamResponse::Task(task) => (&task.id, &task.status.state),
+        StreamResponse::StatusUpdate(update) => (&update.task_id, &update.status.state),
+        _ => return None,
+    };
+    matches!(state, TaskState::InputRequired | TaskState::AuthRequired).then_some(task_id)
 }
 
 async fn send_push_notifications(
@@ -746,6 +722,33 @@ fn status_update(task: &Task) -> StreamResponse {
     })
 }
 
+/// A Message answer as the status update that carries it on the task; any
+/// other event untouched.
+fn message_as_status(
+    event: StreamResponse,
+    task_id: &str,
+    context_id: &str,
+    state: &TaskState,
+) -> StreamResponse {
+    let StreamResponse::Message(mut message) = event else {
+        return event;
+    };
+    message.task_id.get_or_insert_with(|| task_id.to_owned());
+    message
+        .context_id
+        .get_or_insert_with(|| context_id.to_owned());
+    StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+        task_id: task_id.to_owned(),
+        context_id: context_id.to_owned(),
+        status: TaskStatus {
+            state: state.clone(),
+            message: Some(message),
+            timestamp: None,
+        },
+        metadata: None,
+    })
+}
+
 /// A subscription released by a cancel between turns before its stream began:
 /// the task as read first (§3.1.6), then the cancellation's events. A task
 /// already terminal ends the stream, as a terminal snapshot does in
@@ -848,12 +851,17 @@ fn open_with_task(
         .boxed()
 }
 
+/// `message_state` is set when the caller already got the task
+/// (`return_immediately`): a Message answer is then recorded as the task's
+/// status, in that state, so the caller can still read it from the task.
 async fn drive_execution(
     runtime: ExecutionRuntime,
     task_id: TaskId,
     active: Arc<ActiveExecution>,
     exec_ctx: crate::ExecutorContext,
+    message_state: Option<TaskState>,
 ) {
+    let context_id = exec_ctx.context_id.clone();
     let _abandon = AbandonOnDrop(Arc::clone(&active));
     let mut current_task = {
         let state = active.state.read().await;
@@ -878,6 +886,9 @@ async fn drive_execution(
                 }
                 answered = message;
                 tracked |= !message;
+                if let Some(state) = &message_state {
+                    event = message_as_status(event, &task_id, &context_id, state);
+                }
                 backfill_status_timestamp(&mut event);
                 // Before the status is stored, so a reply to it finds the turn
                 // at `Asked`.
@@ -1362,6 +1373,7 @@ impl DefaultRequestHandler {
         params: &ServiceParams,
         req: SendMessageRequest,
         include_task_snapshot_in_context: bool,
+        return_immediately: bool,
     ) -> Result<StartedExecution, A2AError> {
         if req.message.role != Role::User {
             let received = match req.message.role {
@@ -1396,9 +1408,41 @@ impl DefaultRequestHandler {
             }
             None => None,
         };
-        let (task, stored_task, context_id) = self.prepare_task_for_execution(&req).await?;
+        let (mut task, stored_task, context_id) = self.prepare_task_for_execution(&req).await?;
         let task_id = task.id.clone();
         self.save_request_push_config(&task_id, &req).await?;
+        // The executor sees the task as the message found it, so it can tell
+        // a reply to its question from a new request.
+        let context_task = if include_task_snapshot_in_context {
+            Some(task.clone())
+        } else {
+            stored_task
+        };
+        // A Message answer completes only a task this call created; one that
+        // existed keeps the state the message found it in.
+        let message_state = return_immediately.then(|| {
+            if req.message.task_id.is_some() {
+                task.status.state.clone()
+            } else {
+                TaskState::Completed
+            }
+        });
+        if return_immediately
+            && matches!(
+                task.status.state,
+                TaskState::InputRequired | TaskState::AuthRequired
+            )
+        {
+            // The caller gets the task before the executor reports: the
+            // question is answered (and in the history), the agent at work.
+            // Stored too, so that polling does not find the old question.
+            task.status = TaskStatus {
+                state: TaskState::Working,
+                message: None,
+                timestamp: Some(chrono::Utc::now()),
+            };
+            self.task_store.update(task.clone()).await?;
+        }
         let active = self.execution_manager.start(task.clone()).await?;
         drop(admission);
         let receiver = active.subscribe();
@@ -1406,11 +1450,7 @@ impl DefaultRequestHandler {
         let exec_ctx = crate::ExecutorContext {
             message: Some(req.message),
             task_id: task_id.clone(),
-            stored_task: if include_task_snapshot_in_context {
-                Some(task.clone())
-            } else {
-                stored_task
-            },
+            stored_task: context_task,
             context_id,
             metadata: req.metadata,
             user: None,
@@ -1430,7 +1470,14 @@ impl DefaultRequestHandler {
         let execution_task_id = task_id.clone();
 
         tokio::spawn(async move {
-            drive_execution(runtime, execution_task_id, active_execution, exec_ctx).await;
+            drive_execution(
+                runtime,
+                execution_task_id,
+                active_execution,
+                exec_ctx,
+                message_state,
+            )
+            .await;
         });
 
         Ok((task_id, task, subscription_stream(receiver, None, 0)))
@@ -1452,14 +1499,27 @@ impl RequestHandler for DefaultRequestHandler {
             .configuration
             .as_ref()
             .and_then(|configuration| configuration.history_length);
-        let (task_id, _, mut stream) = self.start_execution(params, req.clone(), true).await?;
+        let return_immediately = req
+            .configuration
+            .as_ref()
+            .and_then(|configuration| configuration.return_immediately)
+            .unwrap_or(false);
+        let (task_id, mut task, mut stream) = self
+            .start_execution(params, req, true, return_immediately)
+            .await?;
+        // `a2a.proto`: with `return_immediately` the call returns once the
+        // task is created; the execution, already spawned, keeps running.
+        if return_immediately {
+            apply_history_length(&mut task, history_length);
+            return Ok(SendMessageResponse::Task(task));
+        }
         let mut last_event = None;
 
         while let Some(item) = stream.next().await {
             let event = item?;
 
-            if let Some(interrupt_task_id) = should_interrupt_non_streaming(&req, &event) {
-                let mut task = self.load_task(&interrupt_task_id).await?;
+            if let Some(interrupt_task_id) = interrupted_task_id(&event) {
+                let mut task = self.load_task(interrupt_task_id).await?;
                 apply_history_length(&mut task, history_length);
                 return Ok(SendMessageResponse::Task(task));
             }
@@ -1508,7 +1568,7 @@ impl RequestHandler for DefaultRequestHandler {
             .configuration
             .as_ref()
             .and_then(|configuration| configuration.history_length);
-        let (_, initial_task, stream) = self.start_execution(params, req, false).await?;
+        let (_, initial_task, stream) = self.start_execution(params, req, false, false).await?;
         let stream = open_with_task(stream, initial_task);
         Ok(Box::pin(stream.map(move |item| {
             item.map(|mut event| {
@@ -1903,6 +1963,13 @@ mod tests {
         sync::{Notify, mpsc, oneshot},
         time::{Duration, timeout},
     };
+
+    fn status_update_task_id(event: &StreamResponse) -> Option<&str> {
+        match event {
+            StreamResponse::StatusUpdate(update) => Some(&update.task_id),
+            _ => None,
+        }
+    }
 
     struct EchoExecutor;
 
@@ -3186,8 +3253,11 @@ mod tests {
             .collect()
             .await;
         assert!(matches!(events.last(), Some(Err(error)) if error.message == "executor exploded"));
-        let task_id = task_id_for_event(events[0].as_ref().unwrap())
-            .unwrap()
+        let task_id = events
+            .iter()
+            .flatten()
+            .find_map(status_update_task_id)
+            .expect("working status has a task ID")
             .to_owned();
 
         let task = handler
@@ -6302,7 +6372,7 @@ mod tests {
 
         match response {
             SendMessageResponse::Task(task) => {
-                assert_eq!(task.status.state, TaskState::Working);
+                assert_eq!(task.status.state, TaskState::Submitted);
             }
             _ => panic!("expected Task response"),
         }
@@ -6318,13 +6388,23 @@ mod tests {
             .await
             .unwrap();
 
-        let snapshot = subscription.next().await.unwrap().unwrap();
-        match snapshot {
-            StreamResponse::Task(task) => assert_eq!(task.status.state, TaskState::Working),
-            _ => panic!("expected snapshot task"),
+        // The snapshot is the task as of the subscription: still SUBMITTED,
+        // or already WORKING if the executor's first event got there first.
+        let mut snapshot = subscription.next().await.unwrap().unwrap();
+        while matches!(&snapshot, StreamResponse::Task(task) if task.status.state == TaskState::Submitted)
+        {
+            snapshot = subscription.next().await.unwrap().unwrap();
         }
+        assert!(
+            matches!(
+                &snapshot,
+                StreamResponse::Task(task) if task.status.state == TaskState::Working
+            ),
+            "expected the working task, got {snapshot:?}"
+        );
 
-        release.notify_waiters();
+        // The executor may not wait on `release` yet: keep the permit.
+        release.notify_one();
 
         let terminal = subscription.next().await.unwrap().unwrap();
         match terminal {
@@ -6346,6 +6426,288 @@ mod tests {
         match result {
             Ok(_) => panic!("expected subscribe_to_task to fail after completion"),
             Err(error) => assert_eq!(error.code, error_code::UNSUPPORTED_OPERATION),
+        }
+    }
+
+    /// `returnImmediately` answers with the task as soon as it is created,
+    /// before the executor's first event, and the execution keeps running.
+    #[tokio::test]
+    async fn test_send_message_return_immediately_does_not_wait_for_the_executor() {
+        use futures::StreamExt;
+
+        let gate = Arc::new(Notify::new());
+        let executor_gate = gate.clone();
+        let handler = DefaultRequestHandler::new(
+            ScriptedExecutor(move |ctx: &ExecutorContext| {
+                vec![(
+                    Some(executor_gate.clone()),
+                    Ok(status_event(ctx, TaskState::Completed, None)),
+                )]
+            }),
+            InMemoryTaskStore::new(),
+        );
+        let params = ServiceParams::new();
+        let mut request = send_request();
+        request.configuration = Some(SendMessageConfiguration {
+            accepted_output_modes: None,
+            task_push_notification_config: None,
+            history_length: Some(0),
+            return_immediately: Some(true),
+        });
+
+        let response = timeout(
+            Duration::from_secs(5),
+            handler.send_message(&params, request),
+        )
+        .await
+        .expect("returnImmediately must not wait for the executor's first event")
+        .unwrap();
+        let SendMessageResponse::Task(task) = response else {
+            panic!("expected a Task response, got {response:?}");
+        };
+        assert_eq!(task.status.state, TaskState::Submitted);
+        assert_eq!(
+            task.history.as_deref().map(<[Message]>::len).unwrap_or(0),
+            0,
+            "historyLength 0 applies to the task"
+        );
+
+        let mut subscription = handler
+            .subscribe_to_task(
+                &params,
+                SubscribeToTaskRequest {
+                    id: task.id.clone(),
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap();
+        gate.notify_one();
+        let mut last = None;
+        while let Some(event) = timeout(Duration::from_secs(5), subscription.next())
+            .await
+            .expect("the execution must keep running")
+        {
+            last = Some(event.unwrap());
+        }
+        assert!(
+            matches!(
+                last,
+                Some(StreamResponse::StatusUpdate(ref update))
+                    if update.status.state == TaskState::Completed
+            ),
+            "expected the execution to complete, got {last:?}"
+        );
+    }
+
+    fn returning_immediately(text: &str, task_id: Option<TaskId>) -> SendMessageRequest {
+        let mut request = send_request();
+        request.message.parts = vec![Part::text(text)];
+        request.message.task_id = task_id;
+        request.configuration = Some(SendMessageConfiguration {
+            accepted_output_modes: None,
+            task_push_notification_config: None,
+            history_length: None,
+            return_immediately: Some(true),
+        });
+        request
+    }
+
+    /// Polls the task, as a caller of `returnImmediately` does, until its
+    /// status carries a message.
+    async fn poll_status_message(handler: &DefaultRequestHandler, id: &str) -> Task {
+        within(async {
+            loop {
+                let task = stored_task(handler, id).await;
+                if task.status.message.is_some() {
+                    break task;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+    }
+
+    /// An agent that answers with a direct Message after `returnImmediately`
+    /// returned the task: the answer completes the task, so polling finds it.
+    #[tokio::test]
+    async fn test_return_immediately_keeps_a_message_answer_in_the_task() {
+        let gate = Arc::new(Notify::new());
+        let executor_gate = gate.clone();
+        let handler = DefaultRequestHandler::new(
+            ScriptedExecutor(move |_: &ExecutorContext| {
+                let answer = Message::new(Role::Agent, vec![Part::text("answer")]);
+                vec![(
+                    Some(executor_gate.clone()),
+                    Ok(StreamResponse::Message(answer)),
+                )]
+            }),
+            InMemoryTaskStore::new(),
+        );
+        let response =
+            within(handler.send_message(&ServiceParams::new(), returning_immediately("hi", None)))
+                .await
+                .unwrap();
+        let SendMessageResponse::Task(task) = response else {
+            panic!("expected a Task response, got {response:?}");
+        };
+        assert_eq!(task.status.state, TaskState::Submitted);
+
+        gate.notify_one();
+        let task = poll_status_message(&handler, &task.id).await;
+        assert_eq!(task.status.state, TaskState::Completed);
+        let answer = task.status.message.unwrap();
+        assert_eq!(answer.text(), Some("answer"));
+        assert_eq!(answer.task_id.as_deref(), Some(task.id.as_str()));
+    }
+
+    /// A reply to an interrupted task with `returnImmediately` returns, and
+    /// stores, the task as WORKING without the old question, while the
+    /// executor still sees the state the reply answers. A Message answer to
+    /// that reply leaves the task open for more input, as it was.
+    #[tokio::test]
+    async fn test_return_immediately_reply_returns_the_working_task() {
+        for state in [TaskState::InputRequired, TaskState::AuthRequired] {
+            let gate = Arc::new(Notify::new());
+            let executor_gate = gate.clone();
+            let interrupted = state.clone();
+            let handler = DefaultRequestHandler::new(
+                ScriptedExecutor(move |ctx: &ExecutorContext| {
+                    if ctx.message.as_ref().and_then(Message::text) == Some("ask") {
+                        let question = Message::new(Role::Agent, vec![Part::text("question")]);
+                        return vec![(
+                            None,
+                            Ok(status_event(ctx, interrupted.clone(), Some(question))),
+                        )];
+                    }
+                    let seen = ctx.stored_task.as_ref().map(|task| &task.status.state);
+                    assert_eq!(seen, Some(&interrupted));
+                    let answer = Message::new(Role::Agent, vec![Part::text("answer")]);
+                    vec![(
+                        Some(executor_gate.clone()),
+                        Ok(StreamResponse::Message(answer)),
+                    )]
+                }),
+                InMemoryTaskStore::new(),
+            );
+            let mut ask = send_request();
+            ask.message.parts = vec![Part::text("ask")];
+            let response = within(handler.send_message(&ServiceParams::new(), ask))
+                .await
+                .unwrap();
+            let SendMessageResponse::Task(asked) = response else {
+                panic!("expected a Task response, got {response:?}");
+            };
+            assert_eq!(asked.status.state, state);
+            // Only a turn that asked for input holds a reply until it ends.
+            within(async {
+                while handler.execution_manager.get(&asked.id).await.is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+
+            let response = within(handler.send_message(
+                &ServiceParams::new(),
+                returning_immediately("reply", Some(asked.id.clone())),
+            ))
+            .await
+            .unwrap();
+            let SendMessageResponse::Task(returned) = response else {
+                panic!("expected a Task response, got {response:?}");
+            };
+            for task in [returned, stored_task(&handler, &asked.id).await] {
+                assert_eq!(task.status.state, TaskState::Working);
+                assert!(task.status.message.is_none(), "{:?}", task.status);
+                let history = task.history.unwrap();
+                let texts: Vec<_> = history.iter().filter_map(Message::text).collect();
+                assert_eq!(texts, ["ask", "question", "reply"]);
+            }
+
+            gate.notify_one();
+            let task = poll_status_message(&handler, &asked.id).await;
+            assert_eq!(task.status.state, state);
+            assert_eq!(task.status.message.unwrap().text(), Some("answer"));
+        }
+    }
+
+    /// A Message answer to a follow-up says nothing about the task being
+    /// done: a task that was WORKING before the call stays WORKING.
+    #[tokio::test]
+    async fn test_return_immediately_message_answer_does_not_complete_a_working_task() {
+        let handler = DefaultRequestHandler::new(
+            ScriptedExecutor(|ctx: &ExecutorContext| {
+                if ctx.message.as_ref().and_then(Message::text) == Some("how is it going?") {
+                    let answer = Message::new(Role::Agent, vec![Part::text("still working on it")]);
+                    return vec![(None, Ok(StreamResponse::Message(answer)))];
+                }
+                vec![(None, Ok(status_event(ctx, TaskState::Working, None)))]
+            }),
+            InMemoryTaskStore::new(),
+        );
+        let response = within(handler.send_message(&ServiceParams::new(), send_request()))
+            .await
+            .unwrap();
+        let SendMessageResponse::Task(task) = response else {
+            panic!("expected a Task response, got {response:?}");
+        };
+        assert_eq!(task.status.state, TaskState::Working);
+        // A message is refused while the first turn is still registered.
+        within(async {
+            while handler.execution_manager.get(&task.id).await.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        within(handler.send_message(
+            &ServiceParams::new(),
+            returning_immediately("how is it going?", Some(task.id.clone())),
+        ))
+        .await
+        .unwrap();
+        let task = poll_status_message(&handler, &task.id).await;
+        assert_eq!(task.status.state, TaskState::Working);
+        assert_eq!(
+            task.status.message.unwrap().text(),
+            Some("still working on it")
+        );
+    }
+
+    /// A blocking `SendMessage` returns when the task reaches an interrupted
+    /// state (`INPUT_REQUIRED`, `AUTH_REQUIRED`), while the executor's stream
+    /// is still open.
+    #[tokio::test]
+    async fn test_blocking_send_message_returns_on_an_interrupted_state() {
+        for state in [TaskState::InputRequired, TaskState::AuthRequired] {
+            let gate = Arc::new(Notify::new());
+            let executor_gate = gate.clone();
+            let interrupted = state.clone();
+            let handler = DefaultRequestHandler::new(
+                ScriptedExecutor(move |ctx: &ExecutorContext| {
+                    vec![
+                        (None, Ok(status_event(ctx, interrupted.clone(), None))),
+                        (
+                            Some(executor_gate.clone()),
+                            Ok(status_event(ctx, TaskState::Completed, None)),
+                        ),
+                    ]
+                }),
+                InMemoryTaskStore::new(),
+            );
+
+            let response = timeout(
+                Duration::from_secs(5),
+                handler.send_message(&ServiceParams::new(), send_request()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("a blocking send must return on {state:?}"))
+            .unwrap();
+            let SendMessageResponse::Task(task) = response else {
+                panic!("expected a Task response, got {response:?}");
+            };
+            assert_eq!(task.status.state, state);
+            gate.notify_one();
         }
     }
 
@@ -7517,7 +7879,7 @@ mod tests {
             ),
             "expected working status, got {working:?}"
         );
-        let task_id = task_id_for_event(&working)
+        let task_id = status_update_task_id(&working)
             .expect("working status has a task ID")
             .to_owned();
         let canceled = handler
