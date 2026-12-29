@@ -8605,6 +8605,38 @@ mod tests {
             .await;
         assert!(res.is_ok());
     }
+
+    #[tokio::test]
+    async fn test_with_agent_card_empty_default_input_modes_stays_unrestricted_with_skill_modes() {
+        let mut card = extended_card("unrestricted-modes");
+        card.default_input_modes = Vec::new();
+        card.skills.push(AgentSkill {
+            id: "vision".to_string(),
+            name: "Vision".to_string(),
+            description: "Handles PNG images".to_string(),
+            tags: vec![],
+            examples: None,
+            input_modes: Some(vec!["image/png".to_string()]),
+            output_modes: None,
+            security_requirements: None,
+        });
+
+        let handler = make_handler().with_agent_card(&card);
+        let mut part = Part::text("plain text");
+        part.media_type = Some("text/plain".to_string());
+        let res = handler
+            .send_message(
+                &ServiceParams::new(),
+                SendMessageRequest {
+                    tenant: None,
+                    message: Message::new(Role::User, vec![part]),
+                    configuration: None,
+                    metadata: None,
+                },
+            )
+            .await;
+        assert!(res.is_ok());
+    }
 }
 
 #[cfg(test)]
