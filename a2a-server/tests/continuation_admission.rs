@@ -383,6 +383,8 @@ enum Then {
     Resumes,
     /// Panics.
     Panics,
+    /// Adds an artifact, which `PanicsOnArtifact` does not survive.
+    Adds,
 }
 
 /// Asks a question on the first turn ("start") and keeps its stream open until `tail` is
@@ -402,6 +404,21 @@ impl AgentExecutor for AskAndLinger {
         let text = text_of(&ctx.message);
         self.calls.lock().unwrap().push(text.clone());
         let (task_id, context_id) = (ctx.task_id, ctx.context_id);
+        let artifact = StreamResponse::ArtifactUpdate(a2a::TaskArtifactUpdateEvent {
+            task_id: task_id.clone(),
+            context_id: context_id.clone(),
+            artifact: a2a::Artifact {
+                artifact_id: "a".into(),
+                name: None,
+                description: None,
+                parts: vec![Part::text("draft")],
+                metadata: None,
+                extensions: None,
+            },
+            append: None,
+            last_chunk: None,
+            metadata: None,
+        });
         let status = move |state: TaskState| -> Result<StreamResponse, A2AError> {
             Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
                 task_id: task_id.clone(),
@@ -420,6 +437,7 @@ impl AgentExecutor for AskAndLinger {
         let (tail, then, done) = (self.tail.clone(), self.then, self.done.clone());
         Box::pin(stream::unfold(0, move |step| {
             let (tail, done, status) = (tail.clone(), done.clone(), status.clone());
+            let artifact = artifact.clone();
             async move {
                 match step {
                     0 => Some((status(TaskState::InputRequired), 1)),
@@ -429,6 +447,7 @@ impl AgentExecutor for AskAndLinger {
                             Then::Ends => None,
                             Then::Resumes => Some((status(TaskState::Working), 2)),
                             Then::Panics => panic!("the executor failed after it asked"),
+                            Then::Adds => Some((Ok(artifact), 3)),
                         }
                     }
                     2 => {
@@ -446,6 +465,29 @@ impl AgentExecutor for AskAndLinger {
         _ctx: ExecutorContext,
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
         Box::pin(stream::empty())
+    }
+}
+
+/// The in-memory store, except that it panics when it saves a task with an artifact.
+struct PanicsOnArtifact(InMemoryTaskStore);
+
+#[async_trait]
+impl TaskStore for PanicsOnArtifact {
+    async fn create(&self, task: Task) -> Result<TaskVersion, A2AError> {
+        self.0.create(task).await
+    }
+    async fn update(&self, task: Task) -> Result<TaskVersion, A2AError> {
+        assert!(task.artifacts.is_none(), "the store failed");
+        self.0.update(task).await
+    }
+    async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+        self.0.get(task_id).await
+    }
+    async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
+        self.0.list(req).await
+    }
+    async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
+        self.0.begin_cancel(task_id).await
     }
 }
 
@@ -520,7 +562,8 @@ async fn reply_to_a_lingering_turn(then: Then, grace: Option<Duration>) -> Linge
         tail,
         done,
     } = lingering(then);
-    let mut handler = DefaultRequestHandler::new(executor, InMemoryTaskStore::new());
+    let store = PanicsOnArtifact(InMemoryTaskStore::new());
+    let mut handler = DefaultRequestHandler::new(executor, store);
     if let Some(grace) = grace {
         handler = handler.with_input_required_grace(grace);
     }
@@ -648,8 +691,8 @@ async fn a_reply_is_released_when_the_task_is_canceled() {
     assert_eq!(*turn.calls.lock().unwrap(), vec!["start"]);
 }
 
-/// If the asking turn's executor panics, the waiting reply is released. The execution was never
-/// deregistered, so the reply is refused as in progress.
+/// If the asking turn's executor panics, the turn is over and the task FAILED, so the waiting
+/// reply is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reply_does_not_wait_for_a_turn_whose_executor_panicked() {
     // A grace far beyond the watchdog: a refusal within it is not the grace running out.
@@ -658,18 +701,35 @@ async fn a_reply_does_not_wait_for_a_turn_whose_executor_panicked() {
     turn.tail.notify_one();
     let refused = tokio::time::timeout(Duration::from_secs(5), turn.reply)
         .await
-        .expect("the reply still waits for a turn whose driver is gone")
+        .expect("the reply still waits for a turn whose executor panicked")
         .unwrap()
-        .expect_err("the execution is still registered");
+        .expect_err("a reply to a failed task must be refused");
     assert_eq!(
         refused.code,
-        a2a::error_code::INVALID_REQUEST,
+        a2a::error_code::UNSUPPORTED_OPERATION,
         "{refused:?}"
     );
     assert_eq!(
         refused.message,
-        format!("task execution is already in progress: {}", turn.id)
+        format!("task {} has already reached a terminal state", turn.id)
     );
+    assert_eq!(*turn.calls.lock().unwrap(), vec!["start"]);
+}
+
+/// If the store panics during the asking turn, the driver is gone and the execution stays
+/// registered. The waiting reply is released and refused as in progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_does_not_wait_for_a_turn_whose_store_panicked() {
+    // A grace far beyond the watchdog: a refusal within it is not the grace running out.
+    let turn = reply_to_a_lingering_turn(Then::Adds, Some(Duration::from_secs(3600))).await;
+
+    turn.tail.notify_one();
+    let refused = tokio::time::timeout(Duration::from_secs(5), turn.reply)
+        .await
+        .expect("the reply still waits for a turn whose driver is gone")
+        .unwrap()
+        .expect_err("the execution is still registered");
+    assert_in_progress(&refused, &turn.id);
     assert_eq!(*turn.calls.lock().unwrap(), vec!["start"]);
 }
 

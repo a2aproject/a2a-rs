@@ -63,10 +63,11 @@ events is narrower, and worth knowing before you write one:
   the handler stops reading the stream, so a later event from the same execution
   is discarded rather than applied.
 - **A failure makes the task `Failed`.** An error from the executor's stream, a
-  failed store write, or a stream that mixes a `Message` with task events all end
-  the same way: the handler persists `Failed` with a sanitized message and
-  publishes it to subscribers. A streaming response is one `Message` or a `Task`
-  and its updates, never both ([section 3.1.2 of the specification](https://a2aproject.github.io/A2A/latest/specification/)).
+  panic in the executor, a failed store write, or a stream that mixes a `Message`
+  with task events all end the same way: the handler persists `Failed` with a
+  sanitized message and publishes it to subscribers. A streaming response is one
+  `Message` or a `Task` and its updates, never both
+  ([section 3.1.2 of the specification](https://a2aproject.github.io/A2A/latest/specification/)).
 - **A terminal task takes no new message.** `SendMessage` for a task that has
   already reached a terminal state is refused with "has already reached a
   terminal state" instead of restarting it.
