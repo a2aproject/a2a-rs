@@ -134,9 +134,6 @@ impl RequestHandler for TestHandler {
         _params: &ServiceParams,
         req: GetTaskRequest,
     ) -> Result<Task, A2AError> {
-        if req.id == "missing" {
-            return Err(A2AError::task_not_found(&req.id));
-        }
         if req.id == "invalid" {
             return Err(
                 A2AError::invalid_params("invalid task id").with_details(vec![
@@ -151,6 +148,22 @@ impl RequestHandler for TestHandler {
             let fields = HashMap::from([("blob".to_string(), "x".repeat(64 * 1024).into())]);
             return Err(A2AError::new(error_code::INTERNAL_ERROR, "too much")
                 .with_details(vec![TypedDetail::from_struct(fields)]));
+        }
+        if req.id == "huge-metadata" {
+            let metadata = HashMap::from([("blob".to_string(), "x".repeat(16 * 1024))]);
+            let info = TypedDetail::error_info("", errordetails::PROTOCOL_DOMAIN, Some(metadata));
+            return Err(A2AError::task_not_found(&req.id).with_details(vec![info]));
+        }
+        if req.id == "huge-bad-request" {
+            let violation = FieldViolation {
+                field: "id".to_string(),
+                description: "x".repeat(16 * 1024),
+            };
+            return Err(A2AError::task_not_found(&req.id)
+                .with_details(vec![TypedDetail::bad_request(vec![violation])]));
+        }
+        if req.id.starts_with("missing") {
+            return Err(A2AError::task_not_found(&req.id));
         }
         if req.id == "throttled" {
             return Err(A2AError::new(error_code::INTERNAL_ERROR, "slow down")
@@ -1086,6 +1099,43 @@ async fn grpc_transport_still_receives_an_error_whose_detail_is_too_large() {
         .expect("ErrorInfo should still reach the client");
     assert_eq!(details.len(), 1);
     assert_eq!(details[0].type_url, errordetails::ERROR_INFO_TYPE);
+
+    transport.destroy().await.unwrap();
+    handle.abort();
+}
+
+/// The server repeats a task id it does not know in the message, so a client that sends a long
+/// one used to get a transport failure in place of `TASK_NOT_FOUND`.
+#[tokio::test]
+async fn grpc_transport_receives_an_error_whose_message_or_standard_details_are_too_large() {
+    let (endpoint, handle) = spawn_grpc_server().await;
+    let transport = GrpcTransport::connect(endpoint).await.unwrap();
+
+    for id in [
+        format!("missing-{}", "x".repeat(8 * 1024)),
+        "huge-metadata".to_string(),
+        "huge-bad-request".to_string(),
+    ] {
+        let err = transport
+            .get_task(
+                &versioned_params(),
+                &GetTaskRequest {
+                    id: id.clone(),
+                    history_length: None,
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code, error_code::TASK_NOT_FOUND, "{}", err.message);
+        assert!(
+            A2AError::task_not_found(&id)
+                .message
+                .starts_with(&err.message)
+        );
+        assert_eq!(err.details.unwrap().len(), 1);
+    }
 
     transport.destroy().await.unwrap();
     handle.abort();

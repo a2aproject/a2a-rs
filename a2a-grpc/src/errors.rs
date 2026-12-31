@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use a2a::errordetails::{self, TypedDetail};
 use a2a::{A2AError, a2a_error_from_details, error_reason, protocol_error_code};
 use prost::Message;
-use tonic_types::{ErrorDetails, FieldViolation as GrpcFieldViolation, StatusExt};
+use prost_types::Any;
+use tonic_types::pb::{self, bad_request::FieldViolation};
 
 /// Trailer metadata an error response may carry, measured the way HTTP/2 counts a
 /// header list (RFC 9113 §6.5.2: name + value + 32 per field, before HPACK). 8 KiB is
@@ -31,9 +32,14 @@ const RESPONSE_FIELD_BYTES: usize = (7 + 3 + 32) + (4 + 29 + 32);
 /// are encoded as their `google.rpc` types, and `google.protobuf.Struct` details as
 /// `Struct` (numbers pass through `f64`, so integers above 2^53 lose precision). A detail
 /// of any other type has no protobuf encoding here and is dropped with a warning rather
-/// than sent under a type URL that is not its own. The trailers are kept within
-/// [`MAX_ERROR_TRAILER_BYTES`], the message and the `ErrorInfo` and `BadRequest` first:
-/// the detail that does not fit and the ones after it are dropped with a warning.
+/// than sent under a type URL that is not its own.
+///
+/// The trailers are kept within [`MAX_ERROR_TRAILER_BYTES`], because a client that rejects
+/// them reports a transport failure instead of this error. The code, reason and domain are
+/// always sent. A message that does not fit next to them is shortened until it does. Then come
+/// the `ErrorInfo` metadata, the `BadRequest` and the `Struct` details: metadata that does
+/// not fit is left out, and so are the first detail that does not fit and the ones after
+/// it. A warning is logged when anything is cut.
 pub fn a2a_error_to_status(err: &A2AError) -> tonic::Status {
     use a2a::error_code;
     let code = match err.code {
@@ -72,11 +78,15 @@ pub fn a2a_error_to_status(err: &A2AError) -> tonic::Status {
                 .collect()
         })
         .unwrap_or_default();
-    let mut details = ErrorDetails::with_error_info(
-        error_reason(err.code),
-        errordetails::PROTOCOL_DOMAIN,
-        metadata,
-    );
+    let error_info = |metadata| Any {
+        type_url: errordetails::ERROR_INFO_TYPE.to_string(),
+        value: pb::ErrorInfo {
+            reason: error_reason(err.code).to_string(),
+            domain: errordetails::PROTOCOL_DOMAIN.to_string(),
+            metadata,
+        }
+        .encode_to_vec(),
+    };
 
     let mut field_violations = Vec::new();
     if let Some(error_details) = &err.details {
@@ -92,22 +102,19 @@ pub fn a2a_error_to_status(err: &A2AError) -> tonic::Status {
                 continue;
             };
             field_violations.extend(violations.iter().filter_map(|violation| {
-                Some(GrpcFieldViolation::new(
-                    violation.get("field")?.as_str()?,
-                    violation.get("description")?.as_str()?,
-                ))
+                Some(FieldViolation {
+                    field: violation.get("field")?.as_str()?.to_owned(),
+                    description: violation.get("description")?.as_str()?.to_owned(),
+                    ..Default::default()
+                })
             }));
         }
     }
-    if !field_violations.is_empty() {
-        details.set_bad_request(field_violations);
-    }
-
-    let status = tonic::Status::with_error_details(code, &err.message, details);
-
-    // `ErrorDetails` cannot carry other details, so Struct details go after its
-    // `ErrorInfo` and `BadRequest`.
-    let mut others = err
+    let bad_request = (!field_violations.is_empty()).then(|| Any {
+        type_url: errordetails::BAD_REQUEST_TYPE.to_string(),
+        value: pb::BadRequest { field_violations }.encode_to_vec(),
+    });
+    let structs = err
         .details
         .as_deref()
         .unwrap_or_default()
@@ -122,37 +129,63 @@ pub fn a2a_error_to_status(err: &A2AError) -> tonic::Status {
                 tracing::warn!(%type_url, "error detail type has no gRPC encoding, dropping it");
                 return None;
             }
-            Some(prost_types::Any {
+            Some(Any {
                 type_url: errordetails::STRUCT_TYPE.to_string(),
                 value: a2a_pb::pbconv::to_proto_struct(&detail.value).encode_to_vec(),
             })
-        })
-        .peekable();
-    if others.peek().is_none() {
-        return status;
-    }
-    let mut rpc_status = tonic_types::pb::Status::decode(status.details())
-        .expect("tonic just encoded this google.rpc.Status");
-    let mut status = status;
-    let mut dropped = 0;
-    for any in others {
-        if dropped == 0 {
-            rpc_status.details.push(any);
-            let candidate =
-                tonic::Status::with_details(code, &err.message, rpc_status.encode_to_vec().into());
-            if trailer_bytes(&candidate) <= MAX_ERROR_TRAILER_BYTES {
-                status = candidate;
-                continue;
-            }
-            rpc_status.details.pop();
+        });
+
+    let mut message = err.message.as_str();
+    let mut details = vec![error_info(HashMap::new())];
+    let mut status = loop {
+        if let Some(status) = status_within_budget(code, message, &details) {
+            break status;
         }
-        dropped += 1;
+        let keep = message.chars().count() * 7 / 8;
+        message = &message[..message.char_indices().nth(keep).map_or(0, |(at, _)| at)];
+    };
+    let mut dropped = 0;
+    if !metadata.is_empty() {
+        let bare = std::mem::replace(&mut details[0], error_info(metadata));
+        if let Some(candidate) = status_within_budget(code, message, &details) {
+            status = candidate;
+        } else {
+            details[0] = bare;
+            dropped += 1;
+        }
     }
-    if dropped > 0 {
+    let mut others = bad_request.into_iter().chain(structs);
+    for any in others.by_ref() {
+        details.push(any);
+        let Some(candidate) = status_within_budget(code, message, &details) else {
+            dropped += 1;
+            break;
+        };
+        status = candidate;
+    }
+    dropped += others.count();
+    let truncated = message.len() < err.message.len();
+    if truncated || dropped > 0 {
         let limit = MAX_ERROR_TRAILER_BYTES;
-        tracing::warn!(dropped, limit, "gRPC trailers too large, dropping details");
+        tracing::warn!(truncated, dropped, limit, "gRPC error cut to fit trailers");
     }
     status
+}
+
+/// The status with these `google.rpc.Status` details, if its trailers fit
+/// [`MAX_ERROR_TRAILER_BYTES`].
+fn status_within_budget(
+    code: tonic::Code,
+    message: &str,
+    details: &[Any],
+) -> Option<tonic::Status> {
+    let rpc_status = pb::Status {
+        code: code as i32,
+        message: message.to_owned(),
+        details: details.to_vec(),
+    };
+    let status = tonic::Status::with_details(code, message, rpc_status.encode_to_vec().into());
+    (trailer_bytes(&status) <= MAX_ERROR_TRAILER_BYTES).then_some(status)
 }
 
 /// The HTTP/2 header list size of the response tonic sends for `status`: `content-type`,
@@ -241,7 +274,7 @@ mod tests {
     use std::collections::HashMap;
 
     use a2a::{error_code, errordetails};
-    use tonic_types::{ErrorDetails, StatusExt};
+    use tonic_types::{ErrorDetails, FieldViolation as GrpcFieldViolation, StatusExt};
 
     const FAILED_PRECONDITION_ERRORS: [(i32, &str); 6] = [
         (error_code::TASK_NOT_CANCELABLE, "TASK_NOT_CANCELABLE"),
@@ -884,8 +917,8 @@ mod tests {
 
     #[test]
     fn test_the_message_counts_against_the_trailer_budget() {
-        let small = HashMap::from([("hint".to_string(), "slow down".into())]);
-        let long_message = "m".repeat(MAX_ERROR_TRAILER_BYTES - 512);
+        let small = HashMap::from([("hint".to_string(), "slow down ".repeat(150).into())]);
+        let long_message = "m".repeat(MAX_ERROR_TRAILER_BYTES / 3);
         let err = A2AError::new(error_code::INTERNAL_ERROR, long_message.clone())
             .with_details(vec![errordetails::TypedDetail::from_struct(small.clone())]);
 
@@ -910,6 +943,78 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn test_a_message_over_the_trailer_budget_is_cut_at_a_character() {
+        for letter in ["m", "é", "語"] {
+            let message = letter.repeat(MAX_ERROR_TRAILER_BYTES);
+
+            let status = a2a_error_to_status(&A2AError::task_not_found(&message));
+
+            assert!(trailer_bytes(&status) <= MAX_ERROR_TRAILER_BYTES);
+            assert!(trailer_bytes(&status) > MAX_ERROR_TRAILER_BYTES * 3 / 4);
+            assert!(status.message().ends_with(letter));
+            let decoded = status_to_a2a_error(&status);
+            assert_eq!(decoded.code, error_code::TASK_NOT_FOUND);
+            assert_eq!(decoded.message, status.message());
+        }
+    }
+
+    #[test]
+    fn test_error_info_metadata_over_the_trailer_budget_is_left_out() {
+        let blob = "x".repeat(MAX_ERROR_TRAILER_BYTES);
+        let bad_request = errordetails::TypedDetail::bad_request(vec![small_violation()]);
+        let err = A2AError::new(error_code::UNSUPPORTED_OPERATION, "no").with_details(vec![
+            errordetails::TypedDetail::error_info(
+                "UNSUPPORTED_OPERATION",
+                errordetails::PROTOCOL_DOMAIN,
+                Some(HashMap::from([("blob".to_string(), blob)])),
+            ),
+            bad_request.clone(),
+        ]);
+
+        let status = a2a_error_to_status(&err);
+
+        assert!(trailer_bytes(&status) <= MAX_ERROR_TRAILER_BYTES);
+        let decoded = status_to_a2a_error(&status);
+        assert_eq!(decoded.code, error_code::UNSUPPORTED_OPERATION);
+        assert_eq!(
+            decoded.details,
+            Some(vec![
+                errordetails::TypedDetail::error_info(
+                    "UNSUPPORTED_OPERATION",
+                    errordetails::PROTOCOL_DOMAIN,
+                    None
+                ),
+                bad_request,
+            ])
+        );
+    }
+
+    #[test]
+    fn test_a_bad_request_over_the_trailer_budget_is_dropped() {
+        let violations = vec![small_violation(); MAX_ERROR_TRAILER_BYTES / 16];
+        let small = HashMap::from([("hint".to_string(), "slow down".into())]);
+        let err = A2AError::invalid_params("invalid message").with_details(vec![
+            errordetails::TypedDetail::bad_request(violations),
+            errordetails::TypedDetail::from_struct(small),
+        ]);
+
+        let status = a2a_error_to_status(&err);
+
+        assert!(trailer_bytes(&status) <= MAX_ERROR_TRAILER_BYTES);
+        let decoded = status_to_a2a_error(&status);
+        assert_eq!(decoded.code, error_code::INVALID_PARAMS);
+        assert_eq!(decoded.message, "invalid message");
+        assert_eq!(decoded.details.unwrap().len(), 1);
+    }
+
+    fn small_violation() -> errordetails::FieldViolation {
+        errordetails::FieldViolation {
+            field: "id".to_string(),
+            description: "must be a UUID".to_string(),
+        }
     }
 
     #[test]
