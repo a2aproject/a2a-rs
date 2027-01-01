@@ -21,6 +21,14 @@ use crate::task_store::apply_history_length;
 
 const EXECUTION_BUFFER_CAPACITY: usize = 32;
 
+/// How long an execution with a full buffer waits for its subscribers to
+/// catch up before it goes on without them.
+const SLOW_SUBSCRIBER_GRACE: Duration = Duration::from_secs(5);
+
+/// How often a waiting execution looks at the buffer: a broadcast channel
+/// does not tell its sender when a value has been read.
+const BUFFER_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
 /// How long a reply waits, by default, for the turn that asked for input to
 /// end its stream; see [`DefaultRequestHandler::with_input_required_grace`].
 const DEFAULT_INPUT_REQUIRED_GRACE: Duration = Duration::from_secs(5);
@@ -71,6 +79,10 @@ struct ActiveExecution {
     sender: broadcast::Sender<ExecutionEvent>,
     state: RwLock<ActiveExecutionState>,
     turn: watch::Sender<Turn>,
+    /// Held while an event is published, so publishers do not take the same
+    /// room. True once the grace has run out, until every subscriber has
+    /// caught up: the execution does not wait meanwhile.
+    stalled: tokio::sync::Mutex<bool>,
 }
 
 impl ActiveExecution {
@@ -83,6 +95,7 @@ impl ActiveExecution {
                 snapshot_task: Some(task),
             }),
             turn: watch::Sender::new(Turn::Working),
+            stalled: tokio::sync::Mutex::new(false),
         })
     }
 
@@ -162,11 +175,32 @@ impl ActiveExecution {
         (receiver, state.snapshot_task.clone(), state.sequence)
     }
 
+    /// Once the buffer is full, waits until every subscriber has read all of
+    /// it, so that a burst of events does not overrun one that keeps up, but
+    /// within a grace each time, so that one that does not cannot stop the task.
+    async fn make_room(&self, stalled: &mut bool) {
+        if self.sender.is_empty() {
+            *stalled = false;
+        }
+        if *stalled || self.sender.len() < EXECUTION_BUFFER_CAPACITY {
+            return;
+        }
+        let caught_up = async {
+            while !self.sender.is_empty() {
+                tokio::time::sleep(BUFFER_POLL_INTERVAL).await;
+            }
+        };
+        let waited = tokio::time::timeout(SLOW_SUBSCRIBER_GRACE, caught_up).await;
+        *stalled = waited.is_err();
+    }
+
     async fn publish(
         &self,
         result: Result<&StreamResponse, &A2AError>,
         snapshot_task: Option<Task>,
     ) {
+        let mut stalled = self.stalled.lock().await;
+        self.make_room(&mut stalled).await;
         let mut state = self.state.write().await;
         // An event can be persisted before cancellation, but held up while
         // its push notification is sent. It must not restore the old snapshot
@@ -8156,6 +8190,130 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::PUSH_NOTIFICATION_NOT_SUPPORTED);
+    }
+
+    fn burst_handler(events: usize) -> DefaultRequestHandler {
+        DefaultRequestHandler::new(
+            ScriptedExecutor(move |ctx: &ExecutorContext| {
+                let working = (1..events).map(|_| status_event(ctx, TaskState::Working, None));
+                working
+                    .chain([status_event(ctx, TaskState::Completed, None)])
+                    .map(|event| (None, Ok(event)))
+                    .collect()
+            }),
+            InMemoryTaskStore::new(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_burst_larger_than_the_buffer_reaches_a_reading_subscriber() {
+        let events = EXECUTION_BUFFER_CAPACITY * 4;
+        let handler = burst_handler(events);
+
+        let stream = handler
+            .send_streaming_message(&ServiceParams::new(), send_request())
+            .await
+            .unwrap();
+        let received: Vec<_> = stream.map(Result::unwrap).collect().await;
+
+        // The Task the stream opens with, then every event.
+        assert_eq!(received.len(), events + 1);
+        assert!(is_terminal_event(received.last().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn test_blocking_send_survives_a_burst_larger_than_the_buffer() {
+        let response = burst_handler(EXECUTION_BUFFER_CAPACITY * 4)
+            .send_message(&ServiceParams::new(), send_request())
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            response,
+            SendMessageResponse::Task(task) if task.status.state == TaskState::Completed
+        ));
+    }
+
+    async fn publish_events(active: &ActiveExecution, count: usize) -> Duration {
+        let started = Instant::now();
+        for _ in 0..count {
+            let event = push_event(TaskState::Working);
+            active.publish(Ok(&event), None).await;
+        }
+        started.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_subscriber_that_stops_reading_delays_the_task_by_one_grace() {
+        let active = ActiveExecution::new(working_task());
+        let stopped = active.subscribe();
+
+        let waited = publish_events(&active, EXECUTION_BUFFER_CAPACITY * 4).await;
+        assert!(waited >= SLOW_SUBSCRIBER_GRACE, "{waited:?}");
+        assert!(waited < SLOW_SUBSCRIBER_GRACE * 2, "{waited:?}");
+
+        // Once it is gone, the execution waits for the others again.
+        drop(stopped);
+        let _next = active.subscribe();
+        let waited = publish_events(&active, EXECUTION_BUFFER_CAPACITY + 1).await;
+        assert!(waited >= SLOW_SUBSCRIBER_GRACE, "{waited:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_slow_subscriber_delays_the_task_by_one_grace() {
+        let active = ActiveExecution::new(working_task());
+        let mut slow = active.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SLOW_SUBSCRIBER_GRACE / 2).await;
+                let _ = slow.recv().await;
+            }
+        });
+
+        let waited = publish_events(&active, EXECUTION_BUFFER_CAPACITY * 4).await;
+
+        assert!(waited < SLOW_SUBSCRIBER_GRACE * 2, "{waited:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_concurrent_publishers_do_not_overrun_a_subscriber() {
+        let active = ActiveExecution::new(working_task());
+        let mut receiver = active.subscribe();
+        publish_events(&active, EXECUTION_BUFFER_CAPACITY - 1).await;
+
+        // Both find the last free place before either can send.
+        let held = active.state.write().await;
+        let publishers = future::join(publish_events(&active, 1), publish_events(&active, 1));
+        let reader = async {
+            tokio::task::yield_now().await;
+            drop(held);
+            tokio::time::sleep(BUFFER_POLL_INTERVAL).await;
+            for _ in 0..=EXECUTION_BUFFER_CAPACITY {
+                receiver.recv().await.unwrap();
+            }
+        };
+        future::join(publishers, reader).await;
+    }
+
+    fn working_task() -> Task {
+        Task {
+            id: "t1".into(),
+            context_id: "ctx".into(),
+            status: TaskStatus {
+                state: TaskState::Working,
+                message: None,
+                timestamp: None,
+            },
+            artifacts: None,
+            history: None,
+            metadata: None,
+        }
+    }
+
+    fn push_event(state: TaskState) -> StreamResponse {
+        let mut task = working_task();
+        task.status.state = state;
+        status_update(&task)
     }
 
     /// Reported in #161 against a different crate (`a2a-protocol-server`),
