@@ -655,7 +655,16 @@ async fn apply_event_to_task(
     current_task: Option<Task>,
     event: &StreamResponse,
 ) -> Result<Option<Task>, A2AError> {
+    if let Some(current) = &current_task {
+        refuse_foreign_event(task_store, current, event).await?;
+    }
     match event {
+        // Created, not saved: a task stored under this id since the check
+        // must not be overwritten either. Callers have set its timestamp.
+        StreamResponse::Task(task) if current_task.as_ref().is_some_and(|t| t.id != task.id) => {
+            task_store.create(task.clone()).await?;
+            Ok(Some(task.clone()))
+        }
         StreamResponse::Task(task) => save_task(task_store, task.clone()).await.map(Some),
         StreamResponse::StatusUpdate(update) => {
             let mut task = match current_task {
@@ -698,6 +707,32 @@ async fn apply_event_to_task(
         }
         StreamResponse::Message(_) => Ok(current_task),
     }
+}
+
+/// Refuses an event about another task than `current`, the one its execution
+/// runs: an update would be applied to `current` in the other's place, and a
+/// Task would overwrite the other. An executor may still answer with a Task
+/// under an id of its own, one no stored task has; its later events then name
+/// that id.
+async fn refuse_foreign_event(
+    task_store: &dyn crate::TaskStore,
+    current: &Task,
+    event: &StreamResponse,
+) -> Result<(), A2AError> {
+    let (task_id, context_id) = match event {
+        StreamResponse::Task(task) => (&task.id, &task.context_id),
+        StreamResponse::StatusUpdate(update) => (&update.task_id, &update.context_id),
+        StreamResponse::ArtifactUpdate(update) => (&update.task_id, &update.context_id),
+        StreamResponse::Message(_) => return Ok(()),
+    };
+    let named = matches!(event, StreamResponse::Task(_));
+    if *context_id != current.context_id
+        || (*task_id != current.id && (!named || task_store.get(task_id).await?.is_some()))
+    {
+        tracing::error!(task = %current.id, context = %current.context_id, event_task = %task_id, event_context = %context_id, "executor event names another task or context");
+        return Err(A2AError::invalid_agent_response());
+    }
+    Ok(())
 }
 
 /// The task an execution that failed midway leaves behind: FAILED, so a
@@ -7997,6 +8032,10 @@ mod tests {
         }
     }
 
+    fn list_all() -> ListTasksRequest {
+        serde_json::from_value(serde_json::json!({})).unwrap()
+    }
+
     fn push_config(task_id: &str) -> TaskPushNotificationConfig {
         TaskPushNotificationConfig {
             task_id: task_id.into(),
@@ -8156,6 +8195,167 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, error_code::PUSH_NOTIFICATION_NOT_SUPPORTED);
+    }
+
+    fn foreign_events(task_id: &str, context_id: &str) -> [StreamResponse; 3] {
+        let status = TaskStatus {
+            state: TaskState::Completed,
+            message: None,
+            timestamp: None,
+        };
+        [
+            StreamResponse::Task(Task {
+                id: task_id.into(),
+                context_id: context_id.into(),
+                status: status.clone(),
+                artifacts: None,
+                history: None,
+                metadata: None,
+            }),
+            StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+                task_id: task_id.into(),
+                context_id: context_id.into(),
+                status,
+                metadata: None,
+            }),
+            StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
+                task_id: task_id.into(),
+                context_id: context_id.into(),
+                artifact: Artifact {
+                    artifact_id: "a1".into(),
+                    name: None,
+                    description: None,
+                    parts: vec![Part::text("payload")],
+                    metadata: None,
+                    extensions: None,
+                },
+                append: None,
+                last_chunk: None,
+                metadata: None,
+            }),
+        ]
+    }
+
+    fn working_task(id: &str, context_id: &str) -> Task {
+        Task {
+            id: id.into(),
+            context_id: context_id.into(),
+            status: TaskStatus {
+                state: TaskState::Working,
+                message: None,
+                timestamp: Some(chrono::Utc::now()),
+            },
+            artifacts: None,
+            history: None,
+            metadata: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_event_of_another_task_fails_the_execution_and_changes_no_other_task() {
+        let other = working_task("other", "other-ctx");
+        for index in 0..3 {
+            let store = InMemoryTaskStore::new();
+            store.create(other.clone()).await.unwrap();
+            let handler = DefaultRequestHandler::new(
+                ScriptedExecutor(move |ctx: &ExecutorContext| {
+                    let event = foreign_events("other", &ctx.context_id)[index].clone();
+                    vec![(None, Ok(event))]
+                }),
+                store,
+            );
+
+            let error = handler
+                .send_message(&ServiceParams::new(), send_request())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, error_code::INVALID_AGENT_RESPONSE);
+
+            assert_eq!(handler.load_task("other").await.unwrap(), other);
+            let listed = handler
+                .list_tasks(&ServiceParams::new(), list_all())
+                .await
+                .unwrap();
+            let own = listed.tasks.iter().find(|task| task.id != "other").unwrap();
+            let own = handler.load_task(&own.id).await.unwrap();
+            assert_eq!(own.status.state, TaskState::Failed);
+            assert!(own.artifacts.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_event_of_another_context_fails_the_execution() {
+        for index in 0..3 {
+            let handler = DefaultRequestHandler::new(
+                ScriptedExecutor(move |ctx: &ExecutorContext| {
+                    let event = foreign_events(&ctx.task_id, "other-ctx")[index].clone();
+                    vec![(None, Ok(event))]
+                }),
+                InMemoryTaskStore::new(),
+            );
+
+            let error = handler
+                .send_message(&ServiceParams::new(), send_request())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, error_code::INVALID_AGENT_RESPONSE);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_task_stored_during_the_check_is_not_overwritten() {
+        let gate = Arc::new(StoreGate::default());
+        let store = GatedTaskStore {
+            inner: InMemoryTaskStore::new(),
+            gate: gate.clone(),
+        };
+        let other = working_task("other", "ctx");
+        gate.armed.store(true, Ordering::SeqCst);
+
+        let event = &foreign_events("other", "ctx")[0];
+        let applied = apply_event_to_task(&store, Some(working_task("t1", "ctx")), event);
+        let stored_meanwhile = async {
+            timeout(Duration::from_secs(5), gate.entered.notified())
+                .await
+                .expect("the check reads the store");
+            store.create(other.clone()).await.unwrap();
+            gate.release.notify_one();
+        };
+        let (applied, ()) = future::join(applied, stored_meanwhile).await;
+
+        assert!(applied.is_err());
+        assert_eq!(store.get("other").await.unwrap(), Some(other));
+    }
+
+    #[tokio::test]
+    async fn test_cancel_refuses_an_event_of_another_task() {
+        let other = working_task("other", "ctx");
+        let store = InMemoryTaskStore::new();
+        store.create(other.clone()).await.unwrap();
+        store.create(working_task("t1", "ctx")).await.unwrap();
+        let handler = DefaultRequestHandler::new(
+            ScriptedExecutor(|_: &ExecutorContext| {
+                vec![(None, Ok(foreign_events("other", "ctx")[0].clone()))]
+            }),
+            store,
+        );
+
+        let error = handler
+            .cancel_task(
+                &ServiceParams::new(),
+                CancelTaskRequest {
+                    id: "t1".into(),
+                    metadata: None,
+                    tenant: None,
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, error_code::INVALID_AGENT_RESPONSE);
+        assert_eq!(handler.load_task("other").await.unwrap(), other);
+        let canceled = handler.load_task("t1").await.unwrap();
+        assert_eq!(canceled.status.state, TaskState::Canceled);
     }
 
     /// Reported in #161 against a different crate (`a2a-protocol-server`),
