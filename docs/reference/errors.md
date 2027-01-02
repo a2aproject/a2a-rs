@@ -37,6 +37,20 @@ the name in the first column (`error_reason`, `a2a/src/errors.rs`) and whose
 - gRPC sends it in the status details, with a `BadRequest` detail when the
   error has field violations (`a2a_error_to_status`, `a2a-grpc/src/errors.rs`).
 
+Three HTTP-level failures in the REST binding have no A2A error code. They still
+answer with the same `{"error": google.rpc.Status}` body and
+`application/a2a+json` content type:
+
+| Request | HTTP status | REST `error.status` | `ErrorInfo.reason` |
+|---|---|---|---|
+| Unknown path | 404 | `NOT_FOUND` | `ROUTE_NOT_FOUND` |
+| Known path, wrong method | 405, with `Allow` | `UNIMPLEMENTED` | `METHOD_NOT_ALLOWED` |
+| Body over the 10 MiB limit | 413 | `RESOURCE_EXHAUSTED` | `PAYLOAD_TOO_LARGE` |
+
+`rest_http_error_response` in `a2a-server/src/rest.rs` builds these bodies. The
+413 applies to the task action and cancel routes as well as the routes that
+parse JSON.
+
 ## How a client reads an error
 
 The status code alone cannot tell apart the errors that share one, such as the

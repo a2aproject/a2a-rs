@@ -10,7 +10,7 @@ JSON-RPC and REST bindings as axum routers.
 - `AgentExecutor` and `ExecutorContext`: the agent's own logic, which returns a stream of events.
 - `RequestHandler`, and `DefaultRequestHandler`, the implementation most agents use. It manages the task lifecycle and calls the executor.
 - `TaskStore` and `InMemoryTaskStore`; `PushConfigStore`, `InMemoryPushConfigStore` and `HttpPushSender` for push notifications.
-- `jsonrpc_router` and `rest_router`, which serve a `RequestHandler` over the two built-in bindings.
+- `jsonrpc_router` and `rest_router`, which serve a `RequestHandler` over the two built-in bindings. `rest_router` sets a 404 fallback and a 405 method fallback so unmatched REST requests get a `google.rpc.Status` body. axum panics if two merged routers both set a fallback, so merge `rest_router` first and add any application fallback after the merge.
 - `AgentCardProducer` and `StaticAgentCard`, which serve the agent card at `WELL_KNOWN_AGENT_CARD_PATH`.
 - Module `middleware` (`CallInterceptor`, `ServiceParams`) and module `pagination`.
 
