@@ -10,7 +10,7 @@ use axum::{
     body::Bytes,
     extract::{
         OriginalUri, Path, Query, Request, State,
-        rejection::{JsonRejection, QueryRejection},
+        rejection::{BytesRejection, JsonRejection, QueryRejection},
     },
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
@@ -76,6 +76,11 @@ impl<H: RequestHandler> Clone for RestState<H> {
 /// unless the executor or the task store separates them; isolation is the
 /// application's job. A gateway rule written for `/tasks/**` also has to
 /// match `/{tenant}/tasks/**`.
+/// The router installs a fallback and a method-not-allowed fallback so unmatched
+/// REST requests answer in the same google.rpc.Status shape as other errors.
+/// axum's `Router::merge` rejects two routers that both set a fallback, so merge
+/// this router first and attach any application fallback after the merge. Calling
+/// `.fallback` on the other router before `.merge(rest_router(handler))` panics.
 pub fn rest_router<H: RequestHandler>(handler: Arc<H>) -> axum::Router {
     let state = RestState { handler };
     axum::Router::new()
@@ -475,8 +480,12 @@ async fn handle_post_task_action<H: RequestHandler>(
     OriginalUri(original_uri): OriginalUri,
     Path(TaskPath { tenant, id }): Path<TaskPath>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> impl IntoResponse {
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => return bytes_rejection_response(rejection),
+    };
     let params = extract_service_params(&headers);
     // Distinguish a literal action separator from a colon encoded in the ID.
     if let Some(task_id) = task_id_for_action(&original_uri, &id, "cancel") {
@@ -493,8 +502,12 @@ async fn handle_cancel_task_legacy<H: RequestHandler>(
     State(state): State<RestState<H>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> impl IntoResponse {
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => return bytes_rejection_response(rejection),
+    };
     let params = extract_service_params(&headers);
     handle_cancel_task_inner(state, params, id, None, body).await
 }
@@ -701,20 +714,32 @@ fn parse_create_push_config_request(
         })
 }
 
-/// A body over `DefaultBodyLimit` keeps axum's 413; any other body the `Json`
+/// A body over `DefaultBodyLimit` answers 413 with a google.rpc.Status body
+/// (RESOURCE_EXHAUSTED, reason PAYLOAD_TOO_LARGE); any other body the `Json`
 /// extractor rejects is an invalid request body like an undecodable one.
-/// The 413 carries the same google.rpc.Status body as every other error:
-/// RESOURCE_EXHAUSTED with a PAYLOAD_TOO_LARGE reason.
 fn json_rejection_response(rejection: JsonRejection) -> axum::response::Response {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        return rest_http_error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "RESOURCE_EXHAUSTED",
-            "PAYLOAD_TOO_LARGE",
-            rejection.body_text(),
-        );
+        return payload_too_large_response(rejection.body_text());
     }
     rest_payload_error_response(rejection.body_text())
+}
+
+/// The task action and legacy cancel routes read the raw body through `Bytes`,
+/// so they need the same 413 envelope as the `Json` handlers.
+fn bytes_rejection_response(rejection: BytesRejection) -> axum::response::Response {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return payload_too_large_response(rejection.body_text());
+    }
+    rest_payload_error_response(rejection.body_text())
+}
+
+fn payload_too_large_response(message: impl Into<String>) -> axum::response::Response {
+    rest_http_error_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "RESOURCE_EXHAUSTED",
+        "PAYLOAD_TOO_LARGE",
+        message,
+    )
 }
 
 fn rest_payload_error_response(error: impl std::fmt::Display) -> axum::response::Response {
@@ -1184,6 +1209,61 @@ mod tests {
             payload["error"]["details"][0]["reason"],
             "PAYLOAD_TOO_LARGE"
         );
+    }
+
+    #[tokio::test]
+    async fn test_oversize_body_on_task_action_answers_google_rpc_status() {
+        for uri in [
+            "/tasks/t1:cancel",
+            "/tasks/t1/cancel",
+            "/acme/tasks/t1:cancel",
+        ] {
+            let oversized = Body::from("x".repeat(crate::jsonrpc::MAX_REQUEST_BODY_BYTES + 1));
+            let req = Request::builder()
+                .header("a2a-version", "1.0")
+                .uri(uri)
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(oversized)
+                .unwrap();
+            let resp = make_app().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
+            assert_eq!(
+                resp.headers()
+                    .get("content-type")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "application/a2a+json",
+                "{uri}"
+            );
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload["error"]["code"], 413, "{uri}");
+            assert_eq!(payload["error"]["status"], "RESOURCE_EXHAUSTED", "{uri}");
+            assert_eq!(
+                payload["error"]["details"][0]["reason"], "PAYLOAD_TOO_LARGE",
+                "{uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rest_router_merges_before_an_application_fallback() {
+        let handler = Arc::new(DefaultRequestHandler::new(
+            EchoExecutor,
+            InMemoryTaskStore::new(),
+        ));
+        let app = axum::Router::new()
+            .merge(rest_router(handler))
+            .fallback(|| async { (StatusCode::IM_A_TEAPOT, "application fallback") });
+        let req = Request::builder()
+            .header("a2a-version", "1.0")
+            .uri("/no/such/route")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::IM_A_TEAPOT);
     }
 
     #[tokio::test]
